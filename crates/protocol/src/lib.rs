@@ -1,0 +1,324 @@
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Platform {
+    Macos,
+    Windows,
+    Ios,
+    Android,
+    Linux,
+    Unknown,
+}
+
+impl Platform {
+    pub fn current() -> Self {
+        #[cfg(target_os = "macos")]
+        return Self::Macos;
+        #[cfg(target_os = "windows")]
+        return Self::Windows;
+        #[cfg(target_os = "ios")]
+        return Self::Ios;
+        #[cfg(target_os = "android")]
+        return Self::Android;
+        #[cfg(target_os = "linux")]
+        return Self::Linux;
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "ios",
+            target_os = "android",
+            target_os = "linux"
+        )))]
+        return Self::Unknown;
+    }
+
+    pub fn default_label(&self) -> &'static str {
+        match self {
+            Self::Macos => "mac",
+            Self::Windows => "windows",
+            Self::Ios => "iphone",
+            Self::Android => "android",
+            Self::Linux => "linux",
+            Self::Unknown => "terminal",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum CodeType {
+    /// Bootstrap admin code minted by the server operator to admit initial user(s).
+    Root,
+    /// Onboarding invite code: creates account + binds first device + auto-pairs with inviter.
+    Inv,
+    /// Peer-to-peer contact code: mutually links two existing accounts (no user search).
+    Pair,
+    /// Multi-device link code: attaches a new device (e.g. iphone, mac) to an existing account.
+    Link,
+}
+
+impl CodeType {
+    pub fn prefix(&self) -> &'static str {
+        match self {
+            Self::Root => "ROOT",
+            Self::Inv => "INV",
+            Self::Pair => "PAIR",
+            Self::Link => "LINK",
+        }
+    }
+
+    pub fn from_code(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim().to_ascii_uppercase();
+        if trimmed.starts_with("ROOT-") {
+            Some(Self::Root)
+        } else if trimmed.starts_with("INV-") {
+            Some(Self::Inv)
+        } else if trimmed.starts_with("PAIR-") {
+            Some(Self::Pair)
+        } else if trimmed.starts_with("LINK-") {
+            Some(Self::Link)
+        } else {
+            None
+        }
+    }
+
+    pub fn default_ttl_secs(&self) -> u64 {
+        match self {
+            Self::Root => 7 * 24 * 3600,
+            Self::Inv => 24 * 3600,
+            Self::Pair => 15 * 60,
+            Self::Link => 5 * 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LocationPrecision {
+    #[default]
+    Live,
+    Fuzzy,
+    Ghost,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub device_id: Uuid,
+    pub user_id: Uuid,
+    pub label: String,
+    pub platform: Platform,
+    pub ed25519_pubkey: String,
+    pub x25519_pubkey: String,
+    pub online: bool,
+    pub last_seen_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerSummary {
+    pub user_id: Uuid,
+    pub callsign: String,
+    pub devices: Vec<DeviceInfo>,
+    pub share_mode_from_me: LocationPrecision,
+    pub linked_at_ms: i64,
+}
+
+// --- REST API DTOs ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedeemOnboardingRequest {
+    pub code: String,
+    pub callsign: String,
+    pub device_label: String,
+    pub platform: Platform,
+    pub ed25519_pubkey: String,
+    pub x25519_pubkey: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedeemLinkRequest {
+    pub code: String,
+    pub device_label: String,
+    pub platform: Platform,
+    pub ed25519_pubkey: String,
+    pub x25519_pubkey: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthSessionResponse {
+    pub user_id: Uuid,
+    pub device_id: Uuid,
+    pub callsign: String,
+    pub device_label: String,
+    pub auth_token: String,
+    pub peers: Vec<PeerSummary>,
+    pub own_devices: Vec<DeviceInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChallengeRequest {
+    pub device_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChallengeResponse {
+    pub challenge_id: Uuid,
+    pub nonce: String,
+    pub expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyChallengeRequest {
+    pub device_id: Uuid,
+    pub challenge_id: Uuid,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateCodeRequest {
+    pub code_type: CodeType,
+    pub ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateCodeResponse {
+    pub code: String,
+    pub code_type: CodeType,
+    pub expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedeemPairRequest {
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedeemPairResponse {
+    pub peer: PeerSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateShareModeRequest {
+    pub peer_user_id: Option<Uuid>,
+    pub mode: LocationPrecision,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokePeerRequest {
+    pub peer_user_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevokeDeviceRequest {
+    pub device_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiError {
+    pub code: String,
+    pub message: String,
+}
+
+// --- E2EE Envelopes & Decrypted Payloads ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncryptedEnvelope {
+    pub recipient_device_id: Uuid,
+    pub sender_x25519_pubkey: String,
+    pub nonce: String,
+    pub ciphertext: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatPayload {
+    pub msg_id: Uuid,
+    /// Conversation partner user_id (so synced copies on the sender's other devices route to the right chat).
+    pub conversation_peer_id: Uuid,
+    pub sender_user_id: Uuid,
+    pub sender_device_id: Uuid,
+    pub sender_callsign: String,
+    pub sender_device_label: String,
+    pub body: String,
+    pub sent_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocationPayload {
+    pub sender_user_id: Uuid,
+    pub sender_device_id: Uuid,
+    pub sender_callsign: String,
+    pub sender_device_label: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub accuracy_m: f32,
+    pub heading_deg: Option<f32>,
+    pub speed_mps: Option<f32>,
+    pub precision: LocationPrecision,
+    pub ts_ms: i64,
+}
+
+// --- WebSocket Protocol ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientWsMessage {
+    SendChat {
+        msg_id: Uuid,
+        recipient_user_id: Uuid,
+        envelopes: Vec<EncryptedEnvelope>,
+    },
+    SendLocation {
+        envelopes: Vec<EncryptedEnvelope>,
+    },
+    ClearLocation,
+    Ping {
+        ts_ms: i64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerWsMessage {
+    Ready {
+        user_id: Uuid,
+        device_id: Uuid,
+        callsign: String,
+        device_label: String,
+        peers: Vec<PeerSummary>,
+        own_devices: Vec<DeviceInfo>,
+    },
+    ChatEnvelope {
+        msg_id: Uuid,
+        sender_user_id: Uuid,
+        sender_device_id: Uuid,
+        envelope: EncryptedEnvelope,
+        server_ts_ms: i64,
+    },
+    LocationEnvelope {
+        sender_user_id: Uuid,
+        sender_device_id: Uuid,
+        envelope: EncryptedEnvelope,
+        server_ts_ms: i64,
+    },
+    LocationCleared {
+        sender_user_id: Uuid,
+        sender_device_id: Uuid,
+    },
+    PeerUpdated {
+        peer: PeerSummary,
+    },
+    PeerRemoved {
+        peer_user_id: Uuid,
+    },
+    OwnDevicesUpdated {
+        devices: Vec<DeviceInfo>,
+    },
+    Pong {
+        ts_ms: i64,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}

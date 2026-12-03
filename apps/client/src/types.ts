@@ -1,0 +1,113 @@
+export type Platform = "macos" | "windows" | "ios" | "android" | "linux" | "unknown";
+export type CodeType = "ROOT" | "INV" | "PAIR" | "LINK";
+export type LocationPrecision = "live" | "fuzzy" | "ghost";
+
+export interface DeviceInfo {
+  device_id: string;
+  user_id: string;
+  label: string;
+  platform: Platform;
+  ed25519_pubkey: string;
+  x25519_pubkey: string;
+  online: boolean;
+  last_seen_ms: number;
+}
+
+export interface PeerSummary {
+  user_id: string;
+  callsign: string;
+  devices: DeviceInfo[];
+  share_mode_from_me: LocationPrecision;
+  linked_at_ms: number;
+}
+
+export interface ChatPayload {
+  msg_id: string;
+  conversation_peer_id: string;
+  sender_user_id: string;
+  sender_device_id: string;
+  sender_callsign: string;
+  sender_device_label: string;
+  body: string;
+  sent_at_ms: number;
+}
+
+export interface MyLocation {
+  lat: number;
+  lon: number;
+  accuracy_m: number;
+  heading_deg: number | null;
+  speed_mps: number | null;
+  ts_ms: number;
+}
+
+export interface LiveDeviceTelemetry {
+  user_id: string;
+  device_id: string;
+  callsign: string;
+  device_label: string;
+  lat: number;
+  lon: number;
+  accuracy_m: number;
+  heading_deg: number | null;
+  speed_mps: number | null;
+  precision: LocationPrecision;
+  ts_ms: number;
+  distance_m: number | null;
+  distance_label: string | null;
+  bearing_deg: number | null;
+  cardinal: string | null;
+  arrow: string | null;
+}
+
+export interface SessionSummary {
+  server_url: string;
+  user_id: string;
+  device_id: string;
+  callsign: string;
+  device_label: string;
+  platform: Platform;
+  fingerprint: string;
+}
+
+export interface ClientSnapshot {
+  session: SessionSummary | null;
+  connected: boolean;
+  precision: LocationPrecision;
+  peers: PeerSummary[];
+  own_devices: DeviceInfo[];
+  messages: Record<string, ChatPayload[]>;
+  locations: Record<string, LiveDeviceTelemetry>;
+  my_location: MyLocation | null;
+}
+
+export interface CreateCodeResponse {
+  code: string;
+  code_type: CodeType;
+  expires_at_ms: number;
+}
+
+export interface WhoisDeviceEntry {
+  device_id: string;
+  label: string;
+  platform: Platform;
+  online: boolean;
+  fingerprint: string;
+  last_seen_ms: number;
+  telemetry: LiveDeviceTelemetry | null;
+}
+
+export interface WhoisInfo {
+  user_id: string;
+  callsign: string;
+  linked_at_ms: number;
+  share_mode_from_me: LocationPrecision;
+  devices: WhoisDeviceEntry[];
+}
+
+export interface SystemLogLine {
+  id: string;
+  ts_ms: number;
+  kind: "info" | "ok" | "warn" | "err" | "code";
+  text: string;
+}

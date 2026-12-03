@@ -1,0 +1,62 @@
+use dump_crypto::DeviceKeyBundle;
+use dump_protocol::{ChatPayload, LocationPrecision};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredProfile {
+    pub server_url: String,
+    pub user_id: Uuid,
+    pub device_id: Uuid,
+    pub callsign: String,
+    pub device_label: String,
+    pub auth_token: String,
+    pub keys: DeviceKeyBundle,
+    #[serde(default)]
+    pub precision: LocationPrecision,
+    #[serde(default)]
+    pub messages: HashMap<Uuid, Vec<ChatPayload>>,
+}
+
+pub struct ProfileStore {
+    path: PathBuf,
+}
+
+impl ProfileStore {
+    pub fn new(base_dir: &Path) -> Self {
+        let _ = fs::create_dir_all(base_dir);
+        let profile_name = std::env::var("DUMP_PROFILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "default".to_string());
+        let safe_name: String = profile_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        let path = base_dir.join(format!("profile_{}.json", safe_name));
+        Self { path }
+    }
+
+    pub fn load(&self) -> Option<StoredProfile> {
+        let data = fs::read_to_string(&self.path).ok()?;
+        serde_json::from_str(&data).ok()
+    }
+
+    pub fn save(&self, profile: &StoredProfile) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(profile).map_err(|e| e.to_string())?;
+        let tmp = self.path.with_extension("json.tmp");
+        fs::write(&tmp, json).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &self.path).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn clear(&self) -> Result<(), String> {
+        if self.path.exists() {
+            fs::remove_file(&self.path).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}

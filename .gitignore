@@ -1,0 +1,10 @@
+/target
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
+apps/client/node_modules
+apps/client/dist
+apps/client/src-tauri/gen
+apps/client/src-tauri/target
+*.local.json

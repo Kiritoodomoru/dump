@@ -1,0 +1,60 @@
+use dump_crypto::generate_redeem_code;
+use dump_protocol::CodeType;
+use dump_server::{build_router, db::Database, state::AppState};
+use std::env;
+use std::net::SocketAddr;
+use tracing::info;
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+
+    let db_path = env::var("DUMP_DB").unwrap_or_else(|_| "dump_server.db".to_string());
+    let env_pepper = env::var("DUMP_PEPPER").ok();
+    let db = Database::open(&db_path, env_pepper).expect("failed to open SQLite database");
+
+    let args: Vec<String> = env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("mint-root") {
+        let code = generate_redeem_code(CodeType::Root);
+        db.insert_redeem_code(&code, CodeType::Root, None, CodeType::Root.default_ttl_secs())
+            .expect("failed to mint root code");
+        println!("Minted new ROOT redeem code (valid 7 days, single-use):");
+        println!("  {}", code);
+        return;
+    }
+
+    if !db.has_any_users_or_active_root().unwrap_or(true) {
+        let root_code = generate_redeem_code(CodeType::Root);
+        db.insert_redeem_code(
+            &root_code,
+            CodeType::Root,
+            None,
+            CodeType::Root.default_ttl_secs(),
+        )
+        .expect("failed to mint bootstrap root code");
+        println!("================================================================");
+        println!("  DUMP RELAY — FIRST-BOOT BOOTSTRAP REDEEM CODE (SINGLE-USE)");
+        println!("  CODE: {}", root_code);
+        println!("  Use this code in Dump client to activate your first account.");
+        println!("================================================================");
+    }
+
+    let bind_addr: SocketAddr = env::var("DUMP_BIND")
+        .unwrap_or_else(|_| "127.0.0.1:8787".to_string())
+        .parse()
+        .expect("invalid DUMP_BIND address");
+
+    let state = AppState::new(db);
+    let app = build_router(state);
+
+    info!("Dump relay server listening on http://{}", bind_addr);
+    let listener = tokio::net::TcpListener::bind(bind_addr)
+        .await
+        .expect("failed to bind TCP listener");
+    axum::serve(listener, app)
+        .await
+        .expect("server exited with error");
+}

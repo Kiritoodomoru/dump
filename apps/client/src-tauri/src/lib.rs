@@ -1,0 +1,152 @@
+mod engine;
+mod storage;
+
+use dump_protocol::{ChatPayload, CodeType, CreateCodeResponse, LocationPrecision, PeerSummary};
+use engine::{ClientEngine, ClientSnapshot, MyLocation, WhoisInfo};
+use std::sync::Arc;
+use storage::ProfileStore;
+use tauri::{Manager, State};
+use uuid::Uuid;
+
+#[tauri::command]
+async fn get_snapshot(engine: State<'_, Arc<ClientEngine>>) -> Result<ClientSnapshot, String> {
+    Ok(engine.snapshot().await)
+}
+
+#[tauri::command]
+async fn redeem_onboarding(
+    engine: State<'_, Arc<ClientEngine>>,
+    server_url: String,
+    code: String,
+    callsign: String,
+    device_label: String,
+) -> Result<ClientSnapshot, String> {
+    engine
+        .redeem_onboarding(server_url, code, callsign, device_label)
+        .await
+}
+
+#[tauri::command]
+async fn redeem_link(
+    engine: State<'_, Arc<ClientEngine>>,
+    server_url: String,
+    code: String,
+    device_label: String,
+) -> Result<ClientSnapshot, String> {
+    engine.redeem_link(server_url, code, device_label).await
+}
+
+#[tauri::command]
+async fn logout(engine: State<'_, Arc<ClientEngine>>) -> Result<(), String> {
+    engine.logout().await
+}
+
+#[tauri::command]
+async fn create_redeem_code(
+    engine: State<'_, Arc<ClientEngine>>,
+    code_type: CodeType,
+    ttl_secs: Option<u64>,
+) -> Result<CreateCodeResponse, String> {
+    engine.create_redeem_code(code_type, ttl_secs).await
+}
+
+#[tauri::command]
+async fn redeem_pair_code(
+    engine: State<'_, Arc<ClientEngine>>,
+    code: String,
+) -> Result<PeerSummary, String> {
+    engine.redeem_pair_code(code).await
+}
+
+#[tauri::command]
+async fn send_chat_message(
+    engine: State<'_, Arc<ClientEngine>>,
+    peer_user_id: Uuid,
+    body: String,
+) -> Result<ChatPayload, String> {
+    engine.send_chat_message(peer_user_id, body).await
+}
+
+#[tauri::command]
+async fn publish_location(
+    engine: State<'_, Arc<ClientEngine>>,
+    lat: f64,
+    lon: f64,
+    accuracy_m: f32,
+    heading_deg: Option<f32>,
+    speed_mps: Option<f32>,
+) -> Result<MyLocation, String> {
+    engine
+        .publish_location(lat, lon, accuracy_m, heading_deg, speed_mps)
+        .await
+}
+
+#[tauri::command]
+async fn set_location_precision(
+    engine: State<'_, Arc<ClientEngine>>,
+    mode: LocationPrecision,
+    peer_user_id: Option<Uuid>,
+) -> Result<LocationPrecision, String> {
+    engine.set_location_precision(mode, peer_user_id).await
+}
+
+#[tauri::command]
+async fn revoke_peer(
+    engine: State<'_, Arc<ClientEngine>>,
+    peer_user_id: Uuid,
+) -> Result<(), String> {
+    engine.revoke_peer(peer_user_id).await
+}
+
+#[tauri::command]
+async fn revoke_device(
+    engine: State<'_, Arc<ClientEngine>>,
+    device_id: Uuid,
+) -> Result<(), String> {
+    engine.revoke_device(device_id).await
+}
+
+#[tauri::command]
+async fn get_whois(
+    engine: State<'_, Arc<ClientEngine>>,
+    peer_user_id: Uuid,
+) -> Result<WhoisInfo, String> {
+    engine.get_whois(peer_user_id).await
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    tauri::Builder::default()
+        .setup(|app| {
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("dump_client"));
+            let store = ProfileStore::new(&data_dir);
+            let engine = ClientEngine::new(app.handle().clone(), store);
+            app.manage(engine);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_snapshot,
+            redeem_onboarding,
+            redeem_link,
+            logout,
+            create_redeem_code,
+            redeem_pair_code,
+            send_chat_message,
+            publish_location,
+            set_location_precision,
+            revoke_peer,
+            revoke_device,
+            get_whois,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Dump application");
+}

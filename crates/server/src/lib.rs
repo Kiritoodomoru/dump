@@ -1,0 +1,259 @@
+pub mod db;
+pub mod routes;
+pub mod state;
+pub mod ws;
+
+use axum::{
+    routing::{get, post},
+    Router,
+};
+use state::AppState;
+use std::sync::Arc;
+use tower_http::cors::{Any, CorsLayer};
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    Router::new()
+        .route("/health", get(routes::health))
+        .route("/v1/redeem/onboarding", post(routes::redeem_onboarding))
+        .route("/v1/redeem/link", post(routes::redeem_link))
+        .route("/v1/auth/challenge", post(routes::auth_challenge))
+        .route("/v1/auth/verify", post(routes::auth_verify))
+        .route("/v1/me", get(routes::get_me))
+        .route("/v1/codes", post(routes::create_code))
+        .route("/v1/peers/redeem", post(routes::redeem_pair))
+        .route("/v1/peers/share-mode", post(routes::update_share_mode))
+        .route("/v1/peers/revoke", post(routes::revoke_peer))
+        .route("/v1/devices/revoke", post(routes::revoke_device))
+        .route("/v1/ws", get(ws::ws_handler))
+        .layer(cors)
+        .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use db::Database;
+    use dump_crypto::{generate_redeem_code, DeviceKeyBundle, CONTEXT_CHAT};
+    use dump_protocol::{
+        AuthSessionResponse, CodeType, CreateCodeRequest, CreateCodeResponse, Platform,
+        RedeemLinkRequest, RedeemOnboardingRequest, RedeemPairRequest, RedeemPairResponse,
+    };
+    use tower::ServiceExt;
+
+    async fn json_post<T: serde::Serialize, R: serde::de::DeserializeOwned>(
+        app: &Router,
+        uri: &str,
+        bearer: Option<&str>,
+        payload: &T,
+    ) -> (StatusCode, Option<R>) {
+        let mut req_builder = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(tok) = bearer {
+            req_builder = req_builder.header("authorization", format!("Bearer {}", tok));
+        }
+        let req = req_builder
+            .body(Body::from(serde_json::to_vec(payload).unwrap()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let parsed = if status.is_success() {
+            serde_json::from_slice::<R>(&bytes).ok()
+        } else {
+            None
+        };
+        (status, parsed)
+    }
+
+    #[tokio::test]
+    async fn full_redeem_invite_pair_and_multidevice_link_flow() {
+        let db = Database::open_in_memory().unwrap();
+        let root_code = generate_redeem_code(CodeType::Root);
+        db.insert_redeem_code(&root_code, CodeType::Root, None, 3600)
+            .unwrap();
+        let state = AppState::new(db);
+        let app = build_router(state.clone());
+
+        // 1. Kirito activates account on mac using ROOT code
+        let kirito_mac_keys = DeviceKeyBundle::generate();
+        let (st, kirito_mac_opt) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/onboarding",
+            None,
+            &RedeemOnboardingRequest {
+                code: root_code.clone(),
+                callsign: "kirito".into(),
+                device_label: "mac".into(),
+                platform: Platform::Macos,
+                ed25519_pubkey: kirito_mac_keys.ed25519_pubkey_b64.clone(),
+                x25519_pubkey: kirito_mac_keys.x25519_pubkey_b64.clone(),
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let kirito_mac = kirito_mac_opt.unwrap();
+        assert_eq!(kirito_mac.callsign, "kirito");
+        assert_eq!(kirito_mac.device_label, "mac");
+
+        // Reusing ROOT code must fail
+        let (st_reuse, _) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/onboarding",
+            None,
+            &RedeemOnboardingRequest {
+                code: root_code,
+                callsign: "eve".into(),
+                device_label: "linux".into(),
+                platform: Platform::Linux,
+                ed25519_pubkey: DeviceKeyBundle::generate().ed25519_pubkey_b64,
+                x25519_pubkey: DeviceKeyBundle::generate().x25519_pubkey_b64,
+            },
+        )
+        .await;
+        assert_eq!(st_reuse, StatusCode::BAD_REQUEST);
+
+        // 2. Kirito generates LINK code and links iphone to the SAME account
+        let (st, link_code_opt) = json_post::<_, CreateCodeResponse>(
+            &app,
+            "/v1/codes",
+            Some(&kirito_mac.auth_token),
+            &CreateCodeRequest {
+                code_type: CodeType::Link,
+                ttl_secs: Some(300),
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let link_code = link_code_opt.unwrap().code;
+
+        let kirito_iphone_keys = DeviceKeyBundle::generate();
+        let (st, kirito_iphone_opt) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/link",
+            None,
+            &RedeemLinkRequest {
+                code: link_code,
+                device_label: "iphone".into(),
+                platform: Platform::Ios,
+                ed25519_pubkey: kirito_iphone_keys.ed25519_pubkey_b64.clone(),
+                x25519_pubkey: kirito_iphone_keys.x25519_pubkey_b64.clone(),
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let kirito_iphone = kirito_iphone_opt.unwrap();
+        assert_eq!(kirito_iphone.user_id, kirito_mac.user_id);
+        assert_ne!(kirito_iphone.device_id, kirito_mac.device_id);
+        assert_eq!(kirito_iphone.own_devices.len(), 2);
+
+        // 3. Kirito mints an INV code -> Alice redeems and is auto-paired with Kirito (seeing both mac + iphone devices!)
+        let (st, inv_code_opt) = json_post::<_, CreateCodeResponse>(
+            &app,
+            "/v1/codes",
+            Some(&kirito_mac.auth_token),
+            &CreateCodeRequest {
+                code_type: CodeType::Inv,
+                ttl_secs: Some(3600),
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let inv_code = inv_code_opt.unwrap().code;
+
+        let alice_keys = DeviceKeyBundle::generate();
+        let (st, alice_opt) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/onboarding",
+            None,
+            &RedeemOnboardingRequest {
+                code: inv_code,
+                callsign: "alice".into(),
+                device_label: "windows".into(),
+                platform: Platform::Windows,
+                ed25519_pubkey: alice_keys.ed25519_pubkey_b64.clone(),
+                x25519_pubkey: alice_keys.x25519_pubkey_b64.clone(),
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let alice = alice_opt.unwrap();
+        assert_eq!(alice.peers.len(), 1);
+        assert_eq!(alice.peers[0].callsign, "kirito");
+        assert_eq!(alice.peers[0].devices.len(), 2);
+
+        // 4. Verify Alice can encrypt a chat message to BOTH of Kirito's devices
+        for dev in &alice.peers[0].devices {
+            let env = alice_keys
+                .encrypt_for(dev.device_id, &dev.x25519_pubkey, CONTEXT_CHAT, b"hello kirito")
+                .unwrap();
+            let plain = if dev.device_id == kirito_mac.device_id {
+                kirito_mac_keys.decrypt(&env, CONTEXT_CHAT).unwrap()
+            } else {
+                kirito_iphone_keys.decrypt(&env, CONTEXT_CHAT).unwrap()
+            };
+            assert_eq!(plain, b"hello kirito");
+        }
+
+        // 5. Alice mints INV for Bob, then Bob pairs with Kirito via PAIR code (no user search!)
+        let (_, bob_inv_opt) = json_post::<_, CreateCodeResponse>(
+            &app,
+            "/v1/codes",
+            Some(&alice.auth_token),
+            &CreateCodeRequest {
+                code_type: CodeType::Inv,
+                ttl_secs: Some(3600),
+            },
+        )
+        .await;
+        let bob_keys = DeviceKeyBundle::generate();
+        let (_, bob_opt) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/onboarding",
+            None,
+            &RedeemOnboardingRequest {
+                code: bob_inv_opt.unwrap().code,
+                callsign: "bob".into(),
+                device_label: "android".into(),
+                platform: Platform::Android,
+                ed25519_pubkey: bob_keys.ed25519_pubkey_b64,
+                x25519_pubkey: bob_keys.x25519_pubkey_b64,
+            },
+        )
+        .await;
+        let bob = bob_opt.unwrap();
+        assert_eq!(bob.peers.len(), 1); // Only Alice so far, NOT Kirito
+
+        let (_, pair_code_opt) = json_post::<_, CreateCodeResponse>(
+            &app,
+            "/v1/codes",
+            Some(&kirito_mac.auth_token),
+            &CreateCodeRequest {
+                code_type: CodeType::Pair,
+                ttl_secs: Some(900),
+            },
+        )
+        .await;
+        let (st, paired_opt) = json_post::<_, RedeemPairResponse>(
+            &app,
+            "/v1/peers/redeem",
+            Some(&bob.auth_token),
+            &RedeemPairRequest {
+                code: pair_code_opt.unwrap().code,
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(paired_opt.unwrap().peer.callsign, "kirito");
+    }
+}

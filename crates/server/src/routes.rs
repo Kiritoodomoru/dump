@@ -1,0 +1,469 @@
+use crate::db::{AuthContext, DbError};
+use crate::state::{AppState, PendingChallenge};
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    Json,
+};
+use chrono::Utc;
+use dump_crypto::{
+    generate_redeem_code, random_token_b64, validate_pubkey_b64, verify_ed25519_signature,
+};
+use dump_protocol::{
+    ApiError, AuthSessionResponse, ChallengeRequest, ChallengeResponse, CodeType,
+    CreateCodeRequest, CreateCodeResponse, RedeemLinkRequest, RedeemOnboardingRequest,
+    RedeemPairRequest, RedeemPairResponse, RevokeDeviceRequest, RevokePeerRequest,
+    ServerWsMessage, UpdateShareModeRequest, VerifyChallengeRequest,
+};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use uuid::Uuid;
+
+pub type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
+
+fn err_resp(status: StatusCode, code: &str, message: impl Into<String>) -> (StatusCode, Json<ApiError>) {
+    (
+        status,
+        Json(ApiError {
+            code: code.to_string(),
+            message: message.into(),
+        }),
+    )
+}
+
+fn map_db_err(e: DbError) -> (StatusCode, Json<ApiError>) {
+    match e {
+        DbError::InvalidCode => err_resp(
+            StatusCode::BAD_REQUEST,
+            "ERR_INVALID_OR_EXPIRED_CODE",
+            "Invalid or expired redeem code",
+        ),
+        DbError::SelfPairNotAllowed => err_resp(
+            StatusCode::BAD_REQUEST,
+            "ERR_SELF_PAIR",
+            "Cannot redeem your own pair code",
+        ),
+        DbError::PeerNotFound => err_resp(StatusCode::NOT_FOUND, "ERR_PEER_NOT_FOUND", "Peer not found"),
+        DbError::DeviceNotFound => err_resp(StatusCode::NOT_FOUND, "ERR_DEVICE_NOT_FOUND", "Device not found"),
+        DbError::Unauthorized => err_resp(StatusCode::UNAUTHORIZED, "ERR_UNAUTHORIZED", "Unauthorized"),
+        DbError::Sqlite(inner) => err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "ERR_INTERNAL",
+            format!("Database error: {}", inner),
+        ),
+    }
+}
+
+fn sanitize_name(raw: &str, max_len: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len {
+        return None;
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn extract_auth(headers: &HeaderMap, state: &AppState) -> Result<AuthContext, (StatusCode, Json<ApiError>)> {
+    let header_val = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| err_resp(StatusCode::UNAUTHORIZED, "ERR_UNAUTHORIZED", "Missing Authorization header"))?;
+
+    let token = header_val
+        .strip_prefix("Bearer ")
+        .ok_or_else(|| err_resp(StatusCode::UNAUTHORIZED, "ERR_UNAUTHORIZED", "Invalid Bearer token"))?;
+
+    state.db.authenticate_token(token).map_err(map_db_err)
+}
+
+pub async fn health() -> Json<Value> {
+    Json(json!({
+        "status": "ok",
+        "service": "dump-relay",
+        "version": env!("CARGO_PKG_VERSION")
+    }))
+}
+
+pub async fn redeem_onboarding(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RedeemOnboardingRequest>,
+) -> ApiResult<AuthSessionResponse> {
+    if !state.check_rate_limit("redeem_onboarding", 30, 60_000) {
+        return Err(err_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            "ERR_RATE_LIMITED",
+            "Too many redeem attempts; wait a moment",
+        ));
+    }
+
+    let callsign = sanitize_name(&req.callsign, 24).ok_or_else(|| {
+        err_resp(
+            StatusCode::BAD_REQUEST,
+            "ERR_INVALID_CALLSIGN",
+            "Callsign must be 1-24 ASCII alphanumeric/._- characters",
+        )
+    })?;
+    let device_label = sanitize_name(&req.device_label, 24).ok_or_else(|| {
+        err_resp(
+            StatusCode::BAD_REQUEST,
+            "ERR_INVALID_LABEL",
+            "Device label must be 1-24 ASCII alphanumeric/._- characters",
+        )
+    })?;
+
+    validate_pubkey_b64(&req.ed25519_pubkey)
+        .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "ERR_INVALID_KEY", "Invalid Ed25519 public key"))?;
+    validate_pubkey_b64(&req.x25519_pubkey)
+        .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "ERR_INVALID_KEY", "Invalid X25519 public key"))?;
+
+    let (auth, token, inviter_opt) = state
+        .db
+        .redeem_onboarding(
+            &req.code,
+            &callsign,
+            &device_label,
+            req.platform,
+            &req.ed25519_pubkey,
+            &req.x25519_pubkey,
+        )
+        .map_err(map_db_err)?;
+
+    let online = state.online_device_set();
+
+    // If redeemed via INV code, push live PeerUpdated to the inviter's online devices.
+    if let Some(inviter_id) = inviter_opt {
+        if let Ok(Some(new_peer_for_inviter)) =
+            state.db.get_single_peer_summary(inviter_id, auth.user_id, &online)
+        {
+            state.broadcast_to_user_devices(inviter_id, || ServerWsMessage::PeerUpdated {
+                peer: new_peer_for_inviter.clone(),
+            });
+        }
+    }
+
+    let peers = state
+        .db
+        .get_peers_for_user(auth.user_id, &online)
+        .map_err(map_db_err)?;
+    let own_devices = state
+        .db
+        .get_user_devices(auth.user_id, &online)
+        .map_err(map_db_err)?;
+
+    Ok(Json(AuthSessionResponse {
+        user_id: auth.user_id,
+        device_id: auth.device_id,
+        callsign: auth.callsign,
+        device_label: auth.device_label,
+        auth_token: token,
+        peers,
+        own_devices,
+    }))
+}
+
+pub async fn redeem_link(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RedeemLinkRequest>,
+) -> ApiResult<AuthSessionResponse> {
+    if !state.check_rate_limit("redeem_link", 30, 60_000) {
+        return Err(err_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            "ERR_RATE_LIMITED",
+            "Too many link attempts; wait a moment",
+        ));
+    }
+
+    let device_label = sanitize_name(&req.device_label, 24).ok_or_else(|| {
+        err_resp(
+            StatusCode::BAD_REQUEST,
+            "ERR_INVALID_LABEL",
+            "Device label must be 1-24 ASCII alphanumeric/._- characters",
+        )
+    })?;
+    validate_pubkey_b64(&req.ed25519_pubkey)
+        .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "ERR_INVALID_KEY", "Invalid Ed25519 public key"))?;
+    validate_pubkey_b64(&req.x25519_pubkey)
+        .map_err(|_| err_resp(StatusCode::BAD_REQUEST, "ERR_INVALID_KEY", "Invalid X25519 public key"))?;
+
+    let (auth, token) = state
+        .db
+        .redeem_device_link(
+            &req.code,
+            &device_label,
+            req.platform,
+            &req.ed25519_pubkey,
+            &req.x25519_pubkey,
+        )
+        .map_err(map_db_err)?;
+
+    // Broadcast updated device roster to own devices & all mutually linked peers
+    state.notify_user_and_peers_updated(auth.user_id);
+
+    let online = state.online_device_set();
+    let peers = state
+        .db
+        .get_peers_for_user(auth.user_id, &online)
+        .map_err(map_db_err)?;
+    let own_devices = state
+        .db
+        .get_user_devices(auth.user_id, &online)
+        .map_err(map_db_err)?;
+
+    Ok(Json(AuthSessionResponse {
+        user_id: auth.user_id,
+        device_id: auth.device_id,
+        callsign: auth.callsign,
+        device_label: auth.device_label,
+        auth_token: token,
+        peers,
+        own_devices,
+    }))
+}
+
+pub async fn auth_challenge(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ChallengeRequest>,
+) -> ApiResult<ChallengeResponse> {
+    if !state.check_rate_limit(&format!("chal:{}", req.device_id), 20, 60_000) {
+        return Err(err_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            "ERR_RATE_LIMITED",
+            "Too many auth challenges",
+        ));
+    }
+
+    // Ensure device exists
+    state.db.get_device_auth_info(req.device_id).map_err(map_db_err)?;
+
+    let challenge_id = Uuid::now_v7();
+    let nonce = random_token_b64(32);
+    let expires_at_ms = Utc::now().timestamp_millis() + 60_000;
+
+    state.challenges.insert(
+        challenge_id,
+        PendingChallenge {
+            device_id: req.device_id,
+            nonce: nonce.clone(),
+            expires_at_ms,
+        },
+    );
+
+    Ok(Json(ChallengeResponse {
+        challenge_id,
+        nonce,
+        expires_at_ms,
+    }))
+}
+
+pub async fn auth_verify(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<VerifyChallengeRequest>,
+) -> ApiResult<AuthSessionResponse> {
+    let (_, chal) = state
+        .challenges
+        .remove(&req.challenge_id)
+        .ok_or_else(|| err_resp(StatusCode::UNAUTHORIZED, "ERR_INVALID_CHALLENGE", "Challenge expired or invalid"))?;
+
+    let now = Utc::now().timestamp_millis();
+    if chal.device_id != req.device_id || chal.expires_at_ms <= now {
+        return Err(err_resp(
+            StatusCode::UNAUTHORIZED,
+            "ERR_INVALID_CHALLENGE",
+            "Challenge expired or mismatched",
+        ));
+    }
+
+    let (auth, ed25519_pubkey) = state.db.get_device_auth_info(req.device_id).map_err(map_db_err)?;
+    verify_ed25519_signature(&ed25519_pubkey, chal.nonce.as_bytes(), &req.signature)
+        .map_err(|_| err_resp(StatusCode::UNAUTHORIZED, "ERR_INVALID_SIGNATURE", "Signature verification failed"))?;
+
+    let token = state
+        .db
+        .create_session(auth.user_id, auth.device_id)
+        .map_err(map_db_err)?;
+    let online = state.online_device_set();
+    let peers = state
+        .db
+        .get_peers_for_user(auth.user_id, &online)
+        .map_err(map_db_err)?;
+    let own_devices = state
+        .db
+        .get_user_devices(auth.user_id, &online)
+        .map_err(map_db_err)?;
+
+    Ok(Json(AuthSessionResponse {
+        user_id: auth.user_id,
+        device_id: auth.device_id,
+        callsign: auth.callsign,
+        device_label: auth.device_label,
+        auth_token: token,
+        peers,
+        own_devices,
+    }))
+}
+
+pub async fn create_code(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateCodeRequest>,
+) -> ApiResult<CreateCodeResponse> {
+    let auth = extract_auth(&headers, &state)?;
+    if req.code_type == CodeType::Root {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "ERR_FORBIDDEN",
+            "ROOT codes can only be minted via server CLI",
+        ));
+    }
+
+    let ttl = req
+        .ttl_secs
+        .unwrap_or_else(|| req.code_type.default_ttl_secs())
+        .clamp(60, 7 * 24 * 3600);
+    let code = generate_redeem_code(req.code_type);
+    let expires_at_ms = state
+        .db
+        .insert_redeem_code(&code, req.code_type, Some(auth.user_id), ttl)
+        .map_err(map_db_err)?;
+
+    Ok(Json(CreateCodeResponse {
+        code,
+        code_type: req.code_type,
+        expires_at_ms,
+    }))
+}
+
+pub async fn redeem_pair(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<RedeemPairRequest>,
+) -> ApiResult<RedeemPairResponse> {
+    let auth = extract_auth(&headers, &state)?;
+    if !state.check_rate_limit(&format!("pair:{}", auth.user_id), 20, 60_000) {
+        return Err(err_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            "ERR_RATE_LIMITED",
+            "Too many pair attempts; wait a moment",
+        ));
+    }
+
+    let peer_user_id = state
+        .db
+        .redeem_pair_code(auth.user_id, &req.code)
+        .map_err(map_db_err)?;
+
+    let online = state.online_device_set();
+    let peer_for_me = state
+        .db
+        .get_single_peer_summary(auth.user_id, peer_user_id, &online)
+        .map_err(map_db_err)?
+        .ok_or_else(|| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "ERR_INTERNAL", "Failed to load peer"))?;
+
+    // Notify both sides' online devices
+    state.broadcast_to_user_devices(auth.user_id, || ServerWsMessage::PeerUpdated {
+        peer: peer_for_me.clone(),
+    });
+    if let Ok(Some(me_for_peer)) =
+        state.db.get_single_peer_summary(peer_user_id, auth.user_id, &online)
+    {
+        state.broadcast_to_user_devices(peer_user_id, || ServerWsMessage::PeerUpdated {
+            peer: me_for_peer.clone(),
+        });
+    }
+
+    Ok(Json(RedeemPairResponse { peer: peer_for_me }))
+}
+
+pub async fn update_share_mode(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateShareModeRequest>,
+) -> ApiResult<Value> {
+    let auth = extract_auth(&headers, &state)?;
+    state
+        .db
+        .update_share_mode(auth.user_id, req.peer_user_id, req.mode)
+        .map_err(map_db_err)?;
+
+    Ok(Json(json!({ "ok": true, "mode": req.mode })))
+}
+
+pub async fn revoke_peer(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<RevokePeerRequest>,
+) -> ApiResult<Value> {
+    let auth = extract_auth(&headers, &state)?;
+    state.clear_locations_between_users(auth.user_id, req.peer_user_id);
+    state
+        .db
+        .revoke_peer(auth.user_id, req.peer_user_id)
+        .map_err(map_db_err)?;
+
+    state.broadcast_to_user_devices(auth.user_id, || ServerWsMessage::PeerRemoved {
+        peer_user_id: req.peer_user_id,
+    });
+    state.broadcast_to_user_devices(req.peer_user_id, || ServerWsMessage::PeerRemoved {
+        peer_user_id: auth.user_id,
+    });
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn revoke_device(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<RevokeDeviceRequest>,
+) -> ApiResult<Value> {
+    let auth = extract_auth(&headers, &state)?;
+    state
+        .db
+        .revoke_device(auth.user_id, req.device_id)
+        .map_err(map_db_err)?;
+
+    // Drop active connection and clear ephemeral locations for the revoked device
+    state.connections.remove(&req.device_id);
+    let affected = state.clear_sender_device_locations(req.device_id);
+    for r_dev in affected {
+        state.send_to_device(
+            r_dev,
+            ServerWsMessage::LocationCleared {
+                sender_user_id: auth.user_id,
+                sender_device_id: req.device_id,
+            },
+        );
+    }
+
+    state.notify_user_and_peers_updated(auth.user_id);
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn get_me(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Value> {
+    let auth = extract_auth(&headers, &state)?;
+    let online = state.online_device_set();
+    let peers = state
+        .db
+        .get_peers_for_user(auth.user_id, &online)
+        .map_err(map_db_err)?;
+    let own_devices = state
+        .db
+        .get_user_devices(auth.user_id, &online)
+        .map_err(map_db_err)?;
+
+    Ok(Json(json!({
+        "user_id": auth.user_id,
+        "device_id": auth.device_id,
+        "callsign": auth.callsign,
+        "device_label": auth.device_label,
+        "peers": peers,
+        "own_devices": own_devices,
+    })))
+}

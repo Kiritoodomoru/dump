@@ -1,0 +1,972 @@
+import "./style.css";
+import { dumpApi } from "./api";
+import { TerminalRadar } from "./radar";
+import type {
+  ClientSnapshot,
+  LocationPrecision,
+  PeerSummary,
+  SystemLogLine,
+} from "./types";
+
+const BANNER = String.raw`
+ ██████╗ ██╗   ██╗███╗   ███╗██████╗ 
+ ██╔══██╗██║   ██║████╗ ████║██╔══██╗
+ ██║  ██║██║   ██║██╔████╔██║██████╔╝
+ ██║  ██║██║   ██║██║╚██╔╝██║██╔═══╝ 
+ ██████╔╝╚██████╔╝██║ ╚═╝ ██║██║     
+ ╚═════╝  ╚═════╝ ╚═╝     ╚═╝╚═╝     
+`;
+
+const THEMES = ["phosphor", "amber", "cyan", "mono"] as const;
+
+class DumpApp {
+  private root: HTMLElement;
+  private snapshot: ClientSnapshot | null = null;
+  private selectedPeerId: string | null = null;
+  private inspectedRadarUserId: string | null = null;
+  private showRadar = true;
+  private showChatDevices = false;
+  private mobileTab: "peers" | "chat" | "radar" = "chat";
+  private gateMode: "onboarding" | "link" = "onboarding";
+  private gateError = "";
+  private gateBusy = false;
+  private themeIdx = 0;
+  private radarRange = 2000;
+  private radar: TerminalRadar | null = null;
+
+  private systemLogs: SystemLogLine[] = [];
+  private commandHistory: string[] = [];
+  private historyIdx = -1;
+  private gpsWatchId: number | null = null;
+  private simTimerId: number | null = null;
+  private simAngle = 0;
+
+  constructor(root: HTMLElement) {
+    this.root = root;
+  }
+
+  public async init() {
+    this.pushLog("info", "DUMP v0.1 initialized. Type /help for terminal commands.");
+    await dumpApi.onState((snap) => {
+      this.applySnapshot(snap);
+    });
+    await dumpApi.onChat((msg) => {
+      if (this.snapshot?.session && msg.sender_user_id !== this.snapshot.session.user_id) {
+        if (!this.selectedPeerId) {
+          this.selectedPeerId = msg.sender_user_id;
+        }
+      }
+    });
+    await dumpApi.onError((err) => {
+      this.pushLog("err", `[RELAY ${err.code}] ${err.message}`);
+      this.render();
+    });
+
+    try {
+      const snap = await dumpApi.getSnapshot();
+      this.applySnapshot(snap);
+    } catch (e) {
+      this.gateError = `Unable to reach Dump Rust engine: ${String(e)}`;
+      this.render();
+    }
+  }
+
+  private applySnapshot(snap: ClientSnapshot) {
+    const prevLoggedIn = Boolean(this.snapshot?.session);
+    this.snapshot = snap;
+    if (snap.peers.length > 0 && !snap.peers.some((p) => p.user_id === this.selectedPeerId)) {
+      this.selectedPeerId = snap.peers[0].user_id;
+    } else if (snap.peers.length === 0) {
+      this.selectedPeerId = null;
+    }
+    if (!prevLoggedIn && snap.session) {
+      this.pushLog(
+        "ok",
+        `Authenticated as @${snap.session.callsign} (${snap.session.device_label}) // FP ${snap.session.fingerprint}`
+      );
+      this.pushLog(
+        "info",
+        "Zero-search mode active. Use /invite, /pair, /link, /redeem <code>, or /simloc."
+      );
+    }
+    this.render();
+    this.syncRadarData();
+  }
+
+  private pushLog(kind: SystemLogLine["kind"], text: string) {
+    this.systemLogs.push({
+      id: `${Date.now()}-${Math.random()}`,
+      ts_ms: Date.now(),
+      kind,
+      text,
+    });
+    if (this.systemLogs.length > 200) {
+      this.systemLogs.shift();
+    }
+  }
+
+  private render() {
+    if (!this.snapshot?.session) {
+      if (this.radar) {
+        this.radar.stop();
+        this.radar = null;
+      }
+      this.renderGate();
+      return;
+    }
+    this.renderShell();
+  }
+
+  private renderGate() {
+    const defaultLabel = detectDefaultDeviceLabel();
+    const savedServer = localStorage.getItem("dump_last_server_url") || "http://127.0.0.1:8787";
+    this.root.innerHTML = `
+      <div class="gate-wrap">
+        <div class="gate-card">
+          <pre class="ascii-banner">${BANNER}</pre>
+          <div class="gate-sub">
+            ZERO-SEARCH E2EE TERMINAL RELAY // REDEEM CODE REQUIRED TO ACCESS
+          </div>
+          <div class="gate-tabs">
+            <button id="tab-onboard" class="${this.gateMode === "onboarding" ? "active" : ""}">
+              NEW ACCOUNT (ROOT / INV)
+            </button>
+            <button id="tab-link" class="${this.gateMode === "link" ? "active" : ""}">
+              LINK DEVICE (LINK CODE)
+            </button>
+          </div>
+          <form id="gate-form">
+            <div class="field">
+              <label>Relay Server URL (use Mac LAN IP on phone, e.g. http://192.168.1.x:8787)</label>
+              <input id="f-server" type="text" value="${escapeHtml(savedServer)}" placeholder="http://192.168.1.x:8787" required />
+            </div>
+            <div class="field">
+              <label>${this.gateMode === "onboarding" ? "Redeem Code (ROOT-... or INV-...)" : "Device Link Code (LINK-...)"}</label>
+              <input id="f-code" type="text" placeholder="${this.gateMode === "onboarding" ? "INV-XXXX-XXXX-XXXX-XXXX" : "LINK-XXXX-XXXX-XXXX-XXXX"}" required autocomplete="off" />
+            </div>
+            ${
+              this.gateMode === "onboarding"
+                ? `<div class="field">
+                    <label>Callsign (visible only to linked peers)</label>
+                    <input id="f-callsign" type="text" placeholder="kirito" maxlength="24" required autocomplete="off" />
+                  </div>`
+                : ""
+            }
+            <div class="field">
+              <label>This Device Label (shown on radar click & in chat)</label>
+              <input id="f-label" type="text" value="${escapeHtml(defaultLabel)}" placeholder="mac / iphone / windows / android" maxlength="24" required autocomplete="off" />
+            </div>
+            <button class="gate-submit" type="submit" ${this.gateBusy ? "disabled" : ""}>
+              ${this.gateBusy ? "AUTHENTICATING & GENERATING E2EE KEYS..." : "REDEEM & INITIALIZE TERMINAL"}
+            </button>
+            ${this.gateError ? `<div class="gate-error">${escapeHtml(this.gateError)}</div>` : ""}
+          </form>
+        </div>
+      </div>
+    `;
+
+    this.root.querySelector("#tab-onboard")?.addEventListener("click", () => {
+      this.gateMode = "onboarding";
+      this.gateError = "";
+      this.renderGate();
+    });
+    this.root.querySelector("#tab-link")?.addEventListener("click", () => {
+      this.gateMode = "link";
+      this.gateError = "";
+      this.renderGate();
+    });
+
+    this.root.querySelector("#gate-form")?.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      if (this.gateBusy) return;
+      const server = (this.root.querySelector("#f-server") as HTMLInputElement).value.trim();
+      const code = (this.root.querySelector("#f-code") as HTMLInputElement).value.trim();
+      const label = (this.root.querySelector("#f-label") as HTMLInputElement).value.trim();
+      const callsignInput = this.root.querySelector("#f-callsign") as HTMLInputElement | null;
+      localStorage.setItem("dump_last_server_url", server);
+
+      this.gateBusy = true;
+      this.gateError = "";
+      this.renderGate();
+
+      try {
+        const snap =
+          this.gateMode === "onboarding"
+            ? await dumpApi.redeemOnboarding(server, code, callsignInput?.value.trim() ?? "", label)
+            : await dumpApi.redeemLink(server, code, label);
+        this.gateBusy = false;
+        this.applySnapshot(snap);
+      } catch (err) {
+        this.gateBusy = false;
+        this.gateError = String(err);
+        this.renderGate();
+      }
+    });
+  }
+
+  private renderShell() {
+    const snap = this.snapshot!;
+    const session = snap.session!;
+    const selectedPeer = snap.peers.find((p) => p.user_id === this.selectedPeerId) ?? null;
+
+    // Preserve prompt input value & focus across state re-renders
+    const prevInput = this.root.querySelector("#cmd-input") as HTMLInputElement | null;
+    const prevValue = prevInput?.value ?? "";
+    const hadFocus = document.activeElement === prevInput;
+
+    const existingCanvas = this.root.querySelector("#radar-canvas") as HTMLCanvasElement | null;
+    if (this.radar && !existingCanvas) {
+      this.radar.stop();
+      this.radar = null;
+    }
+
+    const peerRowsHtml =
+      snap.peers.length === 0
+        ? `<div class="peer-empty">No linked peers yet.<br/><br/>Run <strong>/invite</strong> to onboard someone, or <strong>/pair</strong> to link with an existing Dump user.</div>`
+        : snap.peers
+            .map((peer) => {
+              const anyOnline = peer.devices.some((d) => d.online);
+              const closest = this.getClosestTelemetry(peer);
+              const selected = peer.user_id === this.selectedPeerId ? "selected" : "";
+              const meta = closest
+                ? `${closest.arrow ?? ""} ${closest.distance_label ?? "LOC"} ${formatAge(closest.ts_ms)}`
+                : anyOnline
+                ? "ONLINE"
+                : "OFFLINE";
+              // NOTE: Unified single account ONLY in peer list — device labels stay hidden here!
+              return `
+                <div class="peer-row ${selected}" data-peer-id="${peer.user_id}">
+                  <div class="peer-name">
+                    <span class="dot ${anyOnline ? "online" : "offline"}">${anyOnline ? "●" : "○"}</span>
+                    <span>@${escapeHtml(peer.callsign)}</span>
+                  </div>
+                  <div class="peer-meta">${escapeHtml(meta)}</div>
+                </div>
+              `;
+            })
+            .join("");
+
+    const chatMessages = selectedPeer ? snap.messages[selectedPeer.user_id] ?? [] : [];
+    const combinedStreamHtml = this.buildStreamHtml(selectedPeer, chatMessages);
+
+    const chatDeviceDrawerHtml =
+      selectedPeer && this.showChatDevices
+        ? `
+        <div class="chat-device-drawer">
+          <div style="color:var(--warn);margin-bottom:4px;">ACTIVE DEVICES FOR @${escapeHtml(selectedPeer.callsign)} (${selectedPeer.devices.length})</div>
+          ${selectedPeer.devices
+            .map((d) => {
+              const telem = snap.locations[d.device_id];
+              const locTxt = telem
+                ? `${telem.lat.toFixed(4)}, ${telem.lon.toFixed(4)} (${telem.distance_label ?? "—"} ${telem.cardinal ?? ""})`
+                : "no live fix";
+              return `
+                <div class="chat-device-row">
+                  <span>
+                    <span class="dot ${d.online ? "online" : "offline"}">${d.online ? "●" : "○"}</span>
+                    <strong>${escapeHtml(selectedPeer.callsign)} (${escapeHtml(d.label)})</strong>
+                    <span style="color:var(--fg-dim)">[${escapeHtml(d.platform)}]</span>
+                  </span>
+                  <span style="color:var(--fg-dim)">${escapeHtml(locTxt)}</span>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      `
+        : "";
+
+    const telemetryInspectorHtml = this.buildTelemetryInspectorHtml();
+    const promptPath = selectedPeer ? `~/chat/${selectedPeer.callsign}` : "~";
+
+    this.root.innerHTML = `
+      <div class="shell">
+        <header class="topbar">
+          <div class="topbar-left">
+            <span class="brand">DUMP</span>
+            <span class="pill">@${escapeHtml(session.callsign)} (${escapeHtml(session.device_label)})</span>
+            <span class="pill ${snap.connected ? "ok" : "err"}">${snap.connected ? "WS: ONLINE" : "WS: RECONNECTING"}</span>
+            <span class="pill ${snap.precision === "ghost" ? "warn" : "ok"}">LOC: ${snap.precision.toUpperCase()}</span>
+            <span class="pill ok">E2EE: X25519</span>
+          </div>
+          <div class="topbar-right">
+            <div class="mobile-tabs">
+              <button data-mtab="peers" class="${this.mobileTab === "peers" ? "active" : ""}">PEERS</button>
+              <button data-mtab="chat" class="${this.mobileTab === "chat" ? "active" : ""}">CHAT</button>
+              <button data-mtab="radar" class="${this.mobileTab === "radar" ? "active" : ""}">RADAR</button>
+            </div>
+            <button id="btn-gps" class="${this.gpsWatchId !== null ? "active" : ""}">GPS</button>
+            <button id="btn-sim" class="${this.simTimerId !== null ? "active" : ""}">SIM</button>
+            <button id="btn-radar" class="${this.showRadar ? "active" : ""}">RADAR</button>
+            <button id="btn-theme">THEME</button>
+          </div>
+        </header>
+
+        <main class="workspace ${this.showRadar ? "" : "radar-hidden"}">
+          <section class="pane" data-mobile-hidden="${this.mobileTab !== "peers"}">
+            <div class="pane-header">
+              <span><strong>PEERS</strong> (${snap.peers.length})</span>
+              <span>NO-SEARCH</span>
+            </div>
+            <div class="peers-list">${peerRowsHtml}</div>
+          </section>
+
+          <section class="pane" data-mobile-hidden="${this.mobileTab !== "chat"}">
+            <div class="pane-header">
+              <span>
+                ${
+                  selectedPeer
+                    ? `CHANNEL: <strong>@${escapeHtml(selectedPeer.callsign)}</strong> [E2EE ✓]`
+                    : `CONSOLE: <strong>@${escapeHtml(session.callsign)}</strong>`
+                }
+              </span>
+              <span>
+                ${
+                  selectedPeer
+                    ? `<button id="btn-chat-devs" class="${this.showChatDevices ? "active" : ""}">
+                         ${selectedPeer.devices.length} DEVICE${selectedPeer.devices.length === 1 ? "" : "S"}
+                       </button>`
+                    : `<span>${snap.own_devices.length} OWN DEV</span>`
+                }
+              </span>
+            </div>
+            ${chatDeviceDrawerHtml}
+            <div class="stream" id="terminal-stream">${combinedStreamHtml}</div>
+          </section>
+
+          ${
+            this.showRadar
+              ? `
+            <section class="pane" data-mobile-hidden="${this.mobileTab !== "radar"}">
+              <div class="pane-header">
+                <span><strong>RADAR</strong> (CLICK BLIP FOR DEVICES)</span>
+                <span>${snap.my_location ? `${snap.my_location.lat.toFixed(3)},${snap.my_location.lon.toFixed(3)}` : "NO FIX"}</span>
+              </div>
+              <div class="radar-canvas-wrap">
+                <canvas id="radar-canvas"></canvas>
+              </div>
+              <div class="radar-controls">
+                ${[500, 2000, 10000, 50000]
+                  .map(
+                    (r) =>
+                      `<button data-range="${r}" class="${this.radarRange === r ? "active" : ""}">${
+                        r >= 1000 ? `${r / 1000}km` : `${r}m`
+                      }</button>`
+                  )
+                  .join("")}
+                ${
+                  this.inspectedRadarUserId
+                    ? `<button id="btn-clear-inspect">ALL</button>`
+                    : ""
+                }
+              </div>
+              <div class="telemetry-panel">${telemetryInspectorHtml}</div>
+            </section>
+          `
+              : ""
+          }
+        </main>
+
+        <footer class="footer">
+          <div class="quickbar">
+            <button data-qcmd="/invite">/invite</button>
+            <button data-qcmd="/pair">/pair</button>
+            <button data-qcmd="/link">/link</button>
+            <button data-qcmd="/devices">/devices</button>
+            <button data-qcmd="/whois">/whois</button>
+            <button data-qcmd="/loc live">/loc live</button>
+            <button data-qcmd="/loc fuzzy">/loc fuzzy</button>
+            <button data-qcmd="/loc ghost">/loc ghost</button>
+            <button data-qcmd="/simloc">/simloc</button>
+            <button data-qcmd="/help">/help</button>
+          </div>
+          <form class="prompt-form" id="cmd-form">
+            <span class="prompt-prefix">${escapeHtml(session.callsign)}@dump:${escapeHtml(promptPath)}$</span>
+            <input
+              id="cmd-input"
+              class="prompt-input"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="${selectedPeer ? `Message @${selectedPeer.callsign} or type /command...` : "Type /invite, /pair, /redeem <code>, or /help..."}"
+            />
+          </form>
+        </footer>
+      </div>
+    `;
+
+    // Restore prompt text & focus
+    const cmdInput = this.root.querySelector("#cmd-input") as HTMLInputElement;
+    cmdInput.value = prevValue;
+    if (hadFocus) cmdInput.focus();
+
+    // Auto-scroll stream
+    const streamEl = this.root.querySelector("#terminal-stream");
+    if (streamEl) streamEl.scrollTop = streamEl.scrollHeight;
+
+    // Bind events
+    this.bindShellEvents(cmdInput);
+
+    // Mount/refresh radar canvas
+    const canvas = this.root.querySelector("#radar-canvas") as HTMLCanvasElement | null;
+    if (canvas) {
+      if (this.radar) this.radar.stop();
+      this.radar = new TerminalRadar(canvas);
+      this.radar.rangeMeters = this.radarRange;
+      this.radar.onSelectUser = (userId) => {
+        this.inspectedRadarUserId = this.inspectedRadarUserId === userId ? null : userId;
+        this.render();
+        this.syncRadarData();
+      };
+      this.syncRadarData();
+      this.radar.start();
+    }
+  }
+
+  private buildStreamHtml(selectedPeer: PeerSummary | null, chatMessages: ClientSnapshot["messages"][string]): string {
+    const myUserId = this.snapshot?.session?.user_id;
+
+    type Entry =
+      | { ts: number; kind: "chat"; msg: ClientSnapshot["messages"][string][number] }
+      | { ts: number; kind: "sys"; log: SystemLogLine };
+
+    const entries: Entry[] = [
+      ...chatMessages.map((msg) => ({ ts: msg.sent_at_ms, kind: "chat" as const, msg })),
+      ...this.systemLogs.map((log) => ({ ts: log.ts_ms, kind: "sys" as const, log })),
+    ].sort((a, b) => a.ts - b.ts);
+
+    if (entries.length === 0 && selectedPeer) {
+      return `<div class="line line-sys">Encrypted channel with @${escapeHtml(selectedPeer.callsign)} ready. Say hello!</div>`;
+    }
+
+    return entries
+      .map((item) => {
+        if (item.kind === "sys") {
+          return `<div class="line line-sys ${item.log.kind}"><span class="line-ts">${formatClock(item.log.ts_ms)}</span>[SYS] ${escapeHtml(item.log.text)}</div>`;
+        }
+        const m = item.msg;
+        const isSelf = m.sender_user_id === myUserId;
+        // Inside chat, the device divider tag (iphone / mac) is visible!
+        return `
+          <div class="line">
+            <span class="line-ts">${formatClock(m.sent_at_ms)}</span><span class="line-author ${isSelf ? "self" : ""}">@${escapeHtml(m.sender_callsign)}</span><span class="line-dev">(${escapeHtml(m.sender_device_label)})</span>: ${escapeHtml(m.body)}
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  private buildTelemetryInspectorHtml(): string {
+    const snap = this.snapshot!;
+    const targetPeer = snap.peers.find((p) => p.user_id === this.inspectedRadarUserId) ?? null;
+
+    if (!targetPeer) {
+      // Overview list: unified peers only, click any row or radar blip to reveal per-device breakdown
+      if (snap.peers.length === 0) {
+        return `<div style="color:var(--fg-dim)">No peers on radar. Pair with someone using /invite or /pair.</div>`;
+      }
+      const rows = snap.peers
+        .map((peer) => {
+          const closest = this.getClosestTelemetry(peer);
+          return `
+            <div class="device-card" style="cursor:pointer" data-inspect-user="${peer.user_id}">
+              <div class="device-card-head">
+                <span>@${escapeHtml(peer.callsign)}</span>
+                <span>${closest ? `${closest.arrow ?? ""} ${closest.distance_label ?? "—"}` : "NO FIX"}</span>
+              </div>
+              <div style="color:var(--fg-dim);font-size:11px;">
+                Click to inspect live devices & coordinates
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+      return `<div class="telemetry-title"><span>RADAR TARGETS</span><span>CLICK TO INSPECT</span></div>${rows}`;
+    }
+
+    // Inspected peer -> reveal device divider (e.g. kirito (iphone), kirito (mac))!
+    const deviceCards = targetPeer.devices
+      .map((dev) => {
+        const telem = snap.locations[dev.device_id];
+        return `
+          <div class="device-card">
+            <div class="device-card-head">
+              <span>${escapeHtml(targetPeer.callsign)} (${escapeHtml(dev.label)})</span>
+              <span>${dev.online ? "● LIVE" : "○ OFF"}</span>
+            </div>
+            ${
+              telem
+                ? `
+              <div class="device-card-grid">
+                <span>POS: ${telem.lat.toFixed(5)}, ${telem.lon.toFixed(5)}</span>
+                <span>DIST: ${telem.distance_label ?? "—"} ${telem.arrow ?? ""}</span>
+                <span>BRG: ${telem.bearing_deg !== null ? `${Math.round(telem.bearing_deg)}° ${telem.cardinal ?? ""}` : "—"}</span>
+                <span>ACC: ±${Math.round(telem.accuracy_m)}m (${telem.precision})</span>
+                <span>SPD: ${telem.speed_mps !== null ? `${(telem.speed_mps * 3.6).toFixed(1)}km/h` : "0.0km/h"}</span>
+                <span>PING: ${formatAge(telem.ts_ms)} ago</span>
+              </div>
+            `
+                : `<div style="color:var(--fg-dim);font-size:11px;">No live coordinates reported from this device yet (${escapeHtml(dev.platform)}).</div>`
+            }
+          </div>
+        `;
+      })
+      .join("");
+
+    return `
+      <div class="telemetry-title">
+        <span>INSPECT: @${escapeHtml(targetPeer.callsign)} (${targetPeer.devices.length} DEVS)</span>
+        <button id="btn-chat-from-radar">CHAT</button>
+      </div>
+      ${deviceCards}
+    `;
+  }
+
+  private syncRadarData() {
+    if (!this.radar || !this.snapshot) return;
+    this.radar.rangeMeters = this.radarRange;
+    this.radar.inspectedUserId = this.inspectedRadarUserId;
+    this.radar.myLocation = this.snapshot.my_location;
+    this.radar.peers = this.snapshot.peers;
+    this.radar.locations = this.snapshot.locations;
+  }
+
+  private getClosestTelemetry(peer: PeerSummary) {
+    if (!this.snapshot) return null;
+    const list = peer.devices
+      .map((d) => this.snapshot!.locations[d.device_id])
+      .filter((t) => Boolean(t));
+    if (list.length === 0) return null;
+    return list.sort((a, b) => (a.distance_m ?? 1e12) - (b.distance_m ?? 1e12))[0];
+  }
+
+  private bindShellEvents(cmdInput: HTMLInputElement) {
+    this.root.querySelectorAll<HTMLElement>("[data-peer-id]").forEach((el) => {
+      el.addEventListener("click", () => {
+        this.selectedPeerId = el.dataset.peerId ?? null;
+        this.mobileTab = "chat";
+        this.render();
+      });
+    });
+
+    this.root.querySelectorAll<HTMLElement>("[data-inspect-user]").forEach((el) => {
+      el.addEventListener("click", () => {
+        this.inspectedRadarUserId = el.dataset.inspectUser ?? null;
+        this.render();
+        this.syncRadarData();
+      });
+    });
+
+    this.root.querySelector("#btn-chat-from-radar")?.addEventListener("click", () => {
+      if (this.inspectedRadarUserId) {
+        this.selectedPeerId = this.inspectedRadarUserId;
+        this.mobileTab = "chat";
+        this.render();
+      }
+    });
+
+    this.root.querySelector("#btn-clear-inspect")?.addEventListener("click", () => {
+      this.inspectedRadarUserId = null;
+      this.render();
+      this.syncRadarData();
+    });
+
+    this.root.querySelector("#btn-chat-devs")?.addEventListener("click", () => {
+      this.showChatDevices = !this.showChatDevices;
+      this.render();
+    });
+
+    this.root.querySelector("#btn-radar")?.addEventListener("click", () => {
+      this.showRadar = !this.showRadar;
+      this.render();
+    });
+
+    this.root.querySelector("#btn-theme")?.addEventListener("click", () => {
+      this.themeIdx = (this.themeIdx + 1) % THEMES.length;
+      document.documentElement.setAttribute("data-theme", THEMES[this.themeIdx]);
+      this.pushLog("info", `Switched terminal theme to "${THEMES[this.themeIdx]}".`);
+      this.render();
+    });
+
+    this.root.querySelector("#btn-gps")?.addEventListener("click", () => {
+      this.toggleRealGps();
+    });
+
+    this.root.querySelector("#btn-sim")?.addEventListener("click", () => {
+      this.toggleSimLocation();
+    });
+
+    this.root.querySelectorAll<HTMLElement>("[data-range]").forEach((el) => {
+      el.addEventListener("click", () => {
+        this.radarRange = Number(el.dataset.range) || 2000;
+        this.render();
+        this.syncRadarData();
+      });
+    });
+
+    this.root.querySelectorAll<HTMLElement>("[data-mtab]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const t = el.dataset.mtab as "peers" | "chat" | "radar";
+        this.mobileTab = t;
+        this.render();
+      });
+    });
+
+    this.root.querySelectorAll<HTMLElement>("[data-qcmd]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const q = el.dataset.qcmd ?? "";
+        void this.executeInput(q);
+      });
+    });
+
+    this.root.querySelector("#cmd-form")?.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const val = cmdInput.value.trim();
+      if (!val) return;
+      cmdInput.value = "";
+      this.commandHistory.unshift(val);
+      if (this.commandHistory.length > 50) this.commandHistory.pop();
+      this.historyIdx = -1;
+      await this.executeInput(val);
+    });
+
+    cmdInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        if (this.historyIdx + 1 < this.commandHistory.length) {
+          this.historyIdx++;
+          cmdInput.value = this.commandHistory[this.historyIdx];
+        }
+      } else if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        if (this.historyIdx > 0) {
+          this.historyIdx--;
+          cmdInput.value = this.commandHistory[this.historyIdx];
+        } else {
+          this.historyIdx = -1;
+          cmdInput.value = "";
+        }
+      }
+    });
+  }
+
+  private async executeInput(raw: string) {
+    if (!raw.startsWith("/")) {
+      if (!this.selectedPeerId) {
+        this.pushLog("warn", "No active chat selected. Select a peer or run /invite or /pair first.");
+        this.render();
+        return;
+      }
+      try {
+        await dumpApi.sendChatMessage(this.selectedPeerId, raw);
+      } catch (err) {
+        this.pushLog("err", String(err));
+        this.render();
+      }
+      return;
+    }
+
+    const parts = raw.slice(1).trim().split(/\s+/);
+    const cmd = (parts[0] ?? "").toLowerCase();
+    const args = parts.slice(1);
+
+    try {
+      switch (cmd) {
+        case "help": {
+          this.pushLog(
+            "info",
+            [
+              "COMMANDS:",
+              "  /invite                 Mint single-use INV code (new account + auto-pair with you)",
+              "  /pair                   Mint single-use PAIR code (connect with existing user)",
+              "  /link                   Mint single-use LINK code (add another device to YOUR account)",
+              "  /redeem <PAIR-CODE>     Redeem a peer's PAIR code (zero user search)",
+              "  /chat <@callsign>       Switch active chat channel",
+              "  /devices                List your own linked devices (e.g. mac, iphone)",
+              "  /whois [@callsign]      Inspect peer devices, E2EE fingerprints & telemetry",
+              "  /loc <live|fuzzy|ghost> Set location precision",
+              "  /simloc [lat lon]       Send/toggle simulated live GPS movement for testing",
+              "  /radar                  Toggle radar pane",
+              "  /theme <name>           Switch theme (phosphor, amber, cyan, mono)",
+              "  /revoke <@callsign>     Permanently sever peer link",
+              "  /clear                  Clear local system console lines",
+              "  /logout                 Sign out this device",
+            ].join("\n")
+          );
+          break;
+        }
+        case "invite": {
+          const res = await dumpApi.createRedeemCode("INV");
+          this.pushLog(
+            "code",
+            `INVITE CODE (single-use, 24h — logs new user in & auto-pairs with you):\n${res.code}`
+          );
+          break;
+        }
+        case "pair": {
+          const res = await dumpApi.createRedeemCode("PAIR");
+          this.pushLog(
+            "code",
+            `PAIR CODE (single-use, 15m — send to an existing Dump user to connect):\n${res.code}`
+          );
+          break;
+        }
+        case "link": {
+          const res = await dumpApi.createRedeemCode("LINK");
+          this.pushLog(
+            "code",
+            `DEVICE LINK CODE (single-use, 5m — redeem on your iPhone/Mac/Windows/Android):\n${res.code}`
+          );
+          break;
+        }
+        case "redeem": {
+          const code = args[0];
+          if (!code) {
+            this.pushLog("warn", "Usage: /redeem PAIR-XXXX-XXXX-XXXX-XXXX");
+          } else {
+            const peer = await dumpApi.redeemPairCode(code);
+            this.selectedPeerId = peer.user_id;
+            this.pushLog("ok", `Paired with @${peer.callsign} (${peer.devices.length} device(s))! E2EE ready.`);
+          }
+          break;
+        }
+        case "chat": {
+          const target = (args[0] ?? "").replace(/^@/, "").toLowerCase();
+          const peer = this.snapshot?.peers.find((p) => p.callsign.toLowerCase() === target);
+          if (!peer) {
+            this.pushLog("warn", `No linked peer named @${target}`);
+          } else {
+            this.selectedPeerId = peer.user_id;
+            this.pushLog("info", `Switched channel to @${peer.callsign}`);
+          }
+          break;
+        }
+        case "devices": {
+          const devs = this.snapshot?.own_devices ?? [];
+          const myId = this.snapshot?.session?.device_id;
+          const lines = devs.map(
+            (d) =>
+              `  ${d.online ? "●" : "○"} ${this.snapshot?.session?.callsign} (${d.label}) [${d.platform}] ${
+                d.device_id === myId ? "<THIS DEVICE>" : ""
+              }`
+          );
+          this.pushLog("info", `YOUR LINKED DEVICES (${devs.length}):\n${lines.join("\n")}`);
+          break;
+        }
+        case "whois": {
+          const peer = args[0]
+            ? this.snapshot?.peers.find(
+                (p) => p.callsign.toLowerCase() === args[0].replace(/^@/, "").toLowerCase()
+              )
+            : this.snapshot?.peers.find((p) => p.user_id === this.selectedPeerId);
+          if (!peer) {
+            this.pushLog("warn", "Usage: /whois @callsign (or select a peer first)");
+          } else {
+            const info = await dumpApi.getWhois(peer.user_id);
+            const lines = info.devices.map((d) => {
+              const loc = d.telemetry
+                ? ` | POS ${d.telemetry.lat.toFixed(4)},${d.telemetry.lon.toFixed(4)} (${d.telemetry.distance_label ?? "—"})`
+                : "";
+              return `  ${d.online ? "●" : "○"} ${info.callsign} (${d.label}) [${d.platform}] FP=${d.fingerprint}${loc}`;
+            });
+            this.pushLog(
+              "info",
+              `WHOIS @${info.callsign} (share=${info.share_mode_from_me}):\n${lines.join("\n")}`
+            );
+          }
+          break;
+        }
+        case "loc": {
+          const mode = (args[0] ?? "").toLowerCase() as LocationPrecision;
+          if (!["live", "fuzzy", "ghost"].includes(mode)) {
+            this.pushLog("warn", "Usage: /loc live | fuzzy | ghost");
+          } else {
+            await dumpApi.setLocationPrecision(mode, null);
+            this.pushLog("ok", `Location precision set to ${mode.toUpperCase()}.`);
+          }
+          break;
+        }
+        case "simloc": {
+          if (args.length >= 2) {
+            const lat = Number(args[0]);
+            const lon = Number(args[1]);
+            if (Number.isFinite(lat) && Number.isFinite(lon)) {
+              await dumpApi.publishLocation(lat, lon, 6.0, 45.0, 1.4);
+              this.pushLog("ok", `Published manual GPS pin: ${lat.toFixed(5)}, ${lon.toFixed(5)}`);
+            } else {
+              this.pushLog("warn", "Usage: /simloc [lat lon]");
+            }
+          } else {
+            this.toggleSimLocation();
+          }
+          break;
+        }
+        case "radar": {
+          this.showRadar = !this.showRadar;
+          break;
+        }
+        case "theme": {
+          const name = (args[0] ?? "").toLowerCase();
+          const idx = THEMES.indexOf(name as (typeof THEMES)[number]);
+          if (idx >= 0) {
+            this.themeIdx = idx;
+            document.documentElement.setAttribute("data-theme", THEMES[idx]);
+            this.pushLog("info", `Theme set to ${THEMES[idx]}.`);
+          } else {
+            this.pushLog("warn", `Themes: ${THEMES.join(", ")}`);
+          }
+          break;
+        }
+        case "revoke": {
+          const target = (args[0] ?? "").replace(/^@/, "").toLowerCase();
+          const peer = this.snapshot?.peers.find((p) => p.callsign.toLowerCase() === target);
+          if (!peer) {
+            this.pushLog("warn", "Usage: /revoke @callsign");
+          } else {
+            await dumpApi.revokePeer(peer.user_id);
+            this.pushLog("warn", `Revoked peer link with @${peer.callsign}.`);
+          }
+          break;
+        }
+        case "clear": {
+          this.systemLogs = [];
+          break;
+        }
+        case "logout": {
+          this.stopAllLocationLoops();
+          await dumpApi.logout();
+          this.systemLogs = [];
+          return;
+        }
+        default:
+          this.pushLog("warn", `Unknown command /${cmd}. Type /help.`);
+      }
+    } catch (err) {
+      this.pushLog("err", String(err));
+    }
+    this.render();
+  }
+
+  private toggleRealGps() {
+    if (this.gpsWatchId !== null) {
+      navigator.geolocation.clearWatch(this.gpsWatchId);
+      this.gpsWatchId = null;
+      this.pushLog("info", "Live OS GPS watcher stopped.");
+      this.render();
+      return;
+    }
+    if (!("geolocation" in navigator)) {
+      this.pushLog("warn", "Geolocation API unavailable here; use /simloc to test.");
+      this.render();
+      return;
+    }
+    this.pushLog("info", "Starting live OS geolocation stream...");
+    this.gpsWatchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        void dumpApi.publishLocation(
+          pos.coords.latitude,
+          pos.coords.longitude,
+          pos.coords.accuracy ?? 10,
+          pos.coords.heading,
+          pos.coords.speed
+        );
+      },
+      (err) => {
+        this.pushLog("warn", `GPS error (${err.message}). You can use /simloc for desktop testing.`);
+        if (this.gpsWatchId !== null) {
+          navigator.geolocation.clearWatch(this.gpsWatchId);
+          this.gpsWatchId = null;
+        }
+        this.render();
+      },
+      { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
+    );
+    this.render();
+  }
+
+  private toggleSimLocation() {
+    if (this.simTimerId !== null) {
+      window.clearInterval(this.simTimerId);
+      this.simTimerId = null;
+      this.pushLog("info", "Simulated GPS beacon stopped.");
+      this.render();
+      return;
+    }
+
+    // Seed each device slightly differently around a base point so multi-device blips visibly separate on radar!
+    const devSeed = hashString(this.snapshot?.session?.device_id ?? "dump");
+    const baseLat = 35.6595 + ((devSeed % 100) - 50) * 0.00018;
+    const baseLon = 139.7004 + (((devSeed >> 8) % 100) - 50) * 0.00022;
+
+    const emitStep = () => {
+      this.simAngle += 0.25;
+      const lat = baseLat + Math.sin(this.simAngle) * 0.0022;
+      const lon = baseLon + Math.cos(this.simAngle) * 0.0025;
+      const heading = ((this.simAngle * 180) / Math.PI + 90) % 360;
+      void dumpApi.publishLocation(lat, lon, 7.5, heading, 1.8);
+    };
+
+    emitStep();
+    this.simTimerId = window.setInterval(emitStep, 3000);
+    this.pushLog("ok", "Simulated live GPS beacon active (publishing E2EE coordinates every 3s).");
+    this.render();
+  }
+
+  private stopAllLocationLoops() {
+    if (this.gpsWatchId !== null) {
+      navigator.geolocation.clearWatch(this.gpsWatchId);
+      this.gpsWatchId = null;
+    }
+    if (this.simTimerId !== null) {
+      window.clearInterval(this.simTimerId);
+      this.simTimerId = null;
+    }
+  }
+}
+
+function detectDefaultDeviceLabel(): string {
+  const ua = navigator.userAgent.toLowerCase();
+  if (ua.includes("iphone")) return "iphone";
+  if (ua.includes("ipad")) return "ipad";
+  if (ua.includes("android")) return "android";
+  if (ua.includes("mac")) return "mac";
+  if (ua.includes("win")) return "windows";
+  return "terminal";
+}
+
+function formatClock(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function formatAge(ms: number): string {
+  const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m`;
+  return `${Math.floor(min / 60)}h`;
+}
+
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function hashString(s: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return Math.abs(h);
+}
+
+const appRoot = document.getElementById("app");
+if (appRoot) {
+  const app = new DumpApp(appRoot);
+  void app.init();
+}

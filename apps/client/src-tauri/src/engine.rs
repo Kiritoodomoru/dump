@@ -1,0 +1,1002 @@
+use crate::storage::{ProfileStore, StoredProfile};
+use chrono::Utc;
+use dump_crypto::{safety_fingerprint, DeviceKeyBundle, CONTEXT_CHAT, CONTEXT_LOCATION};
+use dump_geo::{
+    compass_cardinal, format_distance, fuzz_coordinates, haversine_distance_m, initial_bearing_deg,
+};
+use dump_protocol::{
+    ApiError, AuthSessionResponse, ChallengeRequest, ChallengeResponse, ChatPayload,
+    ClientWsMessage, CodeType, CreateCodeRequest, CreateCodeResponse, DeviceInfo,
+    LocationPayload, LocationPrecision, PeerSummary, Platform, RedeemLinkRequest,
+    RedeemOnboardingRequest, RedeemPairRequest, RedeemPairResponse, RevokeDeviceRequest,
+    RevokePeerRequest, ServerWsMessage, UpdateShareModeRequest, VerifyChallengeRequest,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter};
+use tokio::sync::{mpsc, RwLock};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tracing::{info, warn};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MyLocation {
+    pub lat: f64,
+    pub lon: f64,
+    pub accuracy_m: f32,
+    pub heading_deg: Option<f32>,
+    pub speed_mps: Option<f32>,
+    pub ts_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveDeviceTelemetry {
+    pub user_id: Uuid,
+    pub device_id: Uuid,
+    pub callsign: String,
+    pub device_label: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub accuracy_m: f32,
+    pub heading_deg: Option<f32>,
+    pub speed_mps: Option<f32>,
+    pub precision: LocationPrecision,
+    pub ts_ms: i64,
+    pub distance_m: Option<f64>,
+    pub distance_label: Option<String>,
+    pub bearing_deg: Option<f64>,
+    pub cardinal: Option<String>,
+    pub arrow: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub server_url: String,
+    pub user_id: Uuid,
+    pub device_id: Uuid,
+    pub callsign: String,
+    pub device_label: String,
+    pub platform: Platform,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientSnapshot {
+    pub session: Option<SessionSummary>,
+    pub connected: bool,
+    pub precision: LocationPrecision,
+    pub peers: Vec<PeerSummary>,
+    pub own_devices: Vec<DeviceInfo>,
+    pub messages: HashMap<Uuid, Vec<ChatPayload>>,
+    pub locations: HashMap<Uuid, LiveDeviceTelemetry>,
+    pub my_location: Option<MyLocation>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WhoisDeviceEntry {
+    pub device_id: Uuid,
+    pub label: String,
+    pub platform: Platform,
+    pub online: bool,
+    pub fingerprint: String,
+    pub last_seen_ms: i64,
+    pub telemetry: Option<LiveDeviceTelemetry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WhoisInfo {
+    pub user_id: Uuid,
+    pub callsign: String,
+    pub linked_at_ms: i64,
+    pub share_mode_from_me: LocationPrecision,
+    pub devices: Vec<WhoisDeviceEntry>,
+}
+
+struct InnerState {
+    profile: Option<StoredProfile>,
+    peers: Vec<PeerSummary>,
+    own_devices: Vec<DeviceInfo>,
+    locations: HashMap<Uuid, LiveDeviceTelemetry>,
+    my_location: Option<MyLocation>,
+    connected: bool,
+    ws_tx: Option<mpsc::UnboundedSender<ClientWsMessage>>,
+    ws_task: Option<tauri::async_runtime::JoinHandle<()>>,
+}
+
+pub struct ClientEngine {
+    app: AppHandle,
+    store: ProfileStore,
+    http: reqwest::Client,
+    inner: RwLock<InnerState>,
+}
+
+impl ClientEngine {
+    pub fn new(app: AppHandle, store: ProfileStore) -> Arc<Self> {
+        let loaded = store.load();
+        let engine = Arc::new(Self {
+            app,
+            store,
+            http: reqwest::Client::new(),
+            inner: RwLock::new(InnerState {
+                profile: loaded,
+                peers: Vec::new(),
+                own_devices: Vec::new(),
+                locations: HashMap::new(),
+                my_location: None,
+                connected: false,
+                ws_tx: None,
+                ws_task: None,
+            }),
+        });
+
+        let eng_clone = engine.clone();
+        tauri::async_runtime::spawn(async move {
+            if eng_clone.has_profile().await {
+                eng_clone.start_ws_loop().await;
+            }
+        });
+
+        engine
+    }
+
+    async fn has_profile(&self) -> bool {
+        self.inner.read().await.profile.is_some()
+    }
+
+    pub async fn snapshot(&self) -> ClientSnapshot {
+        let guard = self.inner.read().await;
+        let (session, precision, messages) = match &guard.profile {
+            Some(p) => (
+                Some(SessionSummary {
+                    server_url: p.server_url.clone(),
+                    user_id: p.user_id,
+                    device_id: p.device_id,
+                    callsign: p.callsign.clone(),
+                    device_label: p.device_label.clone(),
+                    platform: Platform::current(),
+                    fingerprint: safety_fingerprint(&p.keys.ed25519_pubkey_b64),
+                }),
+                p.precision,
+                p.messages.clone(),
+            ),
+            None => (None, LocationPrecision::Live, HashMap::new()),
+        };
+
+        ClientSnapshot {
+            session,
+            connected: guard.connected,
+            precision,
+            peers: guard.peers.clone(),
+            own_devices: guard.own_devices.clone(),
+            messages,
+            locations: guard.locations.clone(),
+            my_location: guard.my_location.clone(),
+        }
+    }
+
+    async fn emit_snapshot(&self) {
+        let snap = self.snapshot().await;
+        let _ = self.app.emit("dump://state", snap);
+    }
+
+    pub async fn redeem_onboarding(
+        self: &Arc<Self>,
+        server_url: String,
+        code: String,
+        callsign: String,
+        device_label: String,
+    ) -> Result<ClientSnapshot, String> {
+        let base = normalize_server_url(&server_url);
+        let keys = DeviceKeyBundle::generate();
+        let req = RedeemOnboardingRequest {
+            code: code.trim().to_string(),
+            callsign: callsign.trim().to_string(),
+            device_label: device_label.trim().to_string(),
+            platform: Platform::current(),
+            ed25519_pubkey: keys.ed25519_pubkey_b64.clone(),
+            x25519_pubkey: keys.x25519_pubkey_b64.clone(),
+        };
+
+        let resp = self
+            .http
+            .post(format!("{}/v1/redeem/onboarding", base))
+            .json(&req)
+            .send()
+            .await
+            .map_err(|e| format!("Network error connecting to {}: {}", base, e))?;
+
+        let auth: AuthSessionResponse = parse_api_response(resp).await?;
+        self.apply_new_session(base, keys, auth).await?;
+        Ok(self.snapshot().await)
+    }
+
+    pub async fn redeem_link(
+        self: &Arc<Self>,
+        server_url: String,
+        code: String,
+        device_label: String,
+    ) -> Result<ClientSnapshot, String> {
+        let base = normalize_server_url(&server_url);
+        let keys = DeviceKeyBundle::generate();
+        let req = RedeemLinkRequest {
+            code: code.trim().to_string(),
+            device_label: device_label.trim().to_string(),
+            platform: Platform::current(),
+            ed25519_pubkey: keys.ed25519_pubkey_b64.clone(),
+            x25519_pubkey: keys.x25519_pubkey_b64.clone(),
+        };
+
+        let resp = self
+            .http
+            .post(format!("{}/v1/redeem/link", base))
+            .json(&req)
+            .send()
+            .await
+            .map_err(|e| format!("Network error connecting to {}: {}", base, e))?;
+
+        let auth: AuthSessionResponse = parse_api_response(resp).await?;
+        self.apply_new_session(base, keys, auth).await?;
+        Ok(self.snapshot().await)
+    }
+
+    async fn apply_new_session(
+        self: &Arc<Self>,
+        server_url: String,
+        keys: DeviceKeyBundle,
+        auth: AuthSessionResponse,
+    ) -> Result<(), String> {
+        let profile = StoredProfile {
+            server_url,
+            user_id: auth.user_id,
+            device_id: auth.device_id,
+            callsign: auth.callsign,
+            device_label: auth.device_label,
+            auth_token: auth.auth_token,
+            keys,
+            precision: LocationPrecision::Live,
+            messages: HashMap::new(),
+        };
+        self.store.save(&profile)?;
+
+        {
+            let mut guard = self.inner.write().await;
+            if let Some(task) = guard.ws_task.take() {
+                task.abort();
+            }
+            guard.profile = Some(profile);
+            guard.peers = auth.peers;
+            guard.own_devices = auth.own_devices;
+            guard.locations.clear();
+            guard.connected = false;
+            guard.ws_tx = None;
+        }
+
+        self.start_ws_loop().await;
+        self.emit_snapshot().await;
+        Ok(())
+    }
+
+    pub async fn logout(&self) -> Result<(), String> {
+        let mut guard = self.inner.write().await;
+        if let Some(task) = guard.ws_task.take() {
+            task.abort();
+        }
+        guard.profile = None;
+        guard.peers.clear();
+        guard.own_devices.clear();
+        guard.locations.clear();
+        guard.my_location = None;
+        guard.connected = false;
+        guard.ws_tx = None;
+        drop(guard);
+
+        self.store.clear()?;
+        self.emit_snapshot().await;
+        Ok(())
+    }
+
+    pub async fn create_redeem_code(
+        &self,
+        code_type: CodeType,
+        ttl_secs: Option<u64>,
+    ) -> Result<CreateCodeResponse, String> {
+        let (base, token) = self.require_auth().await?;
+        let resp = self
+            .http
+            .post(format!("{}/v1/codes", base))
+            .bearer_auth(token)
+            .json(&CreateCodeRequest {
+                code_type,
+                ttl_secs,
+            })
+            .send()
+            .await
+            .map_err(|e| format!("Request failed: {}", e))?;
+        parse_api_response(resp).await
+    }
+
+    pub async fn redeem_pair_code(&self, code: String) -> Result<PeerSummary, String> {
+        let (base, token) = self.require_auth().await?;
+        let resp = self
+            .http
+            .post(format!("{}/v1/peers/redeem", base))
+            .bearer_auth(token)
+            .json(&RedeemPairRequest {
+                code: code.trim().to_string(),
+            })
+            .send()
+            .await
+            .map_err(|e| format!("Request failed: {}", e))?;
+        let parsed: RedeemPairResponse = parse_api_response(resp).await?;
+
+        {
+            let mut guard = self.inner.write().await;
+            upsert_peer(&mut guard.peers, parsed.peer.clone());
+        }
+        self.emit_snapshot().await;
+        Ok(parsed.peer)
+    }
+
+    pub async fn send_chat_message(
+        &self,
+        peer_user_id: Uuid,
+        body: String,
+    ) -> Result<ChatPayload, String> {
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            return Err("Message cannot be empty".into());
+        }
+
+        let (payload, envelopes, ws_tx) = {
+            let mut guard = self.inner.write().await;
+            let profile = guard
+                .profile
+                .as_ref()
+                .ok_or_else(|| "Not logged in".to_string())?
+                .clone();
+
+            let peer = guard
+                .peers
+                .iter()
+                .find(|p| p.user_id == peer_user_id)
+                .ok_or_else(|| "Peer not found".to_string())?
+                .clone();
+
+            let msg_id = Uuid::now_v7();
+            let payload = ChatPayload {
+                msg_id,
+                conversation_peer_id: peer_user_id,
+                sender_user_id: profile.user_id,
+                sender_device_id: profile.device_id,
+                sender_callsign: profile.callsign.clone(),
+                sender_device_label: profile.device_label.clone(),
+                body: trimmed.to_string(),
+                sent_at_ms: Utc::now().timestamp_millis(),
+            };
+            let plaintext = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+
+            let mut envelopes = Vec::new();
+            // Encrypt individually for each of the peer's devices
+            for dev in &peer.devices {
+                let env = profile
+                    .keys
+                    .encrypt_for(dev.device_id, &dev.x25519_pubkey, CONTEXT_CHAT, &plaintext)
+                    .map_err(|e| format!("E2EE encrypt failed: {}", e))?;
+                envelopes.push(env);
+            }
+            // Also encrypt for our own other linked devices (multi-device sent sync)
+            for my_dev in &guard.own_devices {
+                if my_dev.device_id != profile.device_id {
+                    if let Ok(env) = profile.keys.encrypt_for(
+                        my_dev.device_id,
+                        &my_dev.x25519_pubkey,
+                        CONTEXT_CHAT,
+                        &plaintext,
+                    ) {
+                        envelopes.push(env);
+                    }
+                }
+            }
+
+            if let Some(p_mut) = guard.profile.as_mut() {
+                p_mut
+                    .messages
+                    .entry(peer_user_id)
+                    .or_default()
+                    .push(payload.clone());
+                let _ = self.store.save(p_mut);
+            }
+
+            (payload, envelopes, guard.ws_tx.clone())
+        };
+
+        if let Some(tx) = ws_tx {
+            let _ = tx.send(ClientWsMessage::SendChat {
+                msg_id: payload.msg_id,
+                recipient_user_id: peer_user_id,
+                envelopes,
+            });
+        } else {
+            return Err("Relay WebSocket is disconnected; message saved locally only".into());
+        }
+
+        let _ = self.app.emit("dump://chat", payload.clone());
+        self.emit_snapshot().await;
+        Ok(payload)
+    }
+
+    pub async fn publish_location(
+        &self,
+        lat: f64,
+        lon: f64,
+        accuracy_m: f32,
+        heading_deg: Option<f32>,
+        speed_mps: Option<f32>,
+    ) -> Result<MyLocation, String> {
+        let now = Utc::now().timestamp_millis();
+        let my_loc = MyLocation {
+            lat,
+            lon,
+            accuracy_m,
+            heading_deg,
+            speed_mps,
+            ts_ms: now,
+        };
+
+        let (ws_msg_opt, ws_tx) = {
+            let mut guard = self.inner.write().await;
+            guard.my_location = Some(my_loc.clone());
+
+            // Recompute relative distances/bearings for all known peer devices
+            for telem in guard.locations.values_mut() {
+                recompute_relative(telem, Some(&my_loc));
+            }
+
+            let Some(profile) = guard.profile.clone() else {
+                return Err("Not logged in".into());
+            };
+
+            if profile.precision == LocationPrecision::Ghost {
+                (Some(ClientWsMessage::ClearLocation), guard.ws_tx.clone())
+            } else {
+                let mut envelopes = Vec::new();
+                for peer in &guard.peers {
+                    let effective_mode = match (profile.precision, peer.share_mode_from_me) {
+                        (LocationPrecision::Ghost, _) | (_, LocationPrecision::Ghost) => {
+                            LocationPrecision::Ghost
+                        }
+                        (LocationPrecision::Fuzzy, _) | (_, LocationPrecision::Fuzzy) => {
+                            LocationPrecision::Fuzzy
+                        }
+                        _ => LocationPrecision::Live,
+                    };
+                    if effective_mode == LocationPrecision::Ghost {
+                        continue;
+                    }
+
+                    let (send_lat, send_lon) = if effective_mode == LocationPrecision::Fuzzy {
+                        fuzz_coordinates(lat, lon)
+                    } else {
+                        (lat, lon)
+                    };
+
+                    let payload = LocationPayload {
+                        sender_user_id: profile.user_id,
+                        sender_device_id: profile.device_id,
+                        sender_callsign: profile.callsign.clone(),
+                        sender_device_label: profile.device_label.clone(),
+                        lat: send_lat,
+                        lon: send_lon,
+                        accuracy_m: if effective_mode == LocationPrecision::Fuzzy {
+                            1000.0
+                        } else {
+                            accuracy_m
+                        },
+                        heading_deg,
+                        speed_mps,
+                        precision: effective_mode,
+                        ts_ms: now,
+                    };
+                    if let Ok(plain) = serde_json::to_vec(&payload) {
+                        for dev in &peer.devices {
+                            if let Ok(env) = profile.keys.encrypt_for(
+                                dev.device_id,
+                                &dev.x25519_pubkey,
+                                CONTEXT_LOCATION,
+                                &plain,
+                            ) {
+                                envelopes.push(env);
+                            }
+                        }
+                    }
+                }
+
+                // Also share exact location with our own other linked devices
+                let own_payload = LocationPayload {
+                    sender_user_id: profile.user_id,
+                    sender_device_id: profile.device_id,
+                    sender_callsign: profile.callsign.clone(),
+                    sender_device_label: profile.device_label.clone(),
+                    lat,
+                    lon,
+                    accuracy_m,
+                    heading_deg,
+                    speed_mps,
+                    precision: profile.precision,
+                    ts_ms: now,
+                };
+                if let Ok(plain) = serde_json::to_vec(&own_payload) {
+                    for my_dev in &guard.own_devices {
+                        if my_dev.device_id != profile.device_id {
+                            if let Ok(env) = profile.keys.encrypt_for(
+                                my_dev.device_id,
+                                &my_dev.x25519_pubkey,
+                                CONTEXT_LOCATION,
+                                &plain,
+                            ) {
+                                envelopes.push(env);
+                            }
+                        }
+                    }
+                }
+
+                (
+                    if envelopes.is_empty() {
+                        None
+                    } else {
+                        Some(ClientWsMessage::SendLocation { envelopes })
+                    },
+                    guard.ws_tx.clone(),
+                )
+            }
+        };
+
+        if let (Some(msg), Some(tx)) = (ws_msg_opt, ws_tx) {
+            let _ = tx.send(msg);
+        }
+        self.emit_snapshot().await;
+        Ok(my_loc)
+    }
+
+    pub async fn set_location_precision(
+        &self,
+        mode: LocationPrecision,
+        peer_user_id: Option<Uuid>,
+    ) -> Result<LocationPrecision, String> {
+        let (base, token) = self.require_auth().await?;
+        let resp = self
+            .http
+            .post(format!("{}/v1/peers/share-mode", base))
+            .bearer_auth(token)
+            .json(&UpdateShareModeRequest { peer_user_id, mode })
+            .send()
+            .await
+            .map_err(|e| format!("Request failed: {}", e))?;
+        let _: serde_json::Value = parse_api_response(resp).await?;
+
+        let ws_tx = {
+            let mut guard = self.inner.write().await;
+            match peer_user_id {
+                Some(pid) => {
+                    if let Some(peer) = guard.peers.iter_mut().find(|p| p.user_id == pid) {
+                        peer.share_mode_from_me = mode;
+                    }
+                }
+                None => {
+                    if let Some(p) = guard.profile.as_mut() {
+                        p.precision = mode;
+                        let _ = self.store.save(p);
+                    }
+                    for peer in &mut guard.peers {
+                        peer.share_mode_from_me = mode;
+                    }
+                }
+            }
+            guard.ws_tx.clone()
+        };
+
+        if mode == LocationPrecision::Ghost && peer_user_id.is_none() {
+            if let Some(tx) = ws_tx {
+                let _ = tx.send(ClientWsMessage::ClearLocation);
+            }
+        }
+        self.emit_snapshot().await;
+        Ok(mode)
+    }
+
+    pub async fn revoke_peer(&self, peer_user_id: Uuid) -> Result<(), String> {
+        let (base, token) = self.require_auth().await?;
+        let resp = self
+            .http
+            .post(format!("{}/v1/peers/revoke", base))
+            .bearer_auth(token)
+            .json(&RevokePeerRequest { peer_user_id })
+            .send()
+            .await
+            .map_err(|e| format!("Request failed: {}", e))?;
+        let _: serde_json::Value = parse_api_response(resp).await?;
+
+        {
+            let mut guard = self.inner.write().await;
+            guard.peers.retain(|p| p.user_id != peer_user_id);
+            guard.locations.retain(|_, l| l.user_id != peer_user_id);
+        }
+        self.emit_snapshot().await;
+        Ok(())
+    }
+
+    pub async fn revoke_device(&self, device_id: Uuid) -> Result<(), String> {
+        let (base, token) = self.require_auth().await?;
+        let resp = self
+            .http
+            .post(format!("{}/v1/devices/revoke", base))
+            .bearer_auth(token)
+            .json(&RevokeDeviceRequest { device_id })
+            .send()
+            .await
+            .map_err(|e| format!("Request failed: {}", e))?;
+        let _: serde_json::Value = parse_api_response(resp).await?;
+
+        {
+            let mut guard = self.inner.write().await;
+            guard.own_devices.retain(|d| d.device_id != device_id);
+        }
+        self.emit_snapshot().await;
+        Ok(())
+    }
+
+    pub async fn get_whois(&self, peer_user_id: Uuid) -> Result<WhoisInfo, String> {
+        let guard = self.inner.read().await;
+        let peer = guard
+            .peers
+            .iter()
+            .find(|p| p.user_id == peer_user_id)
+            .ok_or_else(|| "Peer not found".to_string())?;
+
+        let devices = peer
+            .devices
+            .iter()
+            .map(|d| WhoisDeviceEntry {
+                device_id: d.device_id,
+                label: d.label.clone(),
+                platform: d.platform,
+                online: d.online,
+                fingerprint: safety_fingerprint(&d.ed25519_pubkey),
+                last_seen_ms: d.last_seen_ms,
+                telemetry: guard.locations.get(&d.device_id).cloned(),
+            })
+            .collect();
+
+        Ok(WhoisInfo {
+            user_id: peer.user_id,
+            callsign: peer.callsign.clone(),
+            linked_at_ms: peer.linked_at_ms,
+            share_mode_from_me: peer.share_mode_from_me,
+            devices,
+        })
+    }
+
+    async fn require_auth(&self) -> Result<(String, String), String> {
+        let guard = self.inner.read().await;
+        let p = guard
+            .profile
+            .as_ref()
+            .ok_or_else(|| "Not logged in".to_string())?;
+        Ok((p.server_url.clone(), p.auth_token.clone()))
+    }
+
+    async fn refresh_token_via_ed25519(&self) -> Result<String, String> {
+        let (base, device_id, keys) = {
+            let guard = self.inner.read().await;
+            let p = guard
+                .profile
+                .as_ref()
+                .ok_or_else(|| "No profile".to_string())?;
+            (p.server_url.clone(), p.device_id, p.keys.clone())
+        };
+
+        let chal_resp = self
+            .http
+            .post(format!("{}/v1/auth/challenge", base))
+            .json(&ChallengeRequest { device_id })
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let chal: ChallengeResponse = parse_api_response(chal_resp).await?;
+
+        let sig = keys.sign(chal.nonce.as_bytes()).map_err(|e| e.to_string())?;
+        let verify_resp = self
+            .http
+            .post(format!("{}/v1/auth/verify", base))
+            .json(&VerifyChallengeRequest {
+                device_id,
+                challenge_id: chal.challenge_id,
+                signature: sig,
+            })
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let auth: AuthSessionResponse = parse_api_response(verify_resp).await?;
+
+        let mut guard = self.inner.write().await;
+        if let Some(p) = guard.profile.as_mut() {
+            p.auth_token = auth.auth_token.clone();
+            let _ = self.store.save(p);
+        }
+        guard.peers = auth.peers;
+        guard.own_devices = auth.own_devices;
+        Ok(auth.auth_token)
+    }
+
+    async fn start_ws_loop(self: &Arc<Self>) {
+        let eng = self.clone();
+        let handle = tauri::async_runtime::spawn(async move {
+            loop {
+                let Some((server_url, token)) = ({
+                    let g = eng.inner.read().await;
+                    g.profile
+                        .as_ref()
+                        .map(|p| (p.server_url.clone(), p.auth_token.clone()))
+                }) else {
+                    break;
+                };
+
+                let ws_url = format!(
+                    "{}/v1/ws?token={}",
+                    http_to_ws_url(&server_url),
+                    urlencoding::encode(&token)
+                );
+
+                match connect_async(&ws_url).await {
+                    Ok((ws_stream, _)) => {
+                        info!("Connected to Dump relay WebSocket");
+                        let (mut write, mut read) = ws_stream.split();
+                        let (tx, mut rx) = mpsc::unbounded_channel::<ClientWsMessage>();
+
+                        {
+                            let mut g = eng.inner.write().await;
+                            g.ws_tx = Some(tx);
+                            g.connected = true;
+                        }
+                        eng.emit_snapshot().await;
+
+                        let writer = tokio::spawn(async move {
+                            while let Some(msg) = rx.recv().await {
+                                if let Ok(txt) = serde_json::to_string(&msg) {
+                                    if write.send(Message::Text(txt)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+
+                        while let Some(Ok(frame)) = read.next().await {
+                            if let Message::Text(txt) = frame {
+                                if let Ok(server_msg) = serde_json::from_str::<ServerWsMessage>(&txt)
+                                {
+                                    eng.handle_server_ws(server_msg).await;
+                                }
+                            }
+                        }
+
+                        writer.abort();
+                        {
+                            let mut g = eng.inner.write().await;
+                            g.connected = false;
+                            g.ws_tx = None;
+                        }
+                        eng.emit_snapshot().await;
+                    }
+                    Err(e) => {
+                        warn!("WebSocket connect error: {}", e);
+                        // Attempt Ed25519 challenge-response re-auth if token was rejected
+                        if e.to_string().contains("401") {
+                            let _ = eng.refresh_token_via_ed25519().await;
+                        }
+                        {
+                            let mut g = eng.inner.write().await;
+                            g.connected = false;
+                            g.ws_tx = None;
+                        }
+                        eng.emit_snapshot().await;
+                    }
+                }
+
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        });
+
+        let mut g = self.inner.write().await;
+        if let Some(old) = g.ws_task.replace(handle) {
+            old.abort();
+        }
+    }
+
+    async fn handle_server_ws(&self, msg: ServerWsMessage) {
+        match msg {
+            ServerWsMessage::Ready {
+                peers, own_devices, ..
+            } => {
+                {
+                    let mut g = self.inner.write().await;
+                    g.peers = peers;
+                    g.own_devices = own_devices;
+                    g.connected = true;
+                }
+                self.emit_snapshot().await;
+            }
+            ServerWsMessage::ChatEnvelope { envelope, .. } => {
+                let decrypted_opt = {
+                    let mut g = self.inner.write().await;
+                    let Some(keys) = g.profile.as_ref().map(|p| p.keys.clone()) else {
+                        return;
+                    };
+                    let my_user_id = g.profile.as_ref().unwrap().user_id;
+                    match keys.decrypt(&envelope, CONTEXT_CHAT) {
+                        Ok(bytes) => match serde_json::from_slice::<ChatPayload>(&bytes) {
+                            Ok(payload) => {
+                                let thread_peer_id = if payload.sender_user_id == my_user_id {
+                                    payload.conversation_peer_id
+                                } else {
+                                    payload.sender_user_id
+                                };
+                                if let Some(p_mut) = g.profile.as_mut() {
+                                    let list = p_mut.messages.entry(thread_peer_id).or_default();
+                                    if !list.iter().any(|m| m.msg_id == payload.msg_id) {
+                                        list.push(payload.clone());
+                                        let _ = self.store.save(p_mut);
+                                    }
+                                }
+                                Some(payload)
+                            }
+                            Err(_) => None,
+                        },
+                        Err(e) => {
+                            warn!("Failed to decrypt incoming chat envelope: {}", e);
+                            None
+                        }
+                    }
+                };
+
+                if let Some(chat) = decrypted_opt {
+                    let _ = self.app.emit("dump://chat", chat);
+                    self.emit_snapshot().await;
+                }
+            }
+            ServerWsMessage::LocationEnvelope { envelope, .. } => {
+                let telem_opt = {
+                    let mut g = self.inner.write().await;
+                    let Some(keys) = g.profile.as_ref().map(|p| p.keys.clone()) else {
+                        return;
+                    };
+                    let my_loc = g.my_location.clone();
+                    match keys.decrypt(&envelope, CONTEXT_LOCATION) {
+                        Ok(bytes) => match serde_json::from_slice::<LocationPayload>(&bytes) {
+                            Ok(loc) => {
+                                let mut telem = LiveDeviceTelemetry {
+                                    user_id: loc.sender_user_id,
+                                    device_id: loc.sender_device_id,
+                                    callsign: loc.sender_callsign,
+                                    device_label: loc.sender_device_label,
+                                    lat: loc.lat,
+                                    lon: loc.lon,
+                                    accuracy_m: loc.accuracy_m,
+                                    heading_deg: loc.heading_deg,
+                                    speed_mps: loc.speed_mps,
+                                    precision: loc.precision,
+                                    ts_ms: loc.ts_ms,
+                                    distance_m: None,
+                                    distance_label: None,
+                                    bearing_deg: None,
+                                    cardinal: None,
+                                    arrow: None,
+                                };
+                                recompute_relative(&mut telem, my_loc.as_ref());
+                                g.locations.insert(telem.device_id, telem.clone());
+                                Some(telem)
+                            }
+                            Err(_) => None,
+                        },
+                        Err(e) => {
+                            warn!("Failed to decrypt location envelope: {}", e);
+                            None
+                        }
+                    }
+                };
+
+                if let Some(telem) = telem_opt {
+                    let _ = self.app.emit("dump://location", telem);
+                    self.emit_snapshot().await;
+                }
+            }
+            ServerWsMessage::LocationCleared {
+                sender_device_id, ..
+            } => {
+                {
+                    let mut g = self.inner.write().await;
+                    g.locations.remove(&sender_device_id);
+                }
+                self.emit_snapshot().await;
+            }
+            ServerWsMessage::PeerUpdated { peer } => {
+                {
+                    let mut g = self.inner.write().await;
+                    upsert_peer(&mut g.peers, peer);
+                }
+                self.emit_snapshot().await;
+            }
+            ServerWsMessage::PeerRemoved { peer_user_id } => {
+                {
+                    let mut g = self.inner.write().await;
+                    g.peers.retain(|p| p.user_id != peer_user_id);
+                    g.locations.retain(|_, l| l.user_id != peer_user_id);
+                }
+                self.emit_snapshot().await;
+            }
+            ServerWsMessage::OwnDevicesUpdated { devices } => {
+                {
+                    let mut g = self.inner.write().await;
+                    g.own_devices = devices;
+                }
+                self.emit_snapshot().await;
+            }
+            ServerWsMessage::Error { code, message } => {
+                let _ = self
+                    .app
+                    .emit("dump://error", serde_json::json!({ "code": code, "message": message }));
+            }
+            ServerWsMessage::Pong { .. } => {}
+        }
+    }
+}
+
+fn recompute_relative(telem: &mut LiveDeviceTelemetry, my_loc: Option<&MyLocation>) {
+    if let Some(origin) = my_loc {
+        let d = haversine_distance_m(origin.lat, origin.lon, telem.lat, telem.lon);
+        let b = initial_bearing_deg(origin.lat, origin.lon, telem.lat, telem.lon);
+        let (card, arrow) = compass_cardinal(b);
+        telem.distance_m = Some(d);
+        telem.distance_label = Some(format_distance(d));
+        telem.bearing_deg = Some(b);
+        telem.cardinal = Some(card.to_string());
+        telem.arrow = Some(arrow.to_string());
+    }
+}
+
+fn upsert_peer(peers: &mut Vec<PeerSummary>, peer: PeerSummary) {
+    if let Some(existing) = peers.iter_mut().find(|p| p.user_id == peer.user_id) {
+        *existing = peer;
+    } else {
+        peers.push(peer);
+    }
+}
+
+fn normalize_server_url(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_string()
+}
+
+fn http_to_ws_url(http_url: &str) -> String {
+    if let Some(rest) = http_url.strip_prefix("https://") {
+        format!("wss://{}", rest)
+    } else if let Some(rest) = http_url.strip_prefix("http://") {
+        format!("ws://{}", rest)
+    } else {
+        format!("ws://{}", http_url)
+    }
+}
+
+async fn parse_api_response<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+) -> Result<T, String> {
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if status.is_success() {
+        serde_json::from_str::<T>(&text).map_err(|e| format!("Invalid server response: {}", e))
+    } else if let Ok(api_err) = serde_json::from_str::<ApiError>(&text) {
+        Err(format!("[{}] {}", api_err.code, api_err.message))
+    } else {
+        Err(format!("HTTP {}: {}", status.as_u16(), text))
+    }
+}
