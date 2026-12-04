@@ -108,6 +108,23 @@ impl AppState {
                 }
             }
         }
+
+        if let Ok(group_ids) = self.db.get_user_group_ids(user_id) {
+            for gid in group_ids {
+                self.broadcast_group_updated(gid);
+            }
+        }
+    }
+
+    pub fn broadcast_group_updated(&self, group_id: Uuid) {
+        let online = self.online_device_set();
+        if let Ok(Some(group)) = self.db.get_group_summary(group_id, &online) {
+            for member in &group.members {
+                self.broadcast_to_user_devices(member.user_id, || ServerWsMessage::GroupUpdated {
+                    group: group.clone(),
+                });
+            }
+        }
     }
 
     pub fn store_location_envelope(

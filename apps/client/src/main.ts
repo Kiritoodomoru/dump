@@ -3,6 +3,7 @@ import { dumpApi } from "./api";
 import { TerminalRadar } from "./radar";
 import type {
   ClientSnapshot,
+  GroupSummary,
   LocationPrecision,
   PeerSummary,
   SystemLogLine,
@@ -24,10 +25,11 @@ const DEFAULT_RELAY_URL = "https://lil-mac.tail9795d9.ts.net";
 class DumpApp {
   private root: HTMLElement;
   private snapshot: ClientSnapshot | null = null;
-  private selectedPeerId: string | null = null;
+  private selectedChannel: { kind: "peer" | "group"; id: string } | null = null;
   private inspectedRadarUserId: string | null = null;
   private showRadar = true;
   private showChatDevices = false;
+  private showGroupCreate = false;
   private mobileTab: "peers" | "chat" | "radar" = "chat";
   private gateMode: "onboarding" | "link" = "onboarding";
   private showCustomServer = false;
@@ -54,15 +56,21 @@ class DumpApp {
   }
 
   public async init() {
-    this.pushLog("info", "DUMP v0.1 initialized. Type /help for terminal commands.");
+    const ver = await dumpApi.getAppVersion().catch(() => "1.1.0");
+    this.pushLog("info", `DUMP v${ver} initialized. Type /help for terminal commands.`);
     await dumpApi.onState((snap) => {
       this.applySnapshot(snap);
     });
     await dumpApi.onChat((msg) => {
       if (this.snapshot?.session && msg.sender_user_id !== this.snapshot.session.user_id) {
-        if (!this.selectedPeerId) {
-          this.selectedPeerId = msg.sender_user_id;
+        if (!this.selectedChannel) {
+          this.selectedChannel = { kind: "peer", id: msg.sender_user_id };
         }
+      }
+    });
+    await dumpApi.onGroupChat((msg) => {
+      if (!this.selectedChannel) {
+        this.selectedChannel = { kind: "group", id: msg.group_id };
       }
     });
     await dumpApi.onError((err) => {
@@ -95,10 +103,22 @@ class DumpApp {
   private applySnapshot(snap: ClientSnapshot) {
     const prevLoggedIn = Boolean(this.snapshot?.session);
     this.snapshot = snap;
-    if (snap.peers.length > 0 && !snap.peers.some((p) => p.user_id === this.selectedPeerId)) {
-      this.selectedPeerId = snap.peers[0].user_id;
-    } else if (snap.peers.length === 0) {
-      this.selectedPeerId = null;
+    const groups = snap.groups ?? [];
+    if (this.selectedChannel) {
+      const stillValid =
+        this.selectedChannel.kind === "peer"
+          ? snap.peers.some((p) => p.user_id === this.selectedChannel!.id)
+          : groups.some((g) => g.group_id === this.selectedChannel!.id);
+      if (!stillValid) {
+        this.selectedChannel = null;
+      }
+    }
+    if (!this.selectedChannel) {
+      if (snap.peers.length > 0) {
+        this.selectedChannel = { kind: "peer", id: snap.peers[0].user_id };
+      } else if (groups.length > 0) {
+        this.selectedChannel = { kind: "group", id: groups[0].group_id };
+      }
     }
     if (!prevLoggedIn && snap.session) {
       this.pushLog(
@@ -175,8 +195,8 @@ class DumpApp {
             ${
               this.gateMode === "onboarding"
                 ? `<div class="field">
-                    <label>Callsign (visible only to linked peers)</label>
-                    <input id="f-callsign" type="text" placeholder="kirito" maxlength="24" required autocomplete="off" />
+                    <label>Name (visible only to linked peers)</label>
+                    <input id="f-callsign" type="text" placeholder="name" maxlength="24" required autocomplete="off" />
                   </div>`
                 : ""
             }
@@ -251,7 +271,15 @@ class DumpApp {
   private renderShell() {
     const snap = this.snapshot!;
     const session = snap.session!;
-    const selectedPeer = snap.peers.find((p) => p.user_id === this.selectedPeerId) ?? null;
+    const groups = snap.groups ?? [];
+    const selectedPeer =
+      this.selectedChannel?.kind === "peer"
+        ? snap.peers.find((p) => p.user_id === this.selectedChannel!.id) ?? null
+        : null;
+    const selectedGroup: GroupSummary | null =
+      this.selectedChannel?.kind === "group"
+        ? groups.find((g) => g.group_id === this.selectedChannel!.id) ?? null
+        : null;
 
     // Preserve prompt input value & focus across state re-renders
     const prevInput = this.root.querySelector("#cmd-input") as HTMLInputElement | null;
@@ -266,62 +294,111 @@ class DumpApp {
 
     const peerRowsHtml =
       snap.peers.length === 0
-        ? `<div class="peer-empty">No linked peers yet.<br/><br/>Run <strong>/invite</strong> to onboard someone, or <strong>/pair</strong> to link with an existing Dump user.</div>`
+        ? `<div class="peer-empty">No linked peers yet. Run <strong>/invite</strong> or <strong>/pair</strong>.</div>`
         : snap.peers
             .map((peer) => {
               const anyOnline = peer.devices.some((d) => d.online);
               const closest = this.getClosestTelemetry(peer);
-              const selected = peer.user_id === this.selectedPeerId ? "selected" : "";
+              const selected =
+                selectedPeer?.user_id === peer.user_id ? "selected" : "";
               const meta = closest
                 ? `${closest.arrow ?? ""} ${closest.distance_label ?? "LOC"} ${formatAge(closest.ts_ms)}`
                 : anyOnline
                 ? "ONLINE"
                 : "OFFLINE";
-              // NOTE: Unified single account ONLY in peer list — device labels stay hidden here!
-              return `
-                <div class="peer-row ${selected}" data-peer-id="${peer.user_id}">
-                  <div class="peer-name">
-                    <span class="dot ${anyOnline ? "online" : "offline"}">${anyOnline ? "●" : "○"}</span>
-                    <span>@${escapeHtml(peer.callsign)}</span>
-                  </div>
-                  <div class="peer-meta">${escapeHtml(meta)}</div>
-                </div>
-              `;
+              return `<div class="peer-row ${selected}" data-peer-id="${peer.user_id}"><div class="peer-name"><span class="dot ${anyOnline ? "online" : "offline"}">${anyOnline ? "●" : "○"}</span><span>@${escapeHtml(peer.callsign)}</span></div><div class="peer-meta">${escapeHtml(meta)}</div></div>`;
             })
             .join("");
 
-    const chatMessages = selectedPeer ? snap.messages[selectedPeer.user_id] ?? [] : [];
-    const combinedStreamHtml = this.buildStreamHtml(selectedPeer, chatMessages);
-
-    const chatDeviceDrawerHtml =
-      selectedPeer && this.showChatDevices
-        ? `
-        <div class="chat-device-drawer">
-          <div style="color:var(--warn);margin-bottom:4px;">ACTIVE DEVICES FOR @${escapeHtml(selectedPeer.callsign)} (${selectedPeer.devices.length})</div>
-          ${selectedPeer.devices
-            .map((d) => {
-              const telem = snap.locations[d.device_id];
-              const locTxt = telem
-                ? `${telem.lat.toFixed(4)}, ${telem.lon.toFixed(4)} (${telem.distance_label ?? "—"} ${telem.cardinal ?? ""})`
-                : "no live fix";
-              return `
-                <div class="chat-device-row">
-                  <span>
-                    <span class="dot ${d.online ? "online" : "offline"}">${d.online ? "●" : "○"}</span>
-                    <strong>${escapeHtml(selectedPeer.callsign)} (${escapeHtml(d.label)})</strong>
-                    <span style="color:var(--fg-dim)">[${escapeHtml(d.platform)}]</span>
-                  </span>
-                  <span style="color:var(--fg-dim)">${escapeHtml(locTxt)}</span>
-                </div>
-              `;
+    const groupRowsHtml =
+      groups.length === 0
+        ? `<div class="peer-empty">No groups yet. Click <strong>+ NEW</strong> or run <code>/group create</code>.</div>`
+        : groups
+            .map((grp) => {
+              const selected =
+                selectedGroup?.group_id === grp.group_id ? "selected" : "";
+              const onlineCount = grp.members.filter((m) =>
+                m.devices.some((d) => d.online)
+              ).length;
+              return `<div class="peer-row ${selected}" data-group-id="${grp.group_id}"><div class="peer-name"><span class="dot ${onlineCount > 0 ? "online" : "offline"}">#</span><span>${escapeHtml(grp.name)}</span></div><div class="peer-meta">${grp.members.length} MBR</div></div>`;
             })
-            .join("")}
+            .join("");
+
+    const groupCreateHtml = this.showGroupCreate
+      ? `<form id="group-create-form" class="group-create-box">
+          <input id="g-name" type="text" placeholder="group name" maxlength="32" required autocomplete="off" />
+          ${
+            snap.peers.length > 0
+              ? `<div class="group-member-picks">${snap.peers
+                  .map(
+                    (p) =>
+                      `<label><input type="checkbox" class="g-member-cb" value="${p.user_id}" />@${escapeHtml(p.callsign)}</label>`
+                  )
+                  .join("")}</div>`
+              : `<div style="font-size:11px;color:var(--fg-dim)">No peers yet — mint a GRP code after creating.</div>`
+          }
+          <div style="display:flex;gap:6px;">
+            <button type="submit" class="active" style="flex:1;">CREATE</button>
+            <button type="button" id="btn-group-cancel">CANCEL</button>
+          </div>
+        </form>`
+      : "";
+
+    const chatMessages = selectedPeer ? snap.messages[selectedPeer.user_id] ?? [] : [];
+    const groupMessages = selectedGroup ? (snap.group_messages ?? {})[selectedGroup.group_id] ?? [] : [];
+    const combinedStreamHtml = this.buildStreamHtml(selectedPeer, selectedGroup, chatMessages, groupMessages);
+
+    let chatDeviceDrawerHtml = "";
+    if (selectedPeer && this.showChatDevices) {
+      chatDeviceDrawerHtml = `<div class="chat-device-drawer"><div style="color:var(--warn);margin-bottom:4px;">ACTIVE DEVICES FOR @${escapeHtml(selectedPeer.callsign)} (${selectedPeer.devices.length})</div>${selectedPeer.devices
+        .map((d) => {
+          const telem = snap.locations[d.device_id];
+          const locTxt = telem
+            ? `${telem.lat.toFixed(4)}, ${telem.lon.toFixed(4)} (${telem.distance_label ?? "—"} ${telem.cardinal ?? ""})`
+            : "no live fix";
+          return `<div class="chat-device-row"><span><span class="dot ${d.online ? "online" : "offline"}">${d.online ? "●" : "○"}</span> <strong>${escapeHtml(selectedPeer.callsign)} (${escapeHtml(d.label)})</strong> <span style="color:var(--fg-dim)">[${escapeHtml(d.platform)}]</span></span><span style="color:var(--fg-dim)">${escapeHtml(locTxt)}</span></div>`;
+        })
+        .join("")}</div>`;
+    } else if (selectedGroup && this.showChatDevices) {
+      const nonMembers = snap.peers.filter(
+        (p) => !selectedGroup.members.some((m) => m.user_id === p.user_id)
+      );
+      chatDeviceDrawerHtml = `<div class="chat-device-drawer">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:6px;flex-wrap:wrap;">
+          <span style="color:var(--warn);">GROUP #${escapeHtml(selectedGroup.name)} (${selectedGroup.members.length} MEMBERS)</span>
+          <div style="display:flex;gap:6px;">
+            <button id="btn-grp-code">MINT GRP CODE</button>
+            <button id="btn-grp-leave" style="border-color:var(--err);color:var(--err);">LEAVE GROUP</button>
+          </div>
         </div>
-      `
-        : "";
+        ${selectedGroup.members
+          .map((m) => {
+            const onlineDevs = m.devices.filter((d) => d.online).map((d) => d.label);
+            const status = onlineDevs.length > 0 ? `online (${onlineDevs.join(", ")})` : `${m.devices.length} dev(s) offline`;
+            return `<div class="chat-device-row"><span><strong>@${escapeHtml(m.callsign)}</strong></span><span style="color:var(--fg-dim)">${escapeHtml(status)}</span></div>`;
+          })
+          .join("")}
+        ${
+          nonMembers.length > 0
+            ? `<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;"><span style="color:var(--fg-dim)">Add peer:</span>${nonMembers
+                .map((p) => `<button data-add-grp-member="${p.user_id}">+ @${escapeHtml(p.callsign)}</button>`)
+                .join("")}</div>`
+            : ""
+        }
+      </div>`;
+    }
 
     const telemetryInspectorHtml = this.buildTelemetryInspectorHtml();
-    const promptPath = selectedPeer ? `~/chat/${selectedPeer.callsign}` : "~";
+    const promptPath = selectedPeer
+      ? `~/chat/${selectedPeer.callsign}`
+      : selectedGroup
+      ? `~/group/${selectedGroup.name}`
+      : "~";
+    const inputPlaceholder = selectedPeer
+      ? `Message @${selectedPeer.callsign} or type /command...`
+      : selectedGroup
+      ? `Message #${selectedGroup.name} or type /command...`
+      : "Type /invite, /pair, /group create <name>, /redeem <code>, or /help...";
 
     this.root.innerHTML = `
       <div class="shell">
@@ -353,7 +430,15 @@ class DumpApp {
               <span><strong>PEERS</strong> (${snap.peers.length})</span>
               <span>NO-SEARCH</span>
             </div>
-            <div class="peers-list">${peerRowsHtml}</div>
+            <div class="peers-list">
+              ${peerRowsHtml}
+              <div class="sidebar-section-head">
+                <span><strong>GROUPS</strong> (${groups.length})</span>
+                <button id="btn-group-toggle">${this.showGroupCreate ? "CLOSE" : "+ NEW"}</button>
+              </div>
+              ${groupCreateHtml}
+              ${groupRowsHtml}
+            </div>
           </section>
 
           <section class="pane" data-mobile-hidden="${this.mobileTab !== "chat"}">
@@ -362,6 +447,8 @@ class DumpApp {
                 ${
                   selectedPeer
                     ? `CHANNEL: <strong>@${escapeHtml(selectedPeer.callsign)}</strong> [E2EE ✓]`
+                    : selectedGroup
+                    ? `GROUP: <strong>#${escapeHtml(selectedGroup.name)}</strong> [E2EE ✓]`
                     : `CONSOLE: <strong>@${escapeHtml(session.callsign)}</strong>`
                 }
               </span>
@@ -370,6 +457,10 @@ class DumpApp {
                   selectedPeer
                     ? `<button id="btn-chat-devs" class="${this.showChatDevices ? "active" : ""}">
                          ${selectedPeer.devices.length} DEVICE${selectedPeer.devices.length === 1 ? "" : "S"}
+                       </button>`
+                    : selectedGroup
+                    ? `<button id="btn-chat-devs" class="${this.showChatDevices ? "active" : ""}">
+                         ${selectedGroup.members.length} MEMBER${selectedGroup.members.length === 1 ? "" : "S"}
                        </button>`
                     : `<span>${snap.own_devices.length} OWN DEV</span>`
                 }
@@ -434,7 +525,7 @@ class DumpApp {
               type="text"
               autocomplete="off"
               spellcheck="false"
-              placeholder="${selectedPeer ? `Message @${selectedPeer.callsign} or type /command...` : "Type /invite, /pair, /redeem <code>, or /help..."}"
+              placeholder="${escapeHtml(inputPlaceholder)}"
             />
           </form>
         </footer>
@@ -470,20 +561,35 @@ class DumpApp {
     }
   }
 
-  private buildStreamHtml(selectedPeer: PeerSummary | null, chatMessages: ClientSnapshot["messages"][string]): string {
+  private buildStreamHtml(
+    selectedPeer: PeerSummary | null,
+    selectedGroup: GroupSummary | null,
+    chatMessages: ClientSnapshot["messages"][string],
+    groupMessages: ClientSnapshot["group_messages"][string]
+  ): string {
     const myUserId = this.snapshot?.session?.user_id;
 
     type Entry =
-      | { ts: number; kind: "chat"; msg: ClientSnapshot["messages"][string][number] }
+      | {
+          ts: number;
+          kind: "chat";
+          msg:
+            | ClientSnapshot["messages"][string][number]
+            | ClientSnapshot["group_messages"][string][number];
+        }
       | { ts: number; kind: "sys"; log: SystemLogLine };
 
+    const activeMessages = selectedGroup ? groupMessages : chatMessages;
     const entries: Entry[] = [
-      ...chatMessages.map((msg) => ({ ts: msg.sent_at_ms, kind: "chat" as const, msg })),
+      ...activeMessages.map((msg) => ({ ts: msg.sent_at_ms, kind: "chat" as const, msg })),
       ...this.systemLogs.map((log) => ({ ts: log.ts_ms, kind: "sys" as const, log })),
     ].sort((a, b) => a.ts - b.ts);
 
     if (entries.length === 0 && selectedPeer) {
       return `<div class="line line-sys">Encrypted channel with @${escapeHtml(selectedPeer.callsign)} ready. Say hello!</div>`;
+    }
+    if (entries.length === 0 && selectedGroup) {
+      return `<div class="line line-sys">Encrypted group #${escapeHtml(selectedGroup.name)} ready. Say hello!</div>`;
     }
 
     return entries
@@ -493,12 +599,8 @@ class DumpApp {
         }
         const m = item.msg;
         const isSelf = m.sender_user_id === myUserId;
-        // Inside chat, the device divider tag (iphone / mac) is visible!
-        return `
-          <div class="line">
-            <span class="line-ts">${formatClock(m.sent_at_ms)}</span><span class="line-author ${isSelf ? "self" : ""}">@${escapeHtml(m.sender_callsign)}</span><span class="line-dev">(${escapeHtml(m.sender_device_label)})</span>: ${escapeHtml(m.body)}
-          </div>
-        `;
+        // Single-line HTML with zero indentation so white-space:pre-wrap renders flush-left & compact!
+        return `<div class="line"><span class="line-ts">${formatClock(m.sent_at_ms)}</span><span class="line-author ${isSelf ? "self" : ""}">@${escapeHtml(m.sender_callsign)}</span><span class="line-dev">(${escapeHtml(m.sender_device_label)})</span>: ${escapeHtml(m.body)}</div>`;
       })
       .join("");
   }
@@ -590,10 +692,90 @@ class DumpApp {
   private bindShellEvents(cmdInput: HTMLInputElement) {
     this.root.querySelectorAll<HTMLElement>("[data-peer-id]").forEach((el) => {
       el.addEventListener("click", () => {
-        this.selectedPeerId = el.dataset.peerId ?? null;
+        const id = el.dataset.peerId;
+        if (id) this.selectedChannel = { kind: "peer", id };
+        this.showChatDevices = false;
         this.mobileTab = "chat";
         this.render();
       });
+    });
+
+    this.root.querySelectorAll<HTMLElement>("[data-group-id]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const id = el.dataset.groupId;
+        if (id) this.selectedChannel = { kind: "group", id };
+        this.showChatDevices = false;
+        this.mobileTab = "chat";
+        this.render();
+      });
+    });
+
+    this.root.querySelector("#btn-group-toggle")?.addEventListener("click", () => {
+      this.showGroupCreate = !this.showGroupCreate;
+      this.render();
+    });
+
+    this.root.querySelector("#btn-group-cancel")?.addEventListener("click", () => {
+      this.showGroupCreate = false;
+      this.render();
+    });
+
+    this.root.querySelector("#group-create-form")?.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const nameInput = this.root.querySelector("#g-name") as HTMLInputElement | null;
+      const name = nameInput?.value.trim() ?? "";
+      if (!name) return;
+      const checked = Array.from(
+        this.root.querySelectorAll<HTMLInputElement>(".g-member-cb:checked")
+      ).map((cb) => cb.value);
+      try {
+        const grp = await dumpApi.createGroup(name, checked);
+        this.showGroupCreate = false;
+        this.selectedChannel = { kind: "group", id: grp.group_id };
+        this.mobileTab = "chat";
+        this.pushLog("ok", `Created E2EE group #${grp.name} (${grp.members.length} member(s)).`);
+      } catch (err) {
+        this.pushLog("err", String(err));
+      }
+      this.render();
+    });
+
+    this.root.querySelectorAll<HTMLElement>("[data-add-grp-member]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        const userId = el.dataset.addGrpMember;
+        if (!userId || this.selectedChannel?.kind !== "group") return;
+        try {
+          const grp = await dumpApi.addGroupMember(this.selectedChannel.id, userId);
+          this.pushLog("ok", `Added member to #${grp.name} (${grp.members.length} members).`);
+        } catch (err) {
+          this.pushLog("err", String(err));
+        }
+        this.render();
+      });
+    });
+
+    this.root.querySelector("#btn-grp-code")?.addEventListener("click", async () => {
+      if (this.selectedChannel?.kind !== "group") return;
+      try {
+        const res = await dumpApi.createRedeemCode("GRP", undefined, this.selectedChannel.id);
+        this.pushLog("code", `GROUP INVITE CODE (single-use, 24h):\n${res.code}`);
+      } catch (err) {
+        this.pushLog("err", String(err));
+      }
+      this.render();
+    });
+
+    this.root.querySelector("#btn-grp-leave")?.addEventListener("click", async () => {
+      if (this.selectedChannel?.kind !== "group") return;
+      try {
+        await dumpApi.leaveGroup(this.selectedChannel.id);
+        this.selectedChannel = null;
+        this.showChatDevices = false;
+        this.pushLog("warn", "Left group.");
+      } catch (err) {
+        this.pushLog("err", String(err));
+      }
+      this.render();
     });
 
     this.root.querySelectorAll<HTMLElement>("[data-inspect-user]").forEach((el) => {
@@ -606,7 +788,7 @@ class DumpApp {
 
     this.root.querySelector("#btn-chat-from-radar")?.addEventListener("click", () => {
       if (this.inspectedRadarUserId) {
-        this.selectedPeerId = this.inspectedRadarUserId;
+        this.selectedChannel = { kind: "peer", id: this.inspectedRadarUserId };
         this.mobileTab = "chat";
         this.render();
       }
@@ -699,13 +881,17 @@ class DumpApp {
 
   private async executeInput(raw: string) {
     if (!raw.startsWith("/")) {
-      if (!this.selectedPeerId) {
-        this.pushLog("warn", "No active chat selected. Select a peer or run /invite or /pair first.");
+      if (!this.selectedChannel) {
+        this.pushLog("warn", "No active chat selected. Select a peer/group or run /invite, /pair, or /group create.");
         this.render();
         return;
       }
       try {
-        await dumpApi.sendChatMessage(this.selectedPeerId, raw);
+        if (this.selectedChannel.kind === "group") {
+          await dumpApi.sendGroupMessage(this.selectedChannel.id, raw);
+        } else {
+          await dumpApi.sendChatMessage(this.selectedChannel.id, raw);
+        }
       } catch (err) {
         this.pushLog("err", String(err));
         this.render();
@@ -727,8 +913,12 @@ class DumpApp {
               "  /invite                 Mint single-use INV code (new account + auto-pair with you)",
               "  /pair                   Mint single-use PAIR code (connect with existing user)",
               "  /link                   Mint single-use LINK code (add another device to YOUR account)",
-              "  /redeem <PAIR-CODE>     Redeem a peer's PAIR code (zero user search)",
-              "  /chat <@callsign>       Switch active chat channel",
+              "  /group create <name>    Create an E2EE group chat (or click + NEW in sidebar)",
+              "  /group add <@callsign>  Add a linked peer to the active group",
+              "  /group code             Mint single-use GRP code for the active group",
+              "  /group leave            Leave the active group",
+              "  /redeem <CODE>          Redeem a PAIR-... or GRP-... code",
+              "  /chat <@callsign|#grp>  Switch active chat or group channel",
               "  /devices                List your own linked devices (e.g. mac, iphone)",
               "  /whois [@callsign]      Inspect peer devices, E2EE fingerprints & telemetry",
               "  /loc <live|fuzzy|ghost> Set location precision",
@@ -767,25 +957,80 @@ class DumpApp {
           );
           break;
         }
+        case "group": {
+          const sub = (args[0] ?? "").toLowerCase();
+          if (sub === "create" && args[1]) {
+            const grp = await dumpApi.createGroup(args[1], []);
+            this.selectedChannel = { kind: "group", id: grp.group_id };
+            this.pushLog("ok", `Created group #${grp.name}. Use /group add @peer or /group code.`);
+          } else if (sub === "add" && args[1]) {
+            if (this.selectedChannel?.kind !== "group") {
+              this.pushLog("warn", "Select a group channel first.");
+            } else {
+              const target = args[1].replace(/^@/, "").toLowerCase();
+              const peer = this.snapshot?.peers.find((p) => p.callsign.toLowerCase() === target);
+              if (!peer) {
+                this.pushLog("warn", `No linked peer named @${target}`);
+              } else {
+                const grp = await dumpApi.addGroupMember(this.selectedChannel.id, peer.user_id);
+                this.pushLog("ok", `Added @${peer.callsign} to #${grp.name}.`);
+              }
+            }
+          } else if (sub === "code") {
+            if (this.selectedChannel?.kind !== "group") {
+              this.pushLog("warn", "Select a group channel first.");
+            } else {
+              const res = await dumpApi.createRedeemCode("GRP", undefined, this.selectedChannel.id);
+              this.pushLog("code", `GROUP INVITE CODE (single-use, 24h):\n${res.code}`);
+            }
+          } else if (sub === "leave") {
+            if (this.selectedChannel?.kind !== "group") {
+              this.pushLog("warn", "Select a group channel first.");
+            } else {
+              await dumpApi.leaveGroup(this.selectedChannel.id);
+              this.selectedChannel = null;
+              this.pushLog("warn", "Left group.");
+            }
+          } else {
+            this.pushLog("warn", "Usage: /group create <name> | add <@peer> | code | leave");
+          }
+          break;
+        }
         case "redeem": {
           const code = args[0];
           if (!code) {
-            this.pushLog("warn", "Usage: /redeem PAIR-XXXX-XXXX-XXXX-XXXX");
+            this.pushLog("warn", "Usage: /redeem PAIR-... or GRP-...");
+          } else if (code.trim().toUpperCase().startsWith("GRP-")) {
+            const grp = await dumpApi.redeemGroupCode(code);
+            this.selectedChannel = { kind: "group", id: grp.group_id };
+            this.pushLog("ok", `Joined E2EE group #${grp.name} (${grp.members.length} members)!`);
           } else {
             const peer = await dumpApi.redeemPairCode(code);
-            this.selectedPeerId = peer.user_id;
+            this.selectedChannel = { kind: "peer", id: peer.user_id };
             this.pushLog("ok", `Paired with @${peer.callsign} (${peer.devices.length} device(s))! E2EE ready.`);
           }
           break;
         }
         case "chat": {
-          const target = (args[0] ?? "").replace(/^@/, "").toLowerCase();
-          const peer = this.snapshot?.peers.find((p) => p.callsign.toLowerCase() === target);
-          if (!peer) {
-            this.pushLog("warn", `No linked peer named @${target}`);
+          const rawTarget = args[0] ?? "";
+          if (rawTarget.startsWith("#")) {
+            const gName = rawTarget.slice(1).toLowerCase();
+            const grp = (this.snapshot?.groups ?? []).find((g) => g.name.toLowerCase() === gName);
+            if (!grp) {
+              this.pushLog("warn", `No group named #${gName}`);
+            } else {
+              this.selectedChannel = { kind: "group", id: grp.group_id };
+              this.pushLog("info", `Switched channel to #${grp.name}`);
+            }
           } else {
-            this.selectedPeerId = peer.user_id;
-            this.pushLog("info", `Switched channel to @${peer.callsign}`);
+            const target = rawTarget.replace(/^@/, "").toLowerCase();
+            const peer = this.snapshot?.peers.find((p) => p.callsign.toLowerCase() === target);
+            if (!peer) {
+              this.pushLog("warn", `No linked peer named @${target}`);
+            } else {
+              this.selectedChannel = { kind: "peer", id: peer.user_id };
+              this.pushLog("info", `Switched channel to @${peer.callsign}`);
+            }
           }
           break;
         }
@@ -802,11 +1047,13 @@ class DumpApp {
           break;
         }
         case "whois": {
+          const activePeerId =
+            this.selectedChannel?.kind === "peer" ? this.selectedChannel.id : null;
           const peer = args[0]
             ? this.snapshot?.peers.find(
                 (p) => p.callsign.toLowerCase() === args[0].replace(/^@/, "").toLowerCase()
               )
-            : this.snapshot?.peers.find((p) => p.user_id === this.selectedPeerId);
+            : this.snapshot?.peers.find((p) => p.user_id === activePeerId);
           if (!peer) {
             this.pushLog("warn", "Usage: /whois @callsign (or select a peer first)");
           } else {

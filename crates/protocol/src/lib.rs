@@ -57,6 +57,8 @@ pub enum CodeType {
     Pair,
     /// Multi-device link code: attaches a new device (e.g. iphone, mac) to an existing account.
     Link,
+    /// Group invite code: joins an existing account into a private E2EE group chat.
+    Grp,
 }
 
 impl CodeType {
@@ -66,6 +68,7 @@ impl CodeType {
             Self::Inv => "INV",
             Self::Pair => "PAIR",
             Self::Link => "LINK",
+            Self::Grp => "GRP",
         }
     }
 
@@ -79,6 +82,8 @@ impl CodeType {
             Some(Self::Pair)
         } else if trimmed.starts_with("LINK-") {
             Some(Self::Link)
+        } else if trimmed.starts_with("GRP-") {
+            Some(Self::Grp)
         } else {
             None
         }
@@ -90,6 +95,7 @@ impl CodeType {
             Self::Inv => 24 * 3600,
             Self::Pair => 15 * 60,
             Self::Link => 5 * 60,
+            Self::Grp => 24 * 3600,
         }
     }
 }
@@ -124,6 +130,22 @@ pub struct PeerSummary {
     pub linked_at_ms: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupMember {
+    pub user_id: Uuid,
+    pub callsign: String,
+    pub devices: Vec<DeviceInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupSummary {
+    pub group_id: Uuid,
+    pub name: String,
+    pub created_by: Uuid,
+    pub created_at_ms: i64,
+    pub members: Vec<GroupMember>,
+}
+
 // --- REST API DTOs ---
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +176,8 @@ pub struct AuthSessionResponse {
     pub auth_token: String,
     pub peers: Vec<PeerSummary>,
     pub own_devices: Vec<DeviceInfo>,
+    #[serde(default)]
+    pub groups: Vec<GroupSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,6 +203,8 @@ pub struct VerifyChallengeRequest {
 pub struct CreateCodeRequest {
     pub code_type: CodeType,
     pub ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub group_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +241,39 @@ pub struct RevokeDeviceRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateGroupRequest {
+    pub name: String,
+    #[serde(default)]
+    pub member_user_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateGroupResponse {
+    pub group: GroupSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddGroupMemberRequest {
+    pub group_id: Uuid,
+    pub user_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaveGroupRequest {
+    pub group_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedeemGroupRequest {
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedeemGroupResponse {
+    pub group: GroupSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiError {
     pub code: String,
     pub message: String,
@@ -235,6 +294,18 @@ pub struct ChatPayload {
     pub msg_id: Uuid,
     /// Conversation partner user_id (so synced copies on the sender's other devices route to the right chat).
     pub conversation_peer_id: Uuid,
+    pub sender_user_id: Uuid,
+    pub sender_device_id: Uuid,
+    pub sender_callsign: String,
+    pub sender_device_label: String,
+    pub body: String,
+    pub sent_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupChatPayload {
+    pub msg_id: Uuid,
+    pub group_id: Uuid,
     pub sender_user_id: Uuid,
     pub sender_device_id: Uuid,
     pub sender_callsign: String,
@@ -268,6 +339,11 @@ pub enum ClientWsMessage {
         recipient_user_id: Uuid,
         envelopes: Vec<EncryptedEnvelope>,
     },
+    SendGroupChat {
+        msg_id: Uuid,
+        group_id: Uuid,
+        envelopes: Vec<EncryptedEnvelope>,
+    },
     SendLocation {
         envelopes: Vec<EncryptedEnvelope>,
     },
@@ -287,9 +363,19 @@ pub enum ServerWsMessage {
         device_label: String,
         peers: Vec<PeerSummary>,
         own_devices: Vec<DeviceInfo>,
+        #[serde(default)]
+        groups: Vec<GroupSummary>,
     },
     ChatEnvelope {
         msg_id: Uuid,
+        sender_user_id: Uuid,
+        sender_device_id: Uuid,
+        envelope: EncryptedEnvelope,
+        server_ts_ms: i64,
+    },
+    GroupChatEnvelope {
+        msg_id: Uuid,
+        group_id: Uuid,
         sender_user_id: Uuid,
         sender_device_id: Uuid,
         envelope: EncryptedEnvelope,
@@ -310,6 +396,12 @@ pub enum ServerWsMessage {
     },
     PeerRemoved {
         peer_user_id: Uuid,
+    },
+    GroupUpdated {
+        group: GroupSummary,
+    },
+    GroupRemoved {
+        group_id: Uuid,
     },
     OwnDevicesUpdated {
         devices: Vec<DeviceInfo>,

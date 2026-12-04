@@ -1,5 +1,5 @@
 export type Platform = "macos" | "windows" | "ios" | "android" | "linux" | "unknown";
-export type CodeType = "ROOT" | "INV" | "PAIR" | "LINK";
+export type CodeType = "ROOT" | "INV" | "PAIR" | "LINK" | "GRP";
 export type LocationPrecision = "live" | "fuzzy" | "ghost";
 
 export interface DeviceInfo {
@@ -21,9 +21,34 @@ export interface PeerSummary {
   linked_at_ms: number;
 }
 
+export interface GroupMember {
+  user_id: string;
+  callsign: string;
+  devices: DeviceInfo[];
+}
+
+export interface GroupSummary {
+  group_id: string;
+  name: string;
+  created_by: string;
+  created_at_ms: number;
+  members: GroupMember[];
+}
+
 export interface ChatPayload {
   msg_id: string;
   conversation_peer_id: string;
+  sender_user_id: string;
+  sender_device_id: string;
+  sender_callsign: string;
+  sender_device_label: string;
+  body: string;
+  sent_at_ms: number;
+}
+
+export interface GroupChatPayload {
+  msg_id: string;
+  group_id: string;
   sender_user_id: string;
   sender_device_id: string;
   sender_callsign: string;
@@ -75,8 +100,10 @@ export interface ClientSnapshot {
   connected: boolean;
   precision: LocationPrecision;
   peers: PeerSummary[];
+  groups: GroupSummary[];
   own_devices: DeviceInfo[];
   messages: Record<string, ChatPayload[]>;
+  group_messages: Record<string, GroupChatPayload[]>;
   locations: Record<string, LiveDeviceTelemetry>;
   my_location: MyLocation | null;
 }

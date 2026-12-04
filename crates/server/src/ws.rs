@@ -55,6 +55,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, auth: AuthContex
         .db
         .get_user_devices(auth.user_id, &online)
         .unwrap_or_default();
+    let groups = state
+        .db
+        .get_groups_for_user(auth.user_id, &online)
+        .unwrap_or_default();
 
     let _ = tx.send(ServerWsMessage::Ready {
         user_id: auth.user_id,
@@ -63,23 +67,36 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, auth: AuthContex
         device_label: auth.device_label.clone(),
         peers,
         own_devices,
+        groups,
     });
 
     // Flush queued offline E2EE chat envelopes for this device
     if let Ok(queued) = state.db.drain_offline_envelopes(auth.device_id) {
         for q in queued {
-            let _ = tx.send(ServerWsMessage::ChatEnvelope {
-                msg_id: q.msg_id,
-                sender_user_id: q.sender_user_id,
-                sender_device_id: q.sender_device_id,
-                envelope: EncryptedEnvelope {
-                    recipient_device_id: q.recipient_device_id,
-                    sender_x25519_pubkey: q.sender_x25519_pubkey,
-                    nonce: q.nonce,
-                    ciphertext: q.ciphertext,
+            let env = EncryptedEnvelope {
+                recipient_device_id: q.recipient_device_id,
+                sender_x25519_pubkey: q.sender_x25519_pubkey,
+                nonce: q.nonce,
+                ciphertext: q.ciphertext,
+            };
+            let msg = match q.group_id {
+                Some(gid) => ServerWsMessage::GroupChatEnvelope {
+                    msg_id: q.msg_id,
+                    group_id: gid,
+                    sender_user_id: q.sender_user_id,
+                    sender_device_id: q.sender_device_id,
+                    envelope: env,
+                    server_ts_ms: q.created_at_ms,
                 },
-                server_ts_ms: q.created_at_ms,
-            });
+                None => ServerWsMessage::ChatEnvelope {
+                    msg_id: q.msg_id,
+                    sender_user_id: q.sender_user_id,
+                    sender_device_id: q.sender_device_id,
+                    envelope: env,
+                    server_ts_ms: q.created_at_ms,
+                },
+            };
+            let _ = tx.send(msg);
         }
     }
 
@@ -186,6 +203,70 @@ fn handle_client_message(
                 if !delivered {
                     let _ = state.db.enqueue_offline_envelope(
                         msg_id,
+                        None,
+                        auth.user_id,
+                        auth.device_id,
+                        target_device_id,
+                        &env.sender_x25519_pubkey,
+                        &env.nonce,
+                        &env.ciphertext,
+                    );
+                }
+            }
+        }
+        ClientWsMessage::SendGroupChat {
+            msg_id,
+            group_id,
+            envelopes,
+        } => {
+            if !state
+                .db
+                .is_group_member(group_id, auth.user_id)
+                .unwrap_or(false)
+            {
+                let _ = sender_tx.send(ServerWsMessage::Error {
+                    code: "ERR_FORBIDDEN".into(),
+                    message: "You are not a member of this group".into(),
+                });
+                return;
+            }
+
+            let members: std::collections::HashSet<Uuid> = state
+                .db
+                .get_group_member_ids(group_id)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+
+            for env in envelopes {
+                let target_device_id = env.recipient_device_id;
+                if target_device_id == auth.device_id {
+                    continue;
+                }
+                let owner = match state.db.get_device_owner(target_device_id).ok().flatten() {
+                    Some(o) => o,
+                    None => continue,
+                };
+                if !members.contains(&owner) {
+                    continue;
+                }
+
+                let delivered = state.send_to_device(
+                    target_device_id,
+                    ServerWsMessage::GroupChatEnvelope {
+                        msg_id,
+                        group_id,
+                        sender_user_id: auth.user_id,
+                        sender_device_id: auth.device_id,
+                        envelope: env.clone(),
+                        server_ts_ms: now,
+                    },
+                );
+
+                if !delivered {
+                    let _ = state.db.enqueue_offline_envelope(
+                        msg_id,
+                        Some(group_id),
                         auth.user_id,
                         auth.device_id,
                         target_device_id,

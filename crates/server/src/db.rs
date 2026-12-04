@@ -1,6 +1,8 @@
 use chrono::Utc;
 use dump_crypto::{hash_redeem_code, hash_session_token, random_token_b64};
-use dump_protocol::{CodeType, DeviceInfo, LocationPrecision, PeerSummary, Platform};
+use dump_protocol::{
+    CodeType, DeviceInfo, GroupMember, GroupSummary, LocationPrecision, PeerSummary, Platform,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
 use std::path::Path;
@@ -20,6 +22,10 @@ pub enum DbError {
     PeerNotFound,
     #[error("device not found")]
     DeviceNotFound,
+    #[error("group not found")]
+    GroupNotFound,
+    #[error("forbidden")]
+    Forbidden,
     #[error("unauthorized")]
     Unauthorized,
 }
@@ -36,6 +42,7 @@ pub struct AuthContext {
 pub struct QueuedEnvelope {
     pub id: i64,
     pub msg_id: Uuid,
+    pub group_id: Option<Uuid>,
     pub sender_user_id: Uuid,
     pub sender_device_id: Uuid,
     pub recipient_device_id: Uuid,
@@ -129,10 +136,29 @@ impl Database {
                 created_at_ms INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS groups (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                created_by TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS group_members (
+                group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                joined_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (group_id, user_id)
+            );
+
             CREATE INDEX IF NOT EXISTS idx_offline_recipient ON offline_queue(recipient_device_id, id);
             CREATE INDEX IF NOT EXISTS idx_devices_user ON devices(user_id);
+            CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members(user_id);
             ",
         )?;
+
+        // Additive migrations for existing databases
+        let _ = conn.execute("ALTER TABLE redeem_codes ADD COLUMN target_group_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE offline_queue ADD COLUMN group_id TEXT", []);
 
         let pepper = match env_pepper {
             Some(p) if !p.is_empty() => p,
@@ -758,6 +784,7 @@ impl Database {
     pub fn enqueue_offline_envelope(
         &self,
         msg_id: Uuid,
+        group_id: Option<Uuid>,
         sender_user_id: Uuid,
         sender_device_id: Uuid,
         recipient_device_id: Uuid,
@@ -768,10 +795,11 @@ impl Database {
         let now = Utc::now().timestamp_millis();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO offline_queue (msg_id, sender_user_id, sender_device_id, recipient_device_id, sender_x25519_pubkey, nonce, ciphertext, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO offline_queue (msg_id, group_id, sender_user_id, sender_device_id, recipient_device_id, sender_x25519_pubkey, nonce, ciphertext, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 msg_id.to_string(),
+                group_id.map(|g| g.to_string()),
                 sender_user_id.to_string(),
                 sender_device_id.to_string(),
                 recipient_device_id.to_string(),
@@ -789,28 +817,30 @@ impl Database {
         let tx = conn.transaction()?;
         let items: Vec<QueuedEnvelope> = {
             let mut stmt = tx.prepare(
-                "SELECT id, msg_id, sender_user_id, sender_device_id, recipient_device_id, sender_x25519_pubkey, nonce, ciphertext, created_at_ms
+                "SELECT id, msg_id, group_id, sender_user_id, sender_device_id, recipient_device_id, sender_x25519_pubkey, nonce, ciphertext, created_at_ms
                  FROM offline_queue WHERE recipient_device_id = ?1 ORDER BY id ASC",
             )?;
             let rows = stmt.query_map(params![recipient_device_id.to_string()], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
                     r.get::<_, String>(7)?,
-                    r.get::<_, i64>(8)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, i64>(9)?,
                 ))
             })?;
             let mut out = Vec::new();
             for row in rows {
-                let (id, mid, suid, sdid, rdid, spub, nonce, ct, ts) = row?;
+                let (id, mid, gid_opt, suid, sdid, rdid, spub, nonce, ct, ts) = row?;
                 out.push(QueuedEnvelope {
                     id,
                     msg_id: Uuid::parse_str(&mid).unwrap_or_default(),
+                    group_id: gid_opt.as_deref().and_then(|s| Uuid::parse_str(s).ok()),
                     sender_user_id: Uuid::parse_str(&suid).unwrap_or_default(),
                     sender_device_id: Uuid::parse_str(&sdid).unwrap_or_default(),
                     recipient_device_id: Uuid::parse_str(&rdid).unwrap_or_default(),
@@ -832,6 +862,290 @@ impl Database {
         }
         tx.commit()?;
         Ok(items)
+    }
+
+    pub fn insert_group_redeem_code(
+        &self,
+        plaintext_code: &str,
+        issuer_user_id: Uuid,
+        group_id: Uuid,
+        ttl_secs: u64,
+    ) -> Result<i64, DbError> {
+        let now = Utc::now().timestamp_millis();
+        let expires_at_ms = now + (ttl_secs as i64 * 1000);
+        let code_hash = hash_redeem_code(plaintext_code, &self.pepper);
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO redeem_codes (code_hash, code_type, issuer_user_id, target_group_id, created_at_ms, expires_at_ms)
+             VALUES (?1, 'GRP', ?2, ?3, ?4, ?5)",
+            params![
+                code_hash,
+                issuer_user_id.to_string(),
+                group_id.to_string(),
+                now,
+                expires_at_ms
+            ],
+        )?;
+        Ok(expires_at_ms)
+    }
+
+    pub fn create_group(
+        &self,
+        creator_id: Uuid,
+        name: &str,
+        initial_member_ids: &[Uuid],
+    ) -> Result<Uuid, DbError> {
+        let now = Utc::now().timestamp_millis();
+        let group_id = Uuid::now_v7();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        tx.execute(
+            "INSERT INTO groups (id, name, created_by, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
+            params![group_id.to_string(), name, creator_id.to_string(), now],
+        )?;
+        tx.execute(
+            "INSERT INTO group_members (group_id, user_id, joined_at_ms) VALUES (?1, ?2, ?3)",
+            params![group_id.to_string(), creator_id.to_string(), now],
+        )?;
+
+        for &member_id in initial_member_ids {
+            if member_id == creator_id {
+                continue;
+            }
+            let (ua, ub) = ordered_pair(creator_id, member_id);
+            let linked: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM peer_links WHERE user_a = ?1 AND user_b = ?2",
+                params![ua.to_string(), ub.to_string()],
+                |r| r.get(0),
+            )?;
+            if linked > 0 {
+                tx.execute(
+                    "INSERT OR IGNORE INTO group_members (group_id, user_id, joined_at_ms) VALUES (?1, ?2, ?3)",
+                    params![group_id.to_string(), member_id.to_string(), now],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(group_id)
+    }
+
+    pub fn add_group_member(
+        &self,
+        requester_id: Uuid,
+        group_id: Uuid,
+        target_user_id: Uuid,
+    ) -> Result<(), DbError> {
+        if !self.is_group_member(group_id, requester_id)? {
+            return Err(DbError::Forbidden);
+        }
+        if !self.are_peers(requester_id, target_user_id)? {
+            return Err(DbError::PeerNotFound);
+        }
+        let now = Utc::now().timestamp_millis();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO group_members (group_id, user_id, joined_at_ms) VALUES (?1, ?2, ?3)",
+            params![group_id.to_string(), target_user_id.to_string(), now],
+        )?;
+        Ok(())
+    }
+
+    pub fn redeem_group_code(&self, redeemer_id: Uuid, plaintext_code: &str) -> Result<Uuid, DbError> {
+        let now = Utc::now().timestamp_millis();
+        let code_hash = hash_redeem_code(plaintext_code, &self.pepper);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let row: Option<(String, Option<String>, i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT code_type, target_group_id, expires_at_ms, redeemed_at_ms
+                 FROM redeem_codes WHERE code_hash = ?1",
+                params![code_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+
+        let (code_type_str, target_group_str, expires_at_ms, redeemed_at_ms) =
+            row.ok_or(DbError::InvalidCode)?;
+        if code_type_str != "GRP" || redeemed_at_ms.is_some() || expires_at_ms <= now {
+            return Err(DbError::InvalidCode);
+        }
+
+        let group_id = target_group_str
+            .as_deref()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or(DbError::InvalidCode)?;
+
+        let exists: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM groups WHERE id = ?1",
+            params![group_id.to_string()],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            return Err(DbError::GroupNotFound);
+        }
+
+        let changed = tx.execute(
+            "UPDATE redeem_codes SET redeemed_by_user_id = ?1, redeemed_at_ms = ?2
+             WHERE code_hash = ?3 AND redeemed_at_ms IS NULL",
+            params![redeemer_id.to_string(), now, code_hash],
+        )?;
+        if changed != 1 {
+            return Err(DbError::InvalidCode);
+        }
+
+        tx.execute(
+            "INSERT OR IGNORE INTO group_members (group_id, user_id, joined_at_ms) VALUES (?1, ?2, ?3)",
+            params![group_id.to_string(), redeemer_id.to_string(), now],
+        )?;
+
+        tx.commit()?;
+        Ok(group_id)
+    }
+
+    pub fn leave_group(&self, user_id: Uuid, group_id: Uuid) -> Result<Vec<Uuid>, DbError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let changed = tx.execute(
+            "DELETE FROM group_members WHERE group_id = ?1 AND user_id = ?2",
+            params![group_id.to_string(), user_id.to_string()],
+        )?;
+        if changed == 0 {
+            return Err(DbError::GroupNotFound);
+        }
+
+        let remaining: Vec<Uuid> = {
+            let mut stmt = tx.prepare("SELECT user_id FROM group_members WHERE group_id = ?1")?;
+            let rows = stmt.query_map(params![group_id.to_string()], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for r in rows {
+                if let Ok(u) = Uuid::parse_str(&r?) {
+                    out.push(u);
+                }
+            }
+            out
+        };
+
+        if remaining.is_empty() {
+            tx.execute("DELETE FROM groups WHERE id = ?1", params![group_id.to_string()])?;
+        }
+        tx.commit()?;
+        Ok(remaining)
+    }
+
+    pub fn is_group_member(&self, group_id: Uuid, user_id: Uuid) -> Result<bool, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM group_members WHERE group_id = ?1 AND user_id = ?2",
+            params![group_id.to_string(), user_id.to_string()],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn get_group_member_ids(&self, group_id: Uuid) -> Result<Vec<Uuid>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT user_id FROM group_members WHERE group_id = ?1")?;
+        let rows = stmt.query_map(params![group_id.to_string()], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Ok(u) = Uuid::parse_str(&r?) {
+                out.push(u);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_user_group_ids(&self, user_id: Uuid) -> Result<Vec<Uuid>, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT group_id FROM group_members WHERE user_id = ?1")?;
+        let rows = stmt.query_map(params![user_id.to_string()], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Ok(u) = Uuid::parse_str(&r?) {
+                out.push(u);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_group_summary(
+        &self,
+        group_id: Uuid,
+        online_devices: &HashSet<Uuid>,
+    ) -> Result<Option<GroupSummary>, DbError> {
+        let meta: Option<(String, String, i64)> = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT name, created_by, created_at_ms FROM groups WHERE id = ?1",
+                params![group_id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+        };
+
+        let Some((name, created_by_str, created_at_ms)) = meta else {
+            return Ok(None);
+        };
+        let created_by = Uuid::parse_str(&created_by_str).unwrap_or_default();
+
+        let member_rows: Vec<(Uuid, String)> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT gm.user_id, u.callsign
+                 FROM group_members gm
+                 JOIN users u ON u.id = gm.user_id
+                 WHERE gm.group_id = ?1
+                 ORDER BY gm.joined_at_ms ASC",
+            )?;
+            let rows = stmt.query_map(params![group_id.to_string()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (uid_str, callsign) = row?;
+                if let Ok(uid) = Uuid::parse_str(&uid_str) {
+                    out.push((uid, callsign));
+                }
+            }
+            out
+        };
+
+        let mut members = Vec::with_capacity(member_rows.len());
+        for (uid, callsign) in member_rows {
+            let devices = self.get_user_devices(uid, online_devices)?;
+            members.push(GroupMember {
+                user_id: uid,
+                callsign,
+                devices,
+            });
+        }
+
+        Ok(Some(GroupSummary {
+            group_id,
+            name,
+            created_by,
+            created_at_ms,
+            members,
+        }))
+    }
+
+    pub fn get_groups_for_user(
+        &self,
+        user_id: Uuid,
+        online_devices: &HashSet<Uuid>,
+    ) -> Result<Vec<GroupSummary>, DbError> {
+        let ids = self.get_user_group_ids(user_id)?;
+        let mut groups = Vec::with_capacity(ids.len());
+        for gid in ids {
+            if let Some(summary) = self.get_group_summary(gid, online_devices)? {
+                groups.push(summary);
+            }
+        }
+        Ok(groups)
     }
 }
 

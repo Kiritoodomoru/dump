@@ -12,10 +12,11 @@ use dump_crypto::{
     generate_redeem_code, random_token_b64, validate_pubkey_b64, verify_ed25519_signature,
 };
 use dump_protocol::{
-    ApiError, AuthSessionResponse, ChallengeRequest, ChallengeResponse, CodeType,
-    CreateCodeRequest, CreateCodeResponse, RedeemLinkRequest, RedeemOnboardingRequest,
-    RedeemPairRequest, RedeemPairResponse, RevokeDeviceRequest, RevokePeerRequest,
-    ServerWsMessage, UpdateShareModeRequest, VerifyChallengeRequest,
+    AddGroupMemberRequest, ApiError, AuthSessionResponse, ChallengeRequest, ChallengeResponse,
+    CodeType, CreateCodeRequest, CreateCodeResponse, CreateGroupRequest, CreateGroupResponse,
+    LeaveGroupRequest, RedeemGroupRequest, RedeemGroupResponse, RedeemLinkRequest,
+    RedeemOnboardingRequest, RedeemPairRequest, RedeemPairResponse, RevokeDeviceRequest,
+    RevokePeerRequest, ServerWsMessage, UpdateShareModeRequest, VerifyChallengeRequest,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -47,6 +48,8 @@ fn map_db_err(e: DbError) -> (StatusCode, Json<ApiError>) {
         ),
         DbError::PeerNotFound => err_resp(StatusCode::NOT_FOUND, "ERR_PEER_NOT_FOUND", "Peer not found"),
         DbError::DeviceNotFound => err_resp(StatusCode::NOT_FOUND, "ERR_DEVICE_NOT_FOUND", "Device not found"),
+        DbError::GroupNotFound => err_resp(StatusCode::NOT_FOUND, "ERR_GROUP_NOT_FOUND", "Group not found"),
+        DbError::Forbidden => err_resp(StatusCode::FORBIDDEN, "ERR_FORBIDDEN", "Forbidden"),
         DbError::Unauthorized => err_resp(StatusCode::UNAUTHORIZED, "ERR_UNAUTHORIZED", "Unauthorized"),
         DbError::Sqlite(inner) => err_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -156,6 +159,10 @@ pub async fn redeem_onboarding(
         .db
         .get_user_devices(auth.user_id, &online)
         .map_err(map_db_err)?;
+    let groups = state
+        .db
+        .get_groups_for_user(auth.user_id, &online)
+        .map_err(map_db_err)?;
 
     Ok(Json(AuthSessionResponse {
         user_id: auth.user_id,
@@ -165,6 +172,7 @@ pub async fn redeem_onboarding(
         auth_token: token,
         peers,
         own_devices,
+        groups,
     }))
 }
 
@@ -215,6 +223,10 @@ pub async fn redeem_link(
         .db
         .get_user_devices(auth.user_id, &online)
         .map_err(map_db_err)?;
+    let groups = state
+        .db
+        .get_groups_for_user(auth.user_id, &online)
+        .map_err(map_db_err)?;
 
     Ok(Json(AuthSessionResponse {
         user_id: auth.user_id,
@@ -224,6 +236,7 @@ pub async fn redeem_link(
         auth_token: token,
         peers,
         own_devices,
+        groups,
     }))
 }
 
@@ -297,6 +310,10 @@ pub async fn auth_verify(
         .db
         .get_user_devices(auth.user_id, &online)
         .map_err(map_db_err)?;
+    let groups = state
+        .db
+        .get_groups_for_user(auth.user_id, &online)
+        .map_err(map_db_err)?;
 
     Ok(Json(AuthSessionResponse {
         user_id: auth.user_id,
@@ -306,6 +323,7 @@ pub async fn auth_verify(
         auth_token: token,
         peers,
         own_devices,
+        groups,
     }))
 }
 
@@ -328,10 +346,36 @@ pub async fn create_code(
         .unwrap_or_else(|| req.code_type.default_ttl_secs())
         .clamp(60, 7 * 24 * 3600);
     let code = generate_redeem_code(req.code_type);
-    let expires_at_ms = state
-        .db
-        .insert_redeem_code(&code, req.code_type, Some(auth.user_id), ttl)
-        .map_err(map_db_err)?;
+
+    let expires_at_ms = if req.code_type == CodeType::Grp {
+        let group_id = req.group_id.ok_or_else(|| {
+            err_resp(
+                StatusCode::BAD_REQUEST,
+                "ERR_MISSING_GROUP",
+                "group_id is required for GRP codes",
+            )
+        })?;
+        if !state
+            .db
+            .is_group_member(group_id, auth.user_id)
+            .map_err(map_db_err)?
+        {
+            return Err(err_resp(
+                StatusCode::FORBIDDEN,
+                "ERR_FORBIDDEN",
+                "You are not a member of this group",
+            ));
+        }
+        state
+            .db
+            .insert_group_redeem_code(&code, auth.user_id, group_id, ttl)
+            .map_err(map_db_err)?
+    } else {
+        state
+            .db
+            .insert_redeem_code(&code, req.code_type, Some(auth.user_id), ttl)
+            .map_err(map_db_err)?
+    };
 
     Ok(Json(CreateCodeResponse {
         code,
@@ -459,6 +503,10 @@ pub async fn get_me(
         .db
         .get_user_devices(auth.user_id, &online)
         .map_err(map_db_err)?;
+    let groups = state
+        .db
+        .get_groups_for_user(auth.user_id, &online)
+        .map_err(map_db_err)?;
 
     Ok(Json(json!({
         "user_id": auth.user_id,
@@ -467,7 +515,108 @@ pub async fn get_me(
         "device_label": auth.device_label,
         "peers": peers,
         "own_devices": own_devices,
+        "groups": groups,
     })))
+}
+
+pub async fn create_group(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateGroupRequest>,
+) -> ApiResult<CreateGroupResponse> {
+    let auth = extract_auth(&headers, &state)?;
+    let name = sanitize_name(&req.name, 32).ok_or_else(|| {
+        err_resp(
+            StatusCode::BAD_REQUEST,
+            "ERR_INVALID_GROUP_NAME",
+            "Group name must be 1-32 ASCII alphanumeric/._- characters",
+        )
+    })?;
+
+    let group_id = state
+        .db
+        .create_group(auth.user_id, &name, &req.member_user_ids)
+        .map_err(map_db_err)?;
+
+    let online = state.online_device_set();
+    let group = state
+        .db
+        .get_group_summary(group_id, &online)
+        .map_err(map_db_err)?
+        .ok_or_else(|| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "ERR_INTERNAL", "Failed to load group"))?;
+
+    state.broadcast_group_updated(group_id);
+    Ok(Json(CreateGroupResponse { group }))
+}
+
+pub async fn add_group_member(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AddGroupMemberRequest>,
+) -> ApiResult<CreateGroupResponse> {
+    let auth = extract_auth(&headers, &state)?;
+    state
+        .db
+        .add_group_member(auth.user_id, req.group_id, req.user_id)
+        .map_err(map_db_err)?;
+
+    let online = state.online_device_set();
+    let group = state
+        .db
+        .get_group_summary(req.group_id, &online)
+        .map_err(map_db_err)?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "ERR_GROUP_NOT_FOUND", "Group not found"))?;
+
+    state.broadcast_group_updated(req.group_id);
+    Ok(Json(CreateGroupResponse { group }))
+}
+
+pub async fn redeem_group(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<RedeemGroupRequest>,
+) -> ApiResult<RedeemGroupResponse> {
+    let auth = extract_auth(&headers, &state)?;
+    if !state.check_rate_limit(&format!("grp:{}", auth.user_id), 20, 60_000) {
+        return Err(err_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            "ERR_RATE_LIMITED",
+            "Too many group redeem attempts; wait a moment",
+        ));
+    }
+
+    let group_id = state
+        .db
+        .redeem_group_code(auth.user_id, &req.code)
+        .map_err(map_db_err)?;
+
+    let online = state.online_device_set();
+    let group = state
+        .db
+        .get_group_summary(group_id, &online)
+        .map_err(map_db_err)?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "ERR_GROUP_NOT_FOUND", "Group not found"))?;
+
+    state.broadcast_group_updated(group_id);
+    Ok(Json(RedeemGroupResponse { group }))
+}
+
+pub async fn leave_group(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<LeaveGroupRequest>,
+) -> ApiResult<Value> {
+    let auth = extract_auth(&headers, &state)?;
+    let _remaining = state
+        .db
+        .leave_group(auth.user_id, req.group_id)
+        .map_err(map_db_err)?;
+
+    state.broadcast_to_user_devices(auth.user_id, || ServerWsMessage::GroupRemoved {
+        group_id: req.group_id,
+    });
+    state.broadcast_group_updated(req.group_id);
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn serve_update_manifest(state: &AppState, name: &str) -> Response {

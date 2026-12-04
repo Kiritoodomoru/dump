@@ -5,6 +5,8 @@ import type {
   ClientSnapshot,
   CodeType,
   CreateCodeResponse,
+  GroupChatPayload,
+  GroupSummary,
   LiveDeviceTelemetry,
   LocationPrecision,
   MyLocation,
@@ -39,11 +41,27 @@ export const dumpApi = {
 
   logout: () => invoke<void>("logout"),
 
-  createRedeemCode: (codeType: CodeType, ttlSecs?: number) =>
+  createRedeemCode: (codeType: CodeType, ttlSecs?: number, groupId?: string) =>
     invoke<CreateCodeResponse>("create_redeem_code", {
       codeType,
       ttlSecs: ttlSecs ?? null,
+      groupId: groupId ?? null,
     }),
+
+  createGroup: (name: string, memberUserIds: string[]) =>
+    invoke<GroupSummary>("create_group", { name, memberUserIds }),
+
+  addGroupMember: (groupId: string, userId: string) =>
+    invoke<GroupSummary>("add_group_member", { groupId, userId }),
+
+  redeemGroupCode: (code: string) =>
+    invoke<GroupSummary>("redeem_group_code", { code }),
+
+  leaveGroup: (groupId: string) =>
+    invoke<void>("leave_group", { groupId }),
+
+  sendGroupMessage: (groupId: string, body: string) =>
+    invoke<GroupChatPayload>("send_group_message", { groupId, body }),
 
   redeemPairCode: (code: string) =>
     invoke<PeerSummary>("redeem_pair_code", { code }),
@@ -86,6 +104,9 @@ export const dumpApi = {
 
   onChat: (cb: (chat: ChatPayload) => void): Promise<UnlistenFn> =>
     listen<ChatPayload>("dump://chat", (ev) => cb(ev.payload)),
+
+  onGroupChat: (cb: (chat: GroupChatPayload) => void): Promise<UnlistenFn> =>
+    listen<GroupChatPayload>("dump://group-chat", (ev) => cb(ev.payload)),
 
   onLocation: (cb: (loc: LiveDeviceTelemetry) => void): Promise<UnlistenFn> =>
     listen<LiveDeviceTelemetry>("dump://location", (ev) => cb(ev.payload)),

@@ -29,6 +29,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/peers/share-mode", post(routes::update_share_mode))
         .route("/v1/peers/revoke", post(routes::revoke_peer))
         .route("/v1/devices/revoke", post(routes::revoke_device))
+        .route("/v1/groups", post(routes::create_group))
+        .route("/v1/groups/add-member", post(routes::add_group_member))
+        .route("/v1/groups/redeem", post(routes::redeem_group))
+        .route("/v1/groups/leave", post(routes::leave_group))
         .route("/v1/updates/latest.json", get(routes::get_latest_manifest))
         .route("/v1/updates/android.json", get(routes::get_android_manifest))
         .route("/v1/updates/files/:filename", get(routes::get_update_file))
@@ -135,6 +139,7 @@ mod tests {
             &CreateCodeRequest {
                 code_type: CodeType::Link,
                 ttl_secs: Some(300),
+                group_id: None,
             },
         )
         .await;
@@ -169,6 +174,7 @@ mod tests {
             &CreateCodeRequest {
                 code_type: CodeType::Inv,
                 ttl_secs: Some(3600),
+                group_id: None,
             },
         )
         .await;
@@ -217,6 +223,7 @@ mod tests {
             &CreateCodeRequest {
                 code_type: CodeType::Inv,
                 ttl_secs: Some(3600),
+                group_id: None,
             },
         )
         .await;
@@ -245,6 +252,7 @@ mod tests {
             &CreateCodeRequest {
                 code_type: CodeType::Pair,
                 ttl_secs: Some(900),
+                group_id: None,
             },
         )
         .await;
@@ -340,5 +348,146 @@ mod tests {
         assert_eq!(&body[..], b"apk-payload");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn group_create_invite_code_and_e2ee_flow() {
+        let db = Database::open_in_memory().unwrap();
+        let root_code = generate_redeem_code(CodeType::Root);
+        db.insert_redeem_code(&root_code, CodeType::Root, None, 3600)
+            .unwrap();
+        let state = AppState::new(db);
+        let app = build_router(state);
+
+        // User A (kirito) onboards
+        let a_keys = DeviceKeyBundle::generate();
+        let (st, a_opt) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/onboarding",
+            None,
+            &RedeemOnboardingRequest {
+                code: root_code,
+                callsign: "kirito".into(),
+                device_label: "mac".into(),
+                platform: Platform::Macos,
+                ed25519_pubkey: a_keys.ed25519_pubkey_b64.clone(),
+                x25519_pubkey: a_keys.x25519_pubkey_b64.clone(),
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let a = a_opt.unwrap();
+
+        // User A invites User B (alice)
+        let (_, inv_opt) = json_post::<_, CreateCodeResponse>(
+            &app,
+            "/v1/codes",
+            Some(&a.auth_token),
+            &CreateCodeRequest {
+                code_type: CodeType::Inv,
+                ttl_secs: Some(3600),
+                group_id: None,
+            },
+        )
+        .await;
+        let b_keys = DeviceKeyBundle::generate();
+        let (_, b_opt) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/onboarding",
+            None,
+            &RedeemOnboardingRequest {
+                code: inv_opt.unwrap().code,
+                callsign: "alice".into(),
+                device_label: "windows".into(),
+                platform: Platform::Windows,
+                ed25519_pubkey: b_keys.ed25519_pubkey_b64.clone(),
+                x25519_pubkey: b_keys.x25519_pubkey_b64.clone(),
+            },
+        )
+        .await;
+        let b = b_opt.unwrap();
+
+        // User A creates a group directly with User B
+        let (st, grp_opt) = json_post::<_, dump_protocol::CreateGroupResponse>(
+            &app,
+            "/v1/groups",
+            Some(&a.auth_token),
+            &dump_protocol::CreateGroupRequest {
+                name: "squad".into(),
+                member_user_ids: vec![b.user_id],
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let grp = grp_opt.unwrap().group;
+        assert_eq!(grp.name, "squad");
+        assert_eq!(grp.members.len(), 2);
+
+        // User B mints a GRP code and User C (bob) redeems it to join
+        let (_, inv_c_opt) = json_post::<_, CreateCodeResponse>(
+            &app,
+            "/v1/codes",
+            Some(&b.auth_token),
+            &CreateCodeRequest {
+                code_type: CodeType::Inv,
+                ttl_secs: Some(3600),
+                group_id: None,
+            },
+        )
+        .await;
+        let c_keys = DeviceKeyBundle::generate();
+        let (_, c_opt) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/onboarding",
+            None,
+            &RedeemOnboardingRequest {
+                code: inv_c_opt.unwrap().code,
+                callsign: "bob".into(),
+                device_label: "android".into(),
+                platform: Platform::Android,
+                ed25519_pubkey: c_keys.ed25519_pubkey_b64.clone(),
+                x25519_pubkey: c_keys.x25519_pubkey_b64.clone(),
+            },
+        )
+        .await;
+        let c = c_opt.unwrap();
+
+        let (st, grp_code_opt) = json_post::<_, CreateCodeResponse>(
+            &app,
+            "/v1/codes",
+            Some(&b.auth_token),
+            &CreateCodeRequest {
+                code_type: CodeType::Grp,
+                ttl_secs: Some(3600),
+                group_id: Some(grp.group_id),
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let grp_code = grp_code_opt.unwrap().code;
+        assert!(grp_code.starts_with("GRP-"));
+
+        let (st, joined_opt) = json_post::<_, dump_protocol::RedeemGroupResponse>(
+            &app,
+            "/v1/groups/redeem",
+            Some(&c.auth_token),
+            &dump_protocol::RedeemGroupRequest { code: grp_code },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let joined_grp = joined_opt.unwrap().group;
+        assert_eq!(joined_grp.members.len(), 3);
+
+        // Verify User A can encrypt a group payload for User C
+        let c_dev = &joined_grp
+            .members
+            .iter()
+            .find(|m| m.user_id == c.user_id)
+            .unwrap()
+            .devices[0];
+        let env = a_keys
+            .encrypt_for(c_dev.device_id, &c_dev.x25519_pubkey, CONTEXT_CHAT, b"squad check")
+            .unwrap();
+        assert_eq!(c_keys.decrypt(&env, CONTEXT_CHAT).unwrap(), b"squad check");
     }
 }

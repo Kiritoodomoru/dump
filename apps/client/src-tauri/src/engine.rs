@@ -5,11 +5,13 @@ use dump_geo::{
     compass_cardinal, format_distance, fuzz_coordinates, haversine_distance_m, initial_bearing_deg,
 };
 use dump_protocol::{
-    ApiError, AuthSessionResponse, ChallengeRequest, ChallengeResponse, ChatPayload,
-    ClientWsMessage, CodeType, CreateCodeRequest, CreateCodeResponse, DeviceInfo,
-    LocationPayload, LocationPrecision, PeerSummary, Platform, RedeemLinkRequest,
-    RedeemOnboardingRequest, RedeemPairRequest, RedeemPairResponse, RevokeDeviceRequest,
-    RevokePeerRequest, ServerWsMessage, UpdateShareModeRequest, VerifyChallengeRequest,
+    AddGroupMemberRequest, ApiError, AuthSessionResponse, ChallengeRequest, ChallengeResponse,
+    ChatPayload, ClientWsMessage, CodeType, CreateCodeRequest, CreateCodeResponse,
+    CreateGroupRequest, CreateGroupResponse, DeviceInfo, GroupChatPayload, GroupSummary,
+    LeaveGroupRequest, LocationPayload, LocationPrecision, PeerSummary, Platform,
+    RedeemGroupRequest, RedeemGroupResponse, RedeemLinkRequest, RedeemOnboardingRequest,
+    RedeemPairRequest, RedeemPairResponse, RevokeDeviceRequest, RevokePeerRequest,
+    ServerWsMessage, UpdateShareModeRequest, VerifyChallengeRequest,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -68,8 +70,10 @@ pub struct ClientSnapshot {
     pub connected: bool,
     pub precision: LocationPrecision,
     pub peers: Vec<PeerSummary>,
+    pub groups: Vec<GroupSummary>,
     pub own_devices: Vec<DeviceInfo>,
     pub messages: HashMap<Uuid, Vec<ChatPayload>>,
+    pub group_messages: HashMap<Uuid, Vec<GroupChatPayload>>,
     pub locations: HashMap<Uuid, LiveDeviceTelemetry>,
     pub my_location: Option<MyLocation>,
 }
@@ -97,6 +101,7 @@ pub struct WhoisInfo {
 struct InnerState {
     profile: Option<StoredProfile>,
     peers: Vec<PeerSummary>,
+    groups: Vec<GroupSummary>,
     own_devices: Vec<DeviceInfo>,
     locations: HashMap<Uuid, LiveDeviceTelemetry>,
     my_location: Option<MyLocation>,
@@ -122,6 +127,7 @@ impl ClientEngine {
             inner: RwLock::new(InnerState {
                 profile: loaded,
                 peers: Vec::new(),
+                groups: Vec::new(),
                 own_devices: Vec::new(),
                 locations: HashMap::new(),
                 my_location: None,
@@ -147,7 +153,7 @@ impl ClientEngine {
 
     pub async fn snapshot(&self) -> ClientSnapshot {
         let guard = self.inner.read().await;
-        let (session, precision, messages) = match &guard.profile {
+        let (session, precision, messages, group_messages) = match &guard.profile {
             Some(p) => (
                 Some(SessionSummary {
                     server_url: p.server_url.clone(),
@@ -160,8 +166,9 @@ impl ClientEngine {
                 }),
                 p.precision,
                 p.messages.clone(),
+                p.group_messages.clone(),
             ),
-            None => (None, LocationPrecision::Live, HashMap::new()),
+            None => (None, LocationPrecision::Live, HashMap::new(), HashMap::new()),
         };
 
         ClientSnapshot {
@@ -169,8 +176,10 @@ impl ClientEngine {
             connected: guard.connected,
             precision,
             peers: guard.peers.clone(),
+            groups: guard.groups.clone(),
             own_devices: guard.own_devices.clone(),
             messages,
+            group_messages,
             locations: guard.locations.clone(),
             my_location: guard.my_location.clone(),
         }
@@ -257,6 +266,7 @@ impl ClientEngine {
             keys,
             precision: LocationPrecision::Live,
             messages: HashMap::new(),
+            group_messages: HashMap::new(),
         };
         self.store.save(&profile)?;
 
@@ -267,6 +277,7 @@ impl ClientEngine {
             }
             guard.profile = Some(profile);
             guard.peers = auth.peers;
+            guard.groups = auth.groups;
             guard.own_devices = auth.own_devices;
             guard.locations.clear();
             guard.connected = false;
@@ -285,6 +296,7 @@ impl ClientEngine {
         }
         guard.profile = None;
         guard.peers.clear();
+        guard.groups.clear();
         guard.own_devices.clear();
         guard.locations.clear();
         guard.my_location = None;
@@ -301,6 +313,7 @@ impl ClientEngine {
         &self,
         code_type: CodeType,
         ttl_secs: Option<u64>,
+        group_id: Option<Uuid>,
     ) -> Result<CreateCodeResponse, String> {
         let (base, token) = self.require_auth().await?;
         let resp = self
@@ -310,11 +323,187 @@ impl ClientEngine {
             .json(&CreateCodeRequest {
                 code_type,
                 ttl_secs,
+                group_id,
             })
             .send()
             .await
             .map_err(|e| format!("Request failed: {}", e))?;
         parse_api_response(resp).await
+    }
+
+    pub async fn create_group(
+        &self,
+        name: String,
+        member_user_ids: Vec<Uuid>,
+    ) -> Result<GroupSummary, String> {
+        let (base, token) = self.require_auth().await?;
+        let resp = self
+            .http
+            .post(format!("{}/v1/groups", base))
+            .bearer_auth(token)
+            .json(&CreateGroupRequest {
+                name: name.trim().to_string(),
+                member_user_ids,
+            })
+            .send()
+            .await
+            .map_err(|e| format!("Request failed: {}", e))?;
+        let parsed: CreateGroupResponse = parse_api_response(resp).await?;
+
+        {
+            let mut guard = self.inner.write().await;
+            upsert_group(&mut guard.groups, parsed.group.clone());
+        }
+        self.emit_snapshot().await;
+        Ok(parsed.group)
+    }
+
+    pub async fn add_group_member(
+        &self,
+        group_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<GroupSummary, String> {
+        let (base, token) = self.require_auth().await?;
+        let resp = self
+            .http
+            .post(format!("{}/v1/groups/add-member", base))
+            .bearer_auth(token)
+            .json(&AddGroupMemberRequest { group_id, user_id })
+            .send()
+            .await
+            .map_err(|e| format!("Request failed: {}", e))?;
+        let parsed: CreateGroupResponse = parse_api_response(resp).await?;
+
+        {
+            let mut guard = self.inner.write().await;
+            upsert_group(&mut guard.groups, parsed.group.clone());
+        }
+        self.emit_snapshot().await;
+        Ok(parsed.group)
+    }
+
+    pub async fn redeem_group_code(&self, code: String) -> Result<GroupSummary, String> {
+        let (base, token) = self.require_auth().await?;
+        let resp = self
+            .http
+            .post(format!("{}/v1/groups/redeem", base))
+            .bearer_auth(token)
+            .json(&RedeemGroupRequest {
+                code: code.trim().to_string(),
+            })
+            .send()
+            .await
+            .map_err(|e| format!("Request failed: {}", e))?;
+        let parsed: RedeemGroupResponse = parse_api_response(resp).await?;
+
+        {
+            let mut guard = self.inner.write().await;
+            upsert_group(&mut guard.groups, parsed.group.clone());
+        }
+        self.emit_snapshot().await;
+        Ok(parsed.group)
+    }
+
+    pub async fn leave_group(&self, group_id: Uuid) -> Result<(), String> {
+        let (base, token) = self.require_auth().await?;
+        let resp = self
+            .http
+            .post(format!("{}/v1/groups/leave", base))
+            .bearer_auth(token)
+            .json(&LeaveGroupRequest { group_id })
+            .send()
+            .await
+            .map_err(|e| format!("Request failed: {}", e))?;
+        let _: serde_json::Value = parse_api_response(resp).await?;
+
+        {
+            let mut guard = self.inner.write().await;
+            guard.groups.retain(|g| g.group_id != group_id);
+        }
+        self.emit_snapshot().await;
+        Ok(())
+    }
+
+    pub async fn send_group_message(
+        &self,
+        group_id: Uuid,
+        body: String,
+    ) -> Result<GroupChatPayload, String> {
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            return Err("Message cannot be empty".into());
+        }
+
+        let (payload, envelopes, ws_tx) = {
+            let mut guard = self.inner.write().await;
+            let profile = guard
+                .profile
+                .as_ref()
+                .ok_or_else(|| "Not logged in".to_string())?
+                .clone();
+
+            let group = guard
+                .groups
+                .iter()
+                .find(|g| g.group_id == group_id)
+                .ok_or_else(|| "Group not found".to_string())?
+                .clone();
+
+            let msg_id = Uuid::now_v7();
+            let payload = GroupChatPayload {
+                msg_id,
+                group_id,
+                sender_user_id: profile.user_id,
+                sender_device_id: profile.device_id,
+                sender_callsign: profile.callsign.clone(),
+                sender_device_label: profile.device_label.clone(),
+                body: trimmed.to_string(),
+                sent_at_ms: Utc::now().timestamp_millis(),
+            };
+            let plaintext = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+
+            let mut envelopes = Vec::new();
+            for member in &group.members {
+                for dev in &member.devices {
+                    if dev.device_id == profile.device_id {
+                        continue;
+                    }
+                    if let Ok(env) = profile.keys.encrypt_for(
+                        dev.device_id,
+                        &dev.x25519_pubkey,
+                        CONTEXT_CHAT,
+                        &plaintext,
+                    ) {
+                        envelopes.push(env);
+                    }
+                }
+            }
+
+            if let Some(p_mut) = guard.profile.as_mut() {
+                p_mut
+                    .group_messages
+                    .entry(group_id)
+                    .or_default()
+                    .push(payload.clone());
+                let _ = self.store.save(p_mut);
+            }
+
+            (payload, envelopes, guard.ws_tx.clone())
+        };
+
+        if let Some(tx) = ws_tx {
+            let _ = tx.send(ClientWsMessage::SendGroupChat {
+                msg_id: payload.msg_id,
+                group_id,
+                envelopes,
+            });
+        } else {
+            return Err("Relay WebSocket is disconnected; message saved locally only".into());
+        }
+
+        let _ = self.app.emit("dump://group-chat", payload.clone());
+        self.emit_snapshot().await;
+        Ok(payload)
     }
 
     pub async fn redeem_pair_code(&self, code: String) -> Result<PeerSummary, String> {
@@ -726,6 +915,7 @@ impl ClientEngine {
             let _ = self.store.save(p);
         }
         guard.peers = auth.peers;
+        guard.groups = auth.groups;
         guard.own_devices = auth.own_devices;
         Ok(auth.auth_token)
     }
@@ -817,12 +1007,16 @@ impl ClientEngine {
     async fn handle_server_ws(&self, msg: ServerWsMessage) {
         match msg {
             ServerWsMessage::Ready {
-                peers, own_devices, ..
+                peers,
+                own_devices,
+                groups,
+                ..
             } => {
                 {
                     let mut g = self.inner.write().await;
                     g.peers = peers;
                     g.own_devices = own_devices;
+                    g.groups = groups;
                     g.connected = true;
                 }
                 self.emit_snapshot().await;
@@ -862,6 +1056,40 @@ impl ClientEngine {
 
                 if let Some(chat) = decrypted_opt {
                     let _ = self.app.emit("dump://chat", chat);
+                    self.emit_snapshot().await;
+                }
+            }
+            ServerWsMessage::GroupChatEnvelope {
+                group_id, envelope, ..
+            } => {
+                let decrypted_opt = {
+                    let mut g = self.inner.write().await;
+                    let Some(keys) = g.profile.as_ref().map(|p| p.keys.clone()) else {
+                        return;
+                    };
+                    match keys.decrypt(&envelope, CONTEXT_CHAT) {
+                        Ok(bytes) => match serde_json::from_slice::<GroupChatPayload>(&bytes) {
+                            Ok(payload) => {
+                                if let Some(p_mut) = g.profile.as_mut() {
+                                    let list = p_mut.group_messages.entry(group_id).or_default();
+                                    if !list.iter().any(|m| m.msg_id == payload.msg_id) {
+                                        list.push(payload.clone());
+                                        let _ = self.store.save(p_mut);
+                                    }
+                                }
+                                Some(payload)
+                            }
+                            Err(_) => None,
+                        },
+                        Err(e) => {
+                            warn!("Failed to decrypt incoming group chat envelope: {}", e);
+                            None
+                        }
+                    }
+                };
+
+                if let Some(chat) = decrypted_opt {
+                    let _ = self.app.emit("dump://group-chat", chat);
                     self.emit_snapshot().await;
                 }
             }
@@ -935,6 +1163,20 @@ impl ClientEngine {
                 }
                 self.emit_snapshot().await;
             }
+            ServerWsMessage::GroupUpdated { group } => {
+                {
+                    let mut g = self.inner.write().await;
+                    upsert_group(&mut g.groups, group);
+                }
+                self.emit_snapshot().await;
+            }
+            ServerWsMessage::GroupRemoved { group_id } => {
+                {
+                    let mut g = self.inner.write().await;
+                    g.groups.retain(|grp| grp.group_id != group_id);
+                }
+                self.emit_snapshot().await;
+            }
             ServerWsMessage::OwnDevicesUpdated { devices } => {
                 {
                     let mut g = self.inner.write().await;
@@ -970,6 +1212,14 @@ fn upsert_peer(peers: &mut Vec<PeerSummary>, peer: PeerSummary) {
         *existing = peer;
     } else {
         peers.push(peer);
+    }
+}
+
+fn upsert_group(groups: &mut Vec<GroupSummary>, group: GroupSummary) {
+    if let Some(existing) = groups.iter_mut().find(|g| g.group_id == group.group_id) {
+        *existing = group;
+    } else {
+        groups.push(group);
     }
 }
 

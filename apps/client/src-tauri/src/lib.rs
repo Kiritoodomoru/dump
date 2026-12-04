@@ -2,7 +2,10 @@ mod engine;
 mod storage;
 mod updater;
 
-use dump_protocol::{ChatPayload, CodeType, CreateCodeResponse, LocationPrecision, PeerSummary};
+use dump_protocol::{
+    ChatPayload, CodeType, CreateCodeResponse, GroupChatPayload, GroupSummary, LocationPrecision,
+    PeerSummary,
+};
 use engine::{ClientEngine, ClientSnapshot, MyLocation, WhoisInfo};
 use std::sync::Arc;
 use storage::ProfileStore;
@@ -47,8 +50,49 @@ async fn create_redeem_code(
     engine: State<'_, Arc<ClientEngine>>,
     code_type: CodeType,
     ttl_secs: Option<u64>,
+    group_id: Option<Uuid>,
 ) -> Result<CreateCodeResponse, String> {
-    engine.create_redeem_code(code_type, ttl_secs).await
+    engine.create_redeem_code(code_type, ttl_secs, group_id).await
+}
+
+#[tauri::command]
+async fn create_group(
+    engine: State<'_, Arc<ClientEngine>>,
+    name: String,
+    member_user_ids: Vec<Uuid>,
+) -> Result<GroupSummary, String> {
+    engine.create_group(name, member_user_ids).await
+}
+
+#[tauri::command]
+async fn add_group_member(
+    engine: State<'_, Arc<ClientEngine>>,
+    group_id: Uuid,
+    user_id: Uuid,
+) -> Result<GroupSummary, String> {
+    engine.add_group_member(group_id, user_id).await
+}
+
+#[tauri::command]
+async fn redeem_group_code(
+    engine: State<'_, Arc<ClientEngine>>,
+    code: String,
+) -> Result<GroupSummary, String> {
+    engine.redeem_group_code(code).await
+}
+
+#[tauri::command]
+async fn leave_group(engine: State<'_, Arc<ClientEngine>>, group_id: Uuid) -> Result<(), String> {
+    engine.leave_group(group_id).await
+}
+
+#[tauri::command]
+async fn send_group_message(
+    engine: State<'_, Arc<ClientEngine>>,
+    group_id: Uuid,
+    body: String,
+) -> Result<GroupChatPayload, String> {
+    engine.send_group_message(group_id, body).await
 }
 
 #[tauri::command]
@@ -138,6 +182,7 @@ pub fn run() {
         )
         .init();
 
+    #[allow(unused_mut)]
     let mut builder = tauri::Builder::default();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -161,6 +206,11 @@ pub fn run() {
             redeem_link,
             logout,
             create_redeem_code,
+            create_group,
+            add_group_member,
+            redeem_group_code,
+            leave_group,
+            send_group_message,
             redeem_pair_code,
             send_chat_message,
             publish_location,

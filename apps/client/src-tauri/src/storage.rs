@@ -1,5 +1,5 @@
 use dump_crypto::DeviceKeyBundle;
-use dump_protocol::{ChatPayload, LocationPrecision};
+use dump_protocol::{ChatPayload, GroupChatPayload, LocationPrecision};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -19,6 +19,8 @@ pub struct StoredProfile {
     pub precision: LocationPrecision,
     #[serde(default)]
     pub messages: HashMap<Uuid, Vec<ChatPayload>>,
+    #[serde(default)]
+    pub group_messages: HashMap<Uuid, Vec<GroupChatPayload>>,
 }
 
 pub struct ProfileStore {
