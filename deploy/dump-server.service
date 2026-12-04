@@ -1,0 +1,26 @@
+[Unit]
+Description=Dump Zero-Search E2EE Relay Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dump
+Group=dump
+WorkingDirectory=/var/lib/dump
+Environment="DUMP_BIND=0.0.0.0:8787"
+Environment="DUMP_DB=/var/lib/dump/dump_server.db"
+Environment="RUST_LOG=info"
+ExecStart=/usr/local/bin/dump-server
+Restart=always
+RestartSec=3
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/dump
+
+[Install]
+WantedBy=multi-user.target
