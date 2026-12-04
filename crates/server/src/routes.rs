@@ -51,6 +51,11 @@ fn map_db_err(e: DbError) -> (StatusCode, Json<ApiError>) {
         DbError::GroupNotFound => err_resp(StatusCode::NOT_FOUND, "ERR_GROUP_NOT_FOUND", "Group not found"),
         DbError::Forbidden => err_resp(StatusCode::FORBIDDEN, "ERR_FORBIDDEN", "Forbidden"),
         DbError::Unauthorized => err_resp(StatusCode::UNAUTHORIZED, "ERR_UNAUTHORIZED", "Unauthorized"),
+        DbError::NameTaken => err_resp(
+            StatusCode::CONFLICT,
+            "ERR_NAME_TAKEN",
+            "That name is already taken. Please choose another name.",
+        ),
         DbError::Sqlite(inner) => err_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
             "ERR_INTERNAL",

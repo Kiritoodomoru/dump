@@ -490,4 +490,87 @@ mod tests {
             .unwrap();
         assert_eq!(c_keys.decrypt(&env, CONTEXT_CHAT).unwrap(), b"squad check");
     }
+
+    #[tokio::test]
+    async fn duplicate_name_rejected_without_burning_code() {
+        let db = Database::open_in_memory().unwrap();
+        let root_code = generate_redeem_code(CodeType::Root);
+        db.insert_redeem_code(&root_code, CodeType::Root, None, 3600)
+            .unwrap();
+        let state = AppState::new(db);
+        let app = build_router(state);
+
+        // Onboard "kirito"
+        let k_keys = DeviceKeyBundle::generate();
+        let (st, k_opt) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/onboarding",
+            None,
+            &RedeemOnboardingRequest {
+                code: root_code,
+                callsign: "kirito".into(),
+                device_label: "mac".into(),
+                platform: Platform::Macos,
+                ed25519_pubkey: k_keys.ed25519_pubkey_b64,
+                x25519_pubkey: k_keys.x25519_pubkey_b64,
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let k = k_opt.unwrap();
+
+        // Mint INV code
+        let (st, inv_opt) = json_post::<_, CreateCodeResponse>(
+            &app,
+            "/v1/codes",
+            Some(&k.auth_token),
+            &CreateCodeRequest {
+                code_type: CodeType::Inv,
+                ttl_secs: Some(3600),
+                group_id: None,
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let inv_code = inv_opt.unwrap().code;
+
+        // Attempt onboarding with case-insensitive duplicate name "KiRiTo" -> 409 Conflict
+        let a_keys = DeviceKeyBundle::generate();
+        let (st_dup, _) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/onboarding",
+            None,
+            &RedeemOnboardingRequest {
+                code: inv_code.clone(),
+                callsign: "KiRiTo".into(),
+                device_label: "iphone".into(),
+                platform: Platform::Ios,
+                ed25519_pubkey: a_keys.ed25519_pubkey_b64.clone(),
+                x25519_pubkey: a_keys.x25519_pubkey_b64.clone(),
+            },
+        )
+        .await;
+        assert_eq!(st_dup, StatusCode::CONFLICT);
+
+        // Retry with the exact same INV code and new name "asuna" -> 200 OK & paired with kirito
+        let (st_ok, a_opt) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/onboarding",
+            None,
+            &RedeemOnboardingRequest {
+                code: inv_code,
+                callsign: "asuna".into(),
+                device_label: "iphone".into(),
+                platform: Platform::Ios,
+                ed25519_pubkey: a_keys.ed25519_pubkey_b64,
+                x25519_pubkey: a_keys.x25519_pubkey_b64,
+            },
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK);
+        let asuna = a_opt.unwrap();
+        assert_eq!(asuna.callsign, "asuna");
+        assert_eq!(asuna.peers.len(), 1);
+        assert_eq!(asuna.peers[0].callsign, "kirito");
+    }
 }

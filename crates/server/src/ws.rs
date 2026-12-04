@@ -32,7 +32,8 @@ pub async fn ws_handler(
         Err(_) => return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response(),
     };
 
-    ws.on_upgrade(move |socket| handle_socket(socket, state, auth))
+    ws.max_message_size(16 * 1024 * 1024)
+        .on_upgrade(move |socket| handle_socket(socket, state, auth))
         .into_response()
 }
 

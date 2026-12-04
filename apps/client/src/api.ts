@@ -60,14 +60,28 @@ export const dumpApi = {
   leaveGroup: (groupId: string) =>
     invoke<void>("leave_group", { groupId }),
 
-  sendGroupMessage: (groupId: string, body: string) =>
-    invoke<GroupChatPayload>("send_group_message", { groupId, body }),
+  sendGroupMessage: (groupId: string, body: string, imageDataUrl?: string | null) =>
+    invoke<GroupChatPayload>("send_group_message", {
+      groupId,
+      body,
+      imageDataUrl: imageDataUrl ?? null,
+    }),
 
   redeemPairCode: (code: string) =>
     invoke<PeerSummary>("redeem_pair_code", { code }),
 
-  sendChatMessage: (peerUserId: string, body: string) =>
-    invoke<ChatPayload>("send_chat_message", { peerUserId, body }),
+  sendChatMessage: (peerUserId: string, body: string, imageDataUrl?: string | null) =>
+    invoke<ChatPayload>("send_chat_message", {
+      peerUserId,
+      body,
+      imageDataUrl: imageDataUrl ?? null,
+    }),
+
+  deleteChatCompletely: (kind: "peer" | "group", channelId: string) =>
+    invoke<void>("delete_chat_completely", { kind, channelId }),
+
+  setChatTimer: (kind: "peer" | "group", channelId: string, ttlSecs: number | null) =>
+    invoke<void>("set_chat_timer", { kind, channelId, ttlSecs }),
 
   publishLocation: (
     lat: number,
@@ -113,6 +127,14 @@ export const dumpApi = {
 
   onError: (cb: (err: { code: string; message: string }) => void): Promise<UnlistenFn> =>
     listen<{ code: string; message: string }>("dump://error", (ev) => cb(ev.payload)),
+
+  onSystemNotice: (
+    cb: (notice: { kind: "info" | "ok" | "warn" | "err" | "code"; text: string }) => void
+  ): Promise<UnlistenFn> =>
+    listen<{ kind: "info" | "ok" | "warn" | "err" | "code"; text: string }>(
+      "dump://system",
+      (ev) => cb(ev.payload)
+    ),
 
   getAppVersion: () => invoke<string>("get_app_version"),
 

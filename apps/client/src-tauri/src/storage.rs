@@ -21,6 +21,8 @@ pub struct StoredProfile {
     pub messages: HashMap<Uuid, Vec<ChatPayload>>,
     #[serde(default)]
     pub group_messages: HashMap<Uuid, Vec<GroupChatPayload>>,
+    #[serde(default)]
+    pub chat_timers: HashMap<Uuid, u64>,
 }
 
 pub struct ProfileStore {

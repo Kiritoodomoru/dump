@@ -28,6 +28,8 @@ pub enum DbError {
     Forbidden,
     #[error("unauthorized")]
     Unauthorized,
+    #[error("callsign already taken")]
+    NameTaken,
 }
 
 #[derive(Debug, Clone)]
@@ -159,6 +161,10 @@ impl Database {
         // Additive migrations for existing databases
         let _ = conn.execute("ALTER TABLE redeem_codes ADD COLUMN target_group_id TEXT", []);
         let _ = conn.execute("ALTER TABLE offline_queue ADD COLUMN group_id TEXT", []);
+        let _ = conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_callsign_ci ON users(LOWER(callsign))",
+            [],
+        );
 
         let pepper = match env_pepper {
             Some(p) if !p.is_empty() => p,
@@ -261,6 +267,15 @@ impl Database {
         }
         if code_type_str != "ROOT" && code_type_str != "INV" {
             return Err(DbError::InvalidCode);
+        }
+
+        let existing_name: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM users WHERE LOWER(callsign) = LOWER(?1)",
+            params![callsign],
+            |r| r.get(0),
+        )?;
+        if existing_name > 0 {
+            return Err(DbError::NameTaken);
         }
 
         let inviter_id = issuer_str

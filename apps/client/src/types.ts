@@ -35,6 +35,10 @@ export interface GroupSummary {
   members: GroupMember[];
 }
 
+export type ChatControl =
+  | { action: "delete_all" }
+  | { action: "set_timer"; ttl_secs: number | null };
+
 export interface ChatPayload {
   msg_id: string;
   conversation_peer_id: string;
@@ -44,6 +48,9 @@ export interface ChatPayload {
   sender_device_label: string;
   body: string;
   sent_at_ms: number;
+  image_data_url?: string | null;
+  expires_at_ms?: number | null;
+  control?: ChatControl | null;
 }
 
 export interface GroupChatPayload {
@@ -55,6 +62,9 @@ export interface GroupChatPayload {
   sender_device_label: string;
   body: string;
   sent_at_ms: number;
+  image_data_url?: string | null;
+  expires_at_ms?: number | null;
+  control?: ChatControl | null;
 }
 
 export interface MyLocation {
@@ -104,6 +114,7 @@ export interface ClientSnapshot {
   own_devices: DeviceInfo[];
   messages: Record<string, ChatPayload[]>;
   group_messages: Record<string, GroupChatPayload[]>;
+  chat_timers?: Record<string, number>;
   locations: Record<string, LiveDeviceTelemetry>;
   my_location: MyLocation | null;
 }

@@ -6,9 +6,9 @@ use dump_geo::{
 };
 use dump_protocol::{
     AddGroupMemberRequest, ApiError, AuthSessionResponse, ChallengeRequest, ChallengeResponse,
-    ChatPayload, ClientWsMessage, CodeType, CreateCodeRequest, CreateCodeResponse,
-    CreateGroupRequest, CreateGroupResponse, DeviceInfo, GroupChatPayload, GroupSummary,
-    LeaveGroupRequest, LocationPayload, LocationPrecision, PeerSummary, Platform,
+    ChatControl, ChatPayload, ClientWsMessage, CodeType, CreateCodeRequest, CreateCodeResponse,
+    CreateGroupRequest, CreateGroupResponse, DeviceInfo, EncryptedEnvelope, GroupChatPayload,
+    GroupSummary, LeaveGroupRequest, LocationPayload, LocationPrecision, PeerSummary, Platform,
     RedeemGroupRequest, RedeemGroupResponse, RedeemLinkRequest, RedeemOnboardingRequest,
     RedeemPairRequest, RedeemPairResponse, RevokeDeviceRequest, RevokePeerRequest,
     ServerWsMessage, UpdateShareModeRequest, VerifyChallengeRequest,
@@ -74,6 +74,8 @@ pub struct ClientSnapshot {
     pub own_devices: Vec<DeviceInfo>,
     pub messages: HashMap<Uuid, Vec<ChatPayload>>,
     pub group_messages: HashMap<Uuid, Vec<GroupChatPayload>>,
+    #[serde(default)]
+    pub chat_timers: HashMap<Uuid, u64>,
     pub locations: HashMap<Uuid, LiveDeviceTelemetry>,
     pub my_location: Option<MyLocation>,
 }
@@ -119,7 +121,12 @@ pub struct ClientEngine {
 
 impl ClientEngine {
     pub fn new(app: AppHandle, store: ProfileStore) -> Arc<Self> {
-        let loaded = store.load();
+        let mut loaded = store.load();
+        if let Some(p) = loaded.as_mut() {
+            if prune_expired_messages(p, Utc::now().timestamp_millis()) {
+                let _ = store.save(p);
+            }
+        }
         let engine = Arc::new(Self {
             app,
             store,
@@ -144,6 +151,31 @@ impl ClientEngine {
             }
         });
 
+        let eng_prune = engine.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let changed = {
+                    let mut guard = eng_prune.inner.write().await;
+                    if let Some(p) = guard.profile.as_mut() {
+                        if prune_expired_messages(p, Utc::now().timestamp_millis()) {
+                            let _ = eng_prune.store.save(p);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    eng_prune.emit_snapshot().await;
+                }
+            }
+        });
+
         engine
     }
 
@@ -153,7 +185,7 @@ impl ClientEngine {
 
     pub async fn snapshot(&self) -> ClientSnapshot {
         let guard = self.inner.read().await;
-        let (session, precision, messages, group_messages) = match &guard.profile {
+        let (session, precision, messages, group_messages, chat_timers) = match &guard.profile {
             Some(p) => (
                 Some(SessionSummary {
                     server_url: p.server_url.clone(),
@@ -167,8 +199,15 @@ impl ClientEngine {
                 p.precision,
                 p.messages.clone(),
                 p.group_messages.clone(),
+                p.chat_timers.clone(),
             ),
-            None => (None, LocationPrecision::Live, HashMap::new(), HashMap::new()),
+            None => (
+                None,
+                LocationPrecision::Live,
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+            ),
         };
 
         ClientSnapshot {
@@ -180,6 +219,7 @@ impl ClientEngine {
             own_devices: guard.own_devices.clone(),
             messages,
             group_messages,
+            chat_timers,
             locations: guard.locations.clone(),
             my_location: guard.my_location.clone(),
         }
@@ -267,6 +307,7 @@ impl ClientEngine {
             precision: LocationPrecision::Live,
             messages: HashMap::new(),
             group_messages: HashMap::new(),
+            chat_timers: HashMap::new(),
         };
         self.store.save(&profile)?;
 
@@ -419,6 +460,11 @@ impl ClientEngine {
         {
             let mut guard = self.inner.write().await;
             guard.groups.retain(|g| g.group_id != group_id);
+            if let Some(p_mut) = guard.profile.as_mut() {
+                p_mut.group_messages.remove(&group_id);
+                p_mut.chat_timers.remove(&group_id);
+                let _ = self.store.save(p_mut);
+            }
         }
         self.emit_snapshot().await;
         Ok(())
@@ -428,9 +474,11 @@ impl ClientEngine {
         &self,
         group_id: Uuid,
         body: String,
+        image_data_url: Option<String>,
     ) -> Result<GroupChatPayload, String> {
         let trimmed = body.trim();
-        if trimmed.is_empty() {
+        let valid_img = validate_image_data_url(image_data_url)?;
+        if trimmed.is_empty() && valid_img.is_none() {
             return Err("Message cannot be empty".into());
         }
 
@@ -450,6 +498,11 @@ impl ClientEngine {
                 .clone();
 
             let msg_id = Uuid::now_v7();
+            let now_ms = Utc::now().timestamp_millis();
+            let expires_at_ms = profile
+                .chat_timers
+                .get(&group_id)
+                .map(|&s| now_ms.saturating_add((s as i64).saturating_mul(1000)));
             let payload = GroupChatPayload {
                 msg_id,
                 group_id,
@@ -458,26 +511,13 @@ impl ClientEngine {
                 sender_callsign: profile.callsign.clone(),
                 sender_device_label: profile.device_label.clone(),
                 body: trimmed.to_string(),
-                sent_at_ms: Utc::now().timestamp_millis(),
+                sent_at_ms: now_ms,
+                image_data_url: valid_img,
+                expires_at_ms,
+                control: None,
             };
             let plaintext = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-
-            let mut envelopes = Vec::new();
-            for member in &group.members {
-                for dev in &member.devices {
-                    if dev.device_id == profile.device_id {
-                        continue;
-                    }
-                    if let Ok(env) = profile.keys.encrypt_for(
-                        dev.device_id,
-                        &dev.x25519_pubkey,
-                        CONTEXT_CHAT,
-                        &plaintext,
-                    ) {
-                        envelopes.push(env);
-                    }
-                }
-            }
+            let envelopes = encrypt_for_group(&profile, &group, &plaintext);
 
             if let Some(p_mut) = guard.profile.as_mut() {
                 p_mut
@@ -532,9 +572,11 @@ impl ClientEngine {
         &self,
         peer_user_id: Uuid,
         body: String,
+        image_data_url: Option<String>,
     ) -> Result<ChatPayload, String> {
         let trimmed = body.trim();
-        if trimmed.is_empty() {
+        let valid_img = validate_image_data_url(image_data_url)?;
+        if trimmed.is_empty() && valid_img.is_none() {
             return Err("Message cannot be empty".into());
         }
 
@@ -554,6 +596,11 @@ impl ClientEngine {
                 .clone();
 
             let msg_id = Uuid::now_v7();
+            let now_ms = Utc::now().timestamp_millis();
+            let expires_at_ms = profile
+                .chat_timers
+                .get(&peer_user_id)
+                .map(|&s| now_ms.saturating_add((s as i64).saturating_mul(1000)));
             let payload = ChatPayload {
                 msg_id,
                 conversation_peer_id: peer_user_id,
@@ -562,32 +609,14 @@ impl ClientEngine {
                 sender_callsign: profile.callsign.clone(),
                 sender_device_label: profile.device_label.clone(),
                 body: trimmed.to_string(),
-                sent_at_ms: Utc::now().timestamp_millis(),
+                sent_at_ms: now_ms,
+                image_data_url: valid_img,
+                expires_at_ms,
+                control: None,
             };
             let plaintext = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-
-            let mut envelopes = Vec::new();
-            // Encrypt individually for each of the peer's devices
-            for dev in &peer.devices {
-                let env = profile
-                    .keys
-                    .encrypt_for(dev.device_id, &dev.x25519_pubkey, CONTEXT_CHAT, &plaintext)
-                    .map_err(|e| format!("E2EE encrypt failed: {}", e))?;
-                envelopes.push(env);
-            }
-            // Also encrypt for our own other linked devices (multi-device sent sync)
-            for my_dev in &guard.own_devices {
-                if my_dev.device_id != profile.device_id {
-                    if let Ok(env) = profile.keys.encrypt_for(
-                        my_dev.device_id,
-                        &my_dev.x25519_pubkey,
-                        CONTEXT_CHAT,
-                        &plaintext,
-                    ) {
-                        envelopes.push(env);
-                    }
-                }
-            }
+            let envelopes =
+                encrypt_for_peer_and_own(&profile, &peer, &guard.own_devices, &plaintext)?;
 
             if let Some(p_mut) = guard.profile.as_mut() {
                 p_mut
@@ -614,6 +643,143 @@ impl ClientEngine {
         let _ = self.app.emit("dump://chat", payload.clone());
         self.emit_snapshot().await;
         Ok(payload)
+    }
+
+    pub async fn delete_chat_completely(&self, kind: String, channel_id: Uuid) -> Result<(), String> {
+        self.send_chat_control(&kind, channel_id, ChatControl::DeleteAll)
+            .await
+    }
+
+    pub async fn set_chat_timer(
+        &self,
+        kind: String,
+        channel_id: Uuid,
+        ttl_secs: Option<u64>,
+    ) -> Result<(), String> {
+        let clean_ttl = ttl_secs.filter(|&s| s > 0);
+        self.send_chat_control(&kind, channel_id, ChatControl::SetTimer { ttl_secs: clean_ttl })
+            .await
+    }
+
+    async fn send_chat_control(
+        &self,
+        kind: &str,
+        channel_id: Uuid,
+        control: ChatControl,
+    ) -> Result<(), String> {
+        if kind != "peer" && kind != "group" {
+            return Err("Invalid channel kind".into());
+        }
+
+        let ws_msg_opt = {
+            let mut guard = self.inner.write().await;
+            let now_ms = Utc::now().timestamp_millis();
+
+            {
+                let p_mut = guard
+                    .profile
+                    .as_mut()
+                    .ok_or_else(|| "Not logged in".to_string())?;
+                match &control {
+                    ChatControl::DeleteAll => {
+                        if kind == "group" {
+                            p_mut.group_messages.remove(&channel_id);
+                        } else {
+                            p_mut.messages.remove(&channel_id);
+                        }
+                    }
+                    ChatControl::SetTimer { ttl_secs } => {
+                        if let Some(s) = ttl_secs {
+                            p_mut.chat_timers.insert(channel_id, *s);
+                        } else {
+                            p_mut.chat_timers.remove(&channel_id);
+                        }
+                        prune_expired_messages(p_mut, now_ms);
+                    }
+                }
+                let _ = self.store.save(p_mut);
+            }
+
+            let profile = guard.profile.as_ref().unwrap().clone();
+            let msg_id = Uuid::now_v7();
+
+            if kind == "group" {
+                let maybe_group = guard.groups.iter().find(|g| g.group_id == channel_id).cloned();
+                if let (Some(group), Some(tx)) = (maybe_group, guard.ws_tx.clone()) {
+                    let payload = GroupChatPayload {
+                        msg_id,
+                        group_id: channel_id,
+                        sender_user_id: profile.user_id,
+                        sender_device_id: profile.device_id,
+                        sender_callsign: profile.callsign.clone(),
+                        sender_device_label: profile.device_label.clone(),
+                        body: String::new(),
+                        sent_at_ms: now_ms,
+                        image_data_url: None,
+                        expires_at_ms: None,
+                        control: Some(control),
+                    };
+                    if let Ok(plain) = serde_json::to_vec(&payload) {
+                        let envelopes = encrypt_for_group(&profile, &group, &plain);
+                        Some((
+                            tx,
+                            ClientWsMessage::SendGroupChat {
+                                msg_id,
+                                group_id: channel_id,
+                                envelopes,
+                            },
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                let maybe_peer = guard.peers.iter().find(|p| p.user_id == channel_id).cloned();
+                if let (Some(peer), Some(tx)) = (maybe_peer, guard.ws_tx.clone()) {
+                    let payload = ChatPayload {
+                        msg_id,
+                        conversation_peer_id: channel_id,
+                        sender_user_id: profile.user_id,
+                        sender_device_id: profile.device_id,
+                        sender_callsign: profile.callsign.clone(),
+                        sender_device_label: profile.device_label.clone(),
+                        body: String::new(),
+                        sent_at_ms: now_ms,
+                        image_data_url: None,
+                        expires_at_ms: None,
+                        control: Some(control),
+                    };
+                    if let Ok(plain) = serde_json::to_vec(&payload) {
+                        if let Ok(envelopes) =
+                            encrypt_for_peer_and_own(&profile, &peer, &guard.own_devices, &plain)
+                        {
+                            Some((
+                                tx,
+                                ClientWsMessage::SendChat {
+                                    msg_id,
+                                    recipient_user_id: channel_id,
+                                    envelopes,
+                                },
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some((tx, ws_msg)) = ws_msg_opt {
+            let _ = tx.send(ws_msg);
+        }
+        self.emit_snapshot().await;
+        Ok(())
     }
 
     pub async fn publish_location(
@@ -811,6 +977,11 @@ impl ClientEngine {
             let mut guard = self.inner.write().await;
             guard.peers.retain(|p| p.user_id != peer_user_id);
             guard.locations.retain(|_, l| l.user_id != peer_user_id);
+            if let Some(p_mut) = guard.profile.as_mut() {
+                p_mut.messages.remove(&peer_user_id);
+                p_mut.chat_timers.remove(&peer_user_id);
+                let _ = self.store.save(p_mut);
+            }
         }
         self.emit_snapshot().await;
         Ok(())
@@ -1022,12 +1193,15 @@ impl ClientEngine {
                 self.emit_snapshot().await;
             }
             ServerWsMessage::ChatEnvelope { envelope, .. } => {
+                let mut notice: Option<(&'static str, String)> = None;
+                let mut changed = false;
                 let decrypted_opt = {
                     let mut g = self.inner.write().await;
                     let Some(keys) = g.profile.as_ref().map(|p| p.keys.clone()) else {
                         return;
                     };
                     let my_user_id = g.profile.as_ref().unwrap().user_id;
+                    let now_ms = Utc::now().timestamp_millis();
                     match keys.decrypt(&envelope, CONTEXT_CHAT) {
                         Ok(bytes) => match serde_json::from_slice::<ChatPayload>(&bytes) {
                             Ok(payload) => {
@@ -1036,14 +1210,65 @@ impl ClientEngine {
                                 } else {
                                     payload.sender_user_id
                                 };
-                                if let Some(p_mut) = g.profile.as_mut() {
-                                    let list = p_mut.messages.entry(thread_peer_id).or_default();
-                                    if !list.iter().any(|m| m.msg_id == payload.msg_id) {
-                                        list.push(payload.clone());
-                                        let _ = self.store.save(p_mut);
+                                match payload.control.clone() {
+                                    Some(ChatControl::DeleteAll) => {
+                                        if let Some(p_mut) = g.profile.as_mut() {
+                                            p_mut.messages.remove(&thread_peer_id);
+                                            let _ = self.store.save(p_mut);
+                                        }
+                                        changed = true;
+                                        notice = Some((
+                                            "warn",
+                                            format!(
+                                                "Chat with @{} was deleted completely by @{}.",
+                                                payload.sender_callsign, payload.sender_callsign
+                                            ),
+                                        ));
+                                        None
+                                    }
+                                    Some(ChatControl::SetTimer { ttl_secs }) => {
+                                        if let Some(p_mut) = g.profile.as_mut() {
+                                            if let Some(s) = ttl_secs.filter(|&v| v > 0) {
+                                                p_mut.chat_timers.insert(thread_peer_id, s);
+                                            } else {
+                                                p_mut.chat_timers.remove(&thread_peer_id);
+                                            }
+                                            prune_expired_messages(p_mut, now_ms);
+                                            let _ = self.store.save(p_mut);
+                                        }
+                                        changed = true;
+                                        let label = ttl_secs
+                                            .filter(|&v| v > 0)
+                                            .map(format_ttl_label)
+                                            .unwrap_or_else(|| "OFF".to_string());
+                                        notice = Some((
+                                            "info",
+                                            format!(
+                                                "@{} set chat auto-delete timer to {}.",
+                                                payload.sender_callsign, label
+                                            ),
+                                        ));
+                                        None
+                                    }
+                                    None => {
+                                        let still_valid = payload
+                                            .expires_at_ms
+                                            .map_or(true, |exp| exp > now_ms);
+                                        if still_valid {
+                                            if let Some(p_mut) = g.profile.as_mut() {
+                                                let list =
+                                                    p_mut.messages.entry(thread_peer_id).or_default();
+                                                if !list.iter().any(|m| m.msg_id == payload.msg_id) {
+                                                    list.push(payload.clone());
+                                                    let _ = self.store.save(p_mut);
+                                                }
+                                            }
+                                            Some(payload)
+                                        } else {
+                                            None
+                                        }
                                     }
                                 }
-                                Some(payload)
                             }
                             Err(_) => None,
                         },
@@ -1054,31 +1279,89 @@ impl ClientEngine {
                     }
                 };
 
+                if let Some((kind, text)) = notice {
+                    let _ = self
+                        .app
+                        .emit("dump://system", serde_json::json!({ "kind": kind, "text": text }));
+                }
                 if let Some(chat) = decrypted_opt {
                     let _ = self.app.emit("dump://chat", chat);
+                    self.emit_snapshot().await;
+                } else if changed {
                     self.emit_snapshot().await;
                 }
             }
             ServerWsMessage::GroupChatEnvelope {
                 group_id, envelope, ..
             } => {
+                let mut notice: Option<(&'static str, String)> = None;
+                let mut changed = false;
                 let decrypted_opt = {
                     let mut g = self.inner.write().await;
                     let Some(keys) = g.profile.as_ref().map(|p| p.keys.clone()) else {
                         return;
                     };
+                    let now_ms = Utc::now().timestamp_millis();
                     match keys.decrypt(&envelope, CONTEXT_CHAT) {
                         Ok(bytes) => match serde_json::from_slice::<GroupChatPayload>(&bytes) {
-                            Ok(payload) => {
-                                if let Some(p_mut) = g.profile.as_mut() {
-                                    let list = p_mut.group_messages.entry(group_id).or_default();
-                                    if !list.iter().any(|m| m.msg_id == payload.msg_id) {
-                                        list.push(payload.clone());
+                            Ok(payload) => match payload.control.clone() {
+                                Some(ChatControl::DeleteAll) => {
+                                    if let Some(p_mut) = g.profile.as_mut() {
+                                        p_mut.group_messages.remove(&group_id);
                                         let _ = self.store.save(p_mut);
                                     }
+                                    changed = true;
+                                    notice = Some((
+                                        "warn",
+                                        format!(
+                                            "Group chat was deleted completely by @{}.",
+                                            payload.sender_callsign
+                                        ),
+                                    ));
+                                    None
                                 }
-                                Some(payload)
-                            }
+                                Some(ChatControl::SetTimer { ttl_secs }) => {
+                                    if let Some(p_mut) = g.profile.as_mut() {
+                                        if let Some(s) = ttl_secs.filter(|&v| v > 0) {
+                                            p_mut.chat_timers.insert(group_id, s);
+                                        } else {
+                                            p_mut.chat_timers.remove(&group_id);
+                                        }
+                                        prune_expired_messages(p_mut, now_ms);
+                                        let _ = self.store.save(p_mut);
+                                    }
+                                    changed = true;
+                                    let label = ttl_secs
+                                        .filter(|&v| v > 0)
+                                        .map(format_ttl_label)
+                                        .unwrap_or_else(|| "OFF".to_string());
+                                    notice = Some((
+                                        "info",
+                                        format!(
+                                            "@{} set group chat timer to {}.",
+                                            payload.sender_callsign, label
+                                        ),
+                                    ));
+                                    None
+                                }
+                                None => {
+                                    let still_valid =
+                                        payload.expires_at_ms.map_or(true, |exp| exp > now_ms);
+                                    if still_valid {
+                                        if let Some(p_mut) = g.profile.as_mut() {
+                                            let list =
+                                                p_mut.group_messages.entry(group_id).or_default();
+                                            if !list.iter().any(|m| m.msg_id == payload.msg_id) {
+                                                list.push(payload.clone());
+                                                let _ = self.store.save(p_mut);
+                                            }
+                                        }
+                                        Some(payload)
+                                    } else {
+                                        None
+                                    }
+                                }
+                            },
                             Err(_) => None,
                         },
                         Err(e) => {
@@ -1088,8 +1371,15 @@ impl ClientEngine {
                     }
                 };
 
+                if let Some((kind, text)) = notice {
+                    let _ = self
+                        .app
+                        .emit("dump://system", serde_json::json!({ "kind": kind, "text": text }));
+                }
                 if let Some(chat) = decrypted_opt {
                     let _ = self.app.emit("dump://group-chat", chat);
+                    self.emit_snapshot().await;
+                } else if changed {
                     self.emit_snapshot().await;
                 }
             }
@@ -1191,6 +1481,123 @@ impl ClientEngine {
             }
             ServerWsMessage::Pong { .. } => {}
         }
+    }
+}
+
+fn validate_image_data_url(opt: Option<String>) -> Result<Option<String>, String> {
+    let Some(raw) = opt else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !trimmed.starts_with("data:image/") {
+        return Err("Unsupported image format".into());
+    }
+    if trimmed.len() > 2 * 1024 * 1024 {
+        return Err("Image is too large (max 2 MB)".into());
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn encrypt_for_peer_and_own(
+    profile: &StoredProfile,
+    peer: &PeerSummary,
+    own_devices: &[DeviceInfo],
+    plaintext: &[u8],
+) -> Result<Vec<EncryptedEnvelope>, String> {
+    let mut envelopes = Vec::new();
+    for dev in &peer.devices {
+        let env = profile
+            .keys
+            .encrypt_for(dev.device_id, &dev.x25519_pubkey, CONTEXT_CHAT, plaintext)
+            .map_err(|e| format!("E2EE encrypt failed: {}", e))?;
+        envelopes.push(env);
+    }
+    for my_dev in own_devices {
+        if my_dev.device_id != profile.device_id {
+            if let Ok(env) = profile.keys.encrypt_for(
+                my_dev.device_id,
+                &my_dev.x25519_pubkey,
+                CONTEXT_CHAT,
+                plaintext,
+            ) {
+                envelopes.push(env);
+            }
+        }
+    }
+    Ok(envelopes)
+}
+
+fn encrypt_for_group(
+    profile: &StoredProfile,
+    group: &GroupSummary,
+    plaintext: &[u8],
+) -> Vec<EncryptedEnvelope> {
+    let mut envelopes = Vec::new();
+    for member in &group.members {
+        for dev in &member.devices {
+            if dev.device_id == profile.device_id {
+                continue;
+            }
+            if let Ok(env) = profile.keys.encrypt_for(
+                dev.device_id,
+                &dev.x25519_pubkey,
+                CONTEXT_CHAT,
+                plaintext,
+            ) {
+                envelopes.push(env);
+            }
+        }
+    }
+    envelopes
+}
+
+fn prune_expired_messages(profile: &mut StoredProfile, now_ms: i64) -> bool {
+    let mut changed = false;
+    for (chan_id, list) in profile.messages.iter_mut() {
+        let timer_ms = profile
+            .chat_timers
+            .get(chan_id)
+            .map(|&s| (s as i64).saturating_mul(1000));
+        let before = list.len();
+        list.retain(|m| {
+            let exp_ok = m.expires_at_ms.map_or(true, |exp| exp > now_ms);
+            let timer_ok = timer_ms.map_or(true, |ttl| m.sent_at_ms.saturating_add(ttl) > now_ms);
+            exp_ok && timer_ok
+        });
+        if list.len() != before {
+            changed = true;
+        }
+    }
+    for (chan_id, list) in profile.group_messages.iter_mut() {
+        let timer_ms = profile
+            .chat_timers
+            .get(chan_id)
+            .map(|&s| (s as i64).saturating_mul(1000));
+        let before = list.len();
+        list.retain(|m| {
+            let exp_ok = m.expires_at_ms.map_or(true, |exp| exp > now_ms);
+            let timer_ok = timer_ms.map_or(true, |ttl| m.sent_at_ms.saturating_add(ttl) > now_ms);
+            exp_ok && timer_ok
+        });
+        if list.len() != before {
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn format_ttl_label(secs: u64) -> String {
+    if secs % 86400 == 0 {
+        format!("{}d", secs / 86400)
+    } else if secs % 3600 == 0 {
+        format!("{}h", secs / 3600)
+    } else if secs % 60 == 0 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}s", secs)
     }
 }
 

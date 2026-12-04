@@ -91,8 +91,11 @@ async fn send_group_message(
     engine: State<'_, Arc<ClientEngine>>,
     group_id: Uuid,
     body: String,
+    image_data_url: Option<String>,
 ) -> Result<GroupChatPayload, String> {
-    engine.send_group_message(group_id, body).await
+    engine
+        .send_group_message(group_id, body, image_data_url)
+        .await
 }
 
 #[tauri::command]
@@ -108,8 +111,30 @@ async fn send_chat_message(
     engine: State<'_, Arc<ClientEngine>>,
     peer_user_id: Uuid,
     body: String,
+    image_data_url: Option<String>,
 ) -> Result<ChatPayload, String> {
-    engine.send_chat_message(peer_user_id, body).await
+    engine
+        .send_chat_message(peer_user_id, body, image_data_url)
+        .await
+}
+
+#[tauri::command]
+async fn delete_chat_completely(
+    engine: State<'_, Arc<ClientEngine>>,
+    kind: String,
+    channel_id: Uuid,
+) -> Result<(), String> {
+    engine.delete_chat_completely(kind, channel_id).await
+}
+
+#[tauri::command]
+async fn set_chat_timer(
+    engine: State<'_, Arc<ClientEngine>>,
+    kind: String,
+    channel_id: Uuid,
+    ttl_secs: Option<u64>,
+) -> Result<(), String> {
+    engine.set_chat_timer(kind, channel_id, ttl_secs).await
 }
 
 #[tauri::command]
@@ -213,6 +238,8 @@ pub fn run() {
             send_group_message,
             redeem_pair_code,
             send_chat_message,
+            delete_chat_completely,
+            set_chat_timer,
             publish_location,
             set_location_precision,
             revoke_peer,

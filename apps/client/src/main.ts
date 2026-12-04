@@ -51,12 +51,25 @@ class DumpApp {
   private updateInProgress = false;
   private updateStatusText = "";
 
+  private pendingImageDataUrl: string | null = null;
+  private pendingImageLabel = "";
+  private lightboxSrc: string | null = null;
+  private contextMenu: {
+    kind: "peer" | "group";
+    id: string;
+    label: string;
+    x: number;
+    y: number;
+    confirmAction?: "delete" | "remove";
+  } | null = null;
+  private suppressRowClickUntil = 0;
+
   constructor(root: HTMLElement) {
     this.root = root;
   }
 
   public async init() {
-    const ver = await dumpApi.getAppVersion().catch(() => "1.1.0");
+    const ver = await dumpApi.getAppVersion().catch(() => "1.2.0");
     this.pushLog("info", `DUMP v${ver} initialized. Type /help for terminal commands.`);
     await dumpApi.onState((snap) => {
       this.applySnapshot(snap);
@@ -76,6 +89,17 @@ class DumpApp {
     await dumpApi.onError((err) => {
       this.pushLog("err", `[RELAY ${err.code}] ${err.message}`);
       this.render();
+    });
+    await dumpApi.onSystemNotice((notice) => {
+      this.pushLog(notice.kind, notice.text);
+      this.render();
+    });
+    window.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && (this.contextMenu || this.lightboxSrc)) {
+        this.contextMenu = null;
+        this.lightboxSrc = null;
+        this.render();
+      }
     });
     await dumpApi.onUpdateProgress((prog) => {
       if (prog.stage === "installing") {
@@ -292,6 +316,8 @@ class DumpApp {
       this.radar = null;
     }
 
+    const timers = snap.chat_timers ?? {};
+
     const peerRowsHtml =
       snap.peers.length === 0
         ? `<div class="peer-empty">No linked peers yet. Run <strong>/invite</strong> or <strong>/pair</strong>.</div>`
@@ -306,7 +332,9 @@ class DumpApp {
                 : anyOnline
                 ? "ONLINE"
                 : "OFFLINE";
-              return `<div class="peer-row ${selected}" data-peer-id="${peer.user_id}"><div class="peer-name"><span class="dot ${anyOnline ? "online" : "offline"}">${anyOnline ? "●" : "○"}</span><span>@${escapeHtml(peer.callsign)}</span></div><div class="peer-meta">${escapeHtml(meta)}</div></div>`;
+              const ttl = timers[peer.user_id];
+              const timerHtml = ttl ? `<span class="timer-badge">⏱${formatTimerShort(ttl)}</span>` : "";
+              return `<div class="peer-row ${selected}" data-peer-id="${peer.user_id}" data-label="@${escapeHtml(peer.callsign)}"><div class="peer-name"><span class="dot ${anyOnline ? "online" : "offline"}">${anyOnline ? "●" : "○"}</span><span>@${escapeHtml(peer.callsign)}</span>${timerHtml}</div><div class="peer-meta">${escapeHtml(meta)}</div></div>`;
             })
             .join("");
 
@@ -320,7 +348,9 @@ class DumpApp {
               const onlineCount = grp.members.filter((m) =>
                 m.devices.some((d) => d.online)
               ).length;
-              return `<div class="peer-row ${selected}" data-group-id="${grp.group_id}"><div class="peer-name"><span class="dot ${onlineCount > 0 ? "online" : "offline"}">#</span><span>${escapeHtml(grp.name)}</span></div><div class="peer-meta">${grp.members.length} MBR</div></div>`;
+              const ttl = timers[grp.group_id];
+              const timerHtml = ttl ? `<span class="timer-badge">⏱${formatTimerShort(ttl)}</span>` : "";
+              return `<div class="peer-row ${selected}" data-group-id="${grp.group_id}" data-label="#${escapeHtml(grp.name)}"><div class="peer-name"><span class="dot ${onlineCount > 0 ? "online" : "offline"}">#</span><span>${escapeHtml(grp.name)}</span>${timerHtml}</div><div class="peer-meta">${grp.members.length} MBR</div></div>`;
             })
             .join("");
 
@@ -446,22 +476,32 @@ class DumpApp {
               <span>
                 ${
                   selectedPeer
-                    ? `CHANNEL: <strong>@${escapeHtml(selectedPeer.callsign)}</strong> [E2EE ✓]`
+                    ? `CHANNEL: <strong>@${escapeHtml(selectedPeer.callsign)}</strong> [E2EE ✓]${
+                        timers[selectedPeer.user_id]
+                          ? `<span class="timer-badge">⏱${formatTimerShort(timers[selectedPeer.user_id])}</span>`
+                          : ""
+                      }`
                     : selectedGroup
-                    ? `GROUP: <strong>#${escapeHtml(selectedGroup.name)}</strong> [E2EE ✓]`
+                    ? `GROUP: <strong>#${escapeHtml(selectedGroup.name)}</strong> [E2EE ✓]${
+                        timers[selectedGroup.group_id]
+                          ? `<span class="timer-badge">⏱${formatTimerShort(timers[selectedGroup.group_id])}</span>`
+                          : ""
+                      }`
                     : `CONSOLE: <strong>@${escapeHtml(session.callsign)}</strong>`
                 }
               </span>
-              <span>
+              <span style="display:flex;align-items:center;gap:6px;">
                 ${
                   selectedPeer
                     ? `<button id="btn-chat-devs" class="${this.showChatDevices ? "active" : ""}">
                          ${selectedPeer.devices.length} DEVICE${selectedPeer.devices.length === 1 ? "" : "S"}
-                       </button>`
+                       </button>
+                       <button id="btn-chan-menu" title="Chat options (Timer / Delete)">⋯</button>`
                     : selectedGroup
                     ? `<button id="btn-chat-devs" class="${this.showChatDevices ? "active" : ""}">
                          ${selectedGroup.members.length} MEMBER${selectedGroup.members.length === 1 ? "" : "S"}
-                       </button>`
+                       </button>
+                       <button id="btn-chan-menu" title="Group options (Timer / Delete)">⋯</button>`
                     : `<span>${snap.own_devices.length} OWN DEV</span>`
                 }
               </span>
@@ -517,6 +557,17 @@ class DumpApp {
             <button data-qcmd="/update">/update</button>
             <button data-qcmd="/help">/help</button>
           </div>
+          ${
+            this.pendingImageDataUrl
+              ? `<div class="img-preview-bar">
+                  <div class="img-preview-left">
+                    <img class="img-preview-thumb" src="${this.pendingImageDataUrl}" alt="preview" />
+                    <span>IMAGE READY: ${escapeHtml(this.pendingImageLabel)} (press Enter or add caption)</span>
+                  </div>
+                  <button type="button" id="btn-img-clear">[×]</button>
+                </div>`
+              : ""
+          }
           <form class="prompt-form" id="cmd-form">
             <span class="prompt-prefix">${escapeHtml(session.callsign)}@dump:${escapeHtml(promptPath)}$</span>
             <input
@@ -527,9 +578,13 @@ class DumpApp {
               spellcheck="false"
               placeholder="${escapeHtml(inputPlaceholder)}"
             />
+            <input id="img-file-input" type="file" accept="image/*" style="display:none" />
+            <button type="button" id="btn-attach-img" title="Share image">[IMG]</button>
           </form>
         </footer>
       </div>
+      ${this.buildContextMenuHtml()}
+      ${this.buildLightboxHtml()}
     `;
 
     // Restore prompt text & focus
@@ -599,8 +654,13 @@ class DumpApp {
         }
         const m = item.msg;
         const isSelf = m.sender_user_id === myUserId;
+        const textHtml = m.body ? ` ${escapeHtml(m.body)}` : "";
+        const imgHtml =
+          m.image_data_url && isSafeImageDataUrl(m.image_data_url)
+            ? `<div class="chat-img-wrap"><img class="chat-img" src="${m.image_data_url}" data-lightbox-src="${m.image_data_url}" alt="shared image" /></div>`
+            : "";
         // Single-line HTML with zero indentation so white-space:pre-wrap renders flush-left & compact!
-        return `<div class="line"><span class="line-ts">${formatClock(m.sent_at_ms)}</span><span class="line-author ${isSelf ? "self" : ""}">@${escapeHtml(m.sender_callsign)}</span><span class="line-dev">(${escapeHtml(m.sender_device_label)})</span>: ${escapeHtml(m.body)}</div>`;
+        return `<div class="line"><span class="line-ts">${formatClock(m.sent_at_ms)}</span><span class="line-author ${isSelf ? "self" : ""}">@${escapeHtml(m.sender_callsign)}</span><span class="line-dev">(${escapeHtml(m.sender_device_label)})</span>:${textHtml}${imgHtml}</div>`;
       })
       .join("");
   }
@@ -690,24 +750,220 @@ class DumpApp {
   }
 
   private bindShellEvents(cmdInput: HTMLInputElement) {
-    this.root.querySelectorAll<HTMLElement>("[data-peer-id]").forEach((el) => {
+    const bindRow = (el: HTMLElement, kind: "peer" | "group", id: string | undefined) => {
+      if (!id) return;
+      const label = el.dataset.label ?? id;
+      let pressTimer: number | null = null;
+      let startX = 0;
+      let startY = 0;
+
+      const cancelPress = () => {
+        if (pressTimer !== null) {
+          window.clearTimeout(pressTimer);
+          pressTimer = null;
+        }
+      };
+
       el.addEventListener("click", () => {
-        const id = el.dataset.peerId;
-        if (id) this.selectedChannel = { kind: "peer", id };
+        if (Date.now() < this.suppressRowClickUntil) return;
+        this.selectedChannel = { kind, id };
         this.showChatDevices = false;
         this.mobileTab = "chat";
+        this.render();
+      });
+
+      el.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault();
+        this.openContextMenu(kind, id, label, ev.clientX, ev.clientY);
+      });
+
+      el.addEventListener(
+        "touchstart",
+        (ev) => {
+          if (ev.touches.length !== 1) return;
+          const t = ev.touches[0];
+          startX = t.clientX;
+          startY = t.clientY;
+          cancelPress();
+          pressTimer = window.setTimeout(() => {
+            pressTimer = null;
+            this.suppressRowClickUntil = Date.now() + 700;
+            this.openContextMenu(kind, id, label, startX, startY);
+          }, 500);
+        },
+        { passive: true }
+      );
+
+      el.addEventListener(
+        "touchmove",
+        (ev) => {
+          if (pressTimer === null || ev.touches.length !== 1) return;
+          const t = ev.touches[0];
+          if (Math.hypot(t.clientX - startX, t.clientY - startY) > 10) {
+            cancelPress();
+          }
+        },
+        { passive: true }
+      );
+
+      el.addEventListener("touchend", cancelPress, { passive: true });
+      el.addEventListener("touchcancel", cancelPress, { passive: true });
+    };
+
+    this.root.querySelectorAll<HTMLElement>("[data-peer-id]").forEach((el) => {
+      bindRow(el, "peer", el.dataset.peerId);
+    });
+
+    this.root.querySelectorAll<HTMLElement>("[data-group-id]").forEach((el) => {
+      bindRow(el, "group", el.dataset.groupId);
+    });
+
+    this.root.querySelector("#btn-chan-menu")?.addEventListener("click", (ev) => {
+      if (!this.selectedChannel || !this.snapshot) return;
+      const rect = (ev.currentTarget as HTMLElement).getBoundingClientRect();
+      const label =
+        this.selectedChannel.kind === "peer"
+          ? `@${this.snapshot.peers.find((p) => p.user_id === this.selectedChannel!.id)?.callsign ?? "peer"}`
+          : `#${(this.snapshot.groups ?? []).find((g) => g.group_id === this.selectedChannel!.id)?.name ?? "group"}`;
+      this.openContextMenu(
+        this.selectedChannel.kind,
+        this.selectedChannel.id,
+        label,
+        rect.right - 220,
+        rect.bottom + 4
+      );
+    });
+
+    this.root.querySelector("#ctx-backdrop")?.addEventListener("click", () => {
+      this.contextMenu = null;
+      this.render();
+    });
+
+    this.root.querySelector("#ctx-close")?.addEventListener("click", () => {
+      this.contextMenu = null;
+      this.render();
+    });
+
+    this.root.querySelectorAll<HTMLElement>("[data-timer-ttl]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        if (!this.contextMenu) return;
+        const raw = el.dataset.timerTtl ?? "";
+        const ttl = raw === "" ? null : Number(raw);
+        const { kind, id, label } = this.contextMenu;
+        this.contextMenu = null;
+        try {
+          await dumpApi.setChatTimer(kind, id, ttl);
+          this.pushLog(
+            "ok",
+            `Chat timer for ${label} set to ${ttl ? formatTimerShort(ttl) : "OFF"}.`
+          );
+        } catch (err) {
+          this.pushLog("err", String(err));
+        }
         this.render();
       });
     });
 
-    this.root.querySelectorAll<HTMLElement>("[data-group-id]").forEach((el) => {
+    this.root.querySelector("#ctx-delete-chat")?.addEventListener("click", async () => {
+      if (!this.contextMenu) return;
+      if (this.contextMenu.confirmAction !== "delete") {
+        this.contextMenu.confirmAction = "delete";
+        this.render();
+        return;
+      }
+      const { kind, id, label } = this.contextMenu;
+      this.contextMenu = null;
+      try {
+        await dumpApi.deleteChatCompletely(kind, id);
+        this.pushLog("warn", `Deleted chat with ${label} completely (for both sides).`);
+      } catch (err) {
+        this.pushLog("err", String(err));
+      }
+      this.render();
+    });
+
+    this.root.querySelector("#ctx-remove-chan")?.addEventListener("click", async () => {
+      if (!this.contextMenu) return;
+      if (this.contextMenu.confirmAction !== "remove") {
+        this.contextMenu.confirmAction = "remove";
+        this.render();
+        return;
+      }
+      const { kind, id, label } = this.contextMenu;
+      this.contextMenu = null;
+      try {
+        if (kind === "peer") {
+          await dumpApi.revokePeer(id);
+          this.pushLog("warn", `Removed peer ${label}.`);
+        } else {
+          await dumpApi.leaveGroup(id);
+          this.pushLog("warn", `Left group ${label}.`);
+        }
+      } catch (err) {
+        this.pushLog("err", String(err));
+      }
+      this.render();
+    });
+
+    this.root.querySelectorAll<HTMLElement>("[data-lightbox-src]").forEach((el) => {
       el.addEventListener("click", () => {
-        const id = el.dataset.groupId;
-        if (id) this.selectedChannel = { kind: "group", id };
-        this.showChatDevices = false;
-        this.mobileTab = "chat";
+        this.lightboxSrc = el.dataset.lightboxSrc ?? null;
         this.render();
       });
+    });
+
+    this.root.querySelector("#lightbox-overlay")?.addEventListener("click", () => {
+      this.lightboxSrc = null;
+      this.render();
+    });
+
+    const imgFileInput = this.root.querySelector("#img-file-input") as HTMLInputElement | null;
+    this.root.querySelector("#btn-attach-img")?.addEventListener("click", () => {
+      imgFileInput?.click();
+    });
+
+    imgFileInput?.addEventListener("change", () => {
+      const file = imgFileInput.files?.[0];
+      imgFileInput.value = "";
+      if (file) void this.attachImageFile(file);
+    });
+
+    this.root.querySelector("#btn-img-clear")?.addEventListener("click", () => {
+      this.pendingImageDataUrl = null;
+      this.pendingImageLabel = "";
+      this.render();
+    });
+
+    cmdInput.addEventListener("paste", (ev) => {
+      const items = ev.clipboardData?.items;
+      if (!items) return;
+      for (const item of Array.from(items)) {
+        if (item.type.startsWith("image/")) {
+          const file = item.getAsFile();
+          if (file) {
+            ev.preventDefault();
+            void this.attachImageFile(file);
+            return;
+          }
+        }
+      }
+    });
+
+    const streamDropEl = this.root.querySelector("#terminal-stream");
+    streamDropEl?.addEventListener("dragover", (ev) => {
+      ev.preventDefault();
+      streamDropEl.classList.add("drag-over");
+    });
+    streamDropEl?.addEventListener("dragleave", () => {
+      streamDropEl.classList.remove("drag-over");
+    });
+    streamDropEl?.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      streamDropEl.classList.remove("drag-over");
+      const file = (ev as DragEvent).dataTransfer?.files?.[0];
+      if (file && file.type.startsWith("image/")) {
+        void this.attachImageFile(file);
+      }
     });
 
     this.root.querySelector("#btn-group-toggle")?.addEventListener("click", () => {
@@ -851,11 +1107,13 @@ class DumpApp {
     this.root.querySelector("#cmd-form")?.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       const val = cmdInput.value.trim();
-      if (!val) return;
+      if (!val && !this.pendingImageDataUrl) return;
       cmdInput.value = "";
-      this.commandHistory.unshift(val);
-      if (this.commandHistory.length > 50) this.commandHistory.pop();
-      this.historyIdx = -1;
+      if (val) {
+        this.commandHistory.unshift(val);
+        if (this.commandHistory.length > 50) this.commandHistory.pop();
+        this.historyIdx = -1;
+      }
       await this.executeInput(val);
     });
 
@@ -886,16 +1144,19 @@ class DumpApp {
         this.render();
         return;
       }
+      const img = this.pendingImageDataUrl;
       try {
         if (this.selectedChannel.kind === "group") {
-          await dumpApi.sendGroupMessage(this.selectedChannel.id, raw);
+          await dumpApi.sendGroupMessage(this.selectedChannel.id, raw, img);
         } else {
-          await dumpApi.sendChatMessage(this.selectedChannel.id, raw);
+          await dumpApi.sendChatMessage(this.selectedChannel.id, raw, img);
         }
+        this.pendingImageDataUrl = null;
+        this.pendingImageLabel = "";
       } catch (err) {
         this.pushLog("err", String(err));
-        this.render();
       }
+      this.render();
       return;
     }
 
@@ -919,6 +1180,8 @@ class DumpApp {
               "  /group leave            Leave the active group",
               "  /redeem <CODE>          Redeem a PAIR-... or GRP-... code",
               "  /chat <@callsign|#grp>  Switch active chat or group channel",
+              "  /timer <off|5m|1h|5h|24h> Set disappearing message timer for active chat",
+              "  /delchat                Delete active chat completely (for both sides)",
               "  /devices                List your own linked devices (e.g. mac, iphone)",
               "  /whois [@callsign]      Inspect peer devices, E2EE fingerprints & telemetry",
               "  /loc <live|fuzzy|ghost> Set location precision",
@@ -1127,6 +1390,41 @@ class DumpApp {
           this.systemLogs = [];
           break;
         }
+        case "timer": {
+          if (!this.selectedChannel) {
+            this.pushLog("warn", "Select a peer or group chat first.");
+            break;
+          }
+          const rawDur = (args[0] ?? "").trim().toLowerCase();
+          if (!rawDur) {
+            const cur = (this.snapshot?.chat_timers ?? {})[this.selectedChannel.id];
+            this.pushLog(
+              "info",
+              `Current chat timer: ${cur ? formatTimerShort(cur) : "OFF"}. Usage: /timer <off|5m|1h|5h|24h|7d>`
+            );
+            break;
+          }
+          const ttl = rawDur === "off" || rawDur === "0" ? null : parseDurationSecs(rawDur);
+          if (ttl === undefined) {
+            this.pushLog("warn", "Usage: /timer <off|5m|1h|5h|24h|7d>");
+            break;
+          }
+          await dumpApi.setChatTimer(this.selectedChannel.kind, this.selectedChannel.id, ttl);
+          this.pushLog(
+            "ok",
+            `Chat auto-delete timer set to ${ttl ? formatTimerShort(ttl) : "OFF"}.`
+          );
+          break;
+        }
+        case "delchat": {
+          if (!this.selectedChannel) {
+            this.pushLog("warn", "Select a peer or group chat first.");
+            break;
+          }
+          await dumpApi.deleteChatCompletely(this.selectedChannel.kind, this.selectedChannel.id);
+          this.pushLog("warn", "Deleted active chat completely (for both sides).");
+          break;
+        }
         case "update": {
           if (args[0] === "install" && this.availableUpdate) {
             await this.triggerInstallUpdate();
@@ -1286,6 +1584,83 @@ class DumpApp {
     }
   }
 
+  private openContextMenu(
+    kind: "peer" | "group",
+    id: string,
+    label: string,
+    clientX: number,
+    clientY: number
+  ) {
+    const x = Math.max(8, Math.min(clientX, window.innerWidth - 252));
+    const y = Math.max(8, Math.min(clientY, window.innerHeight - 255));
+    this.contextMenu = { kind, id, label, x, y };
+    this.render();
+  }
+
+  private buildContextMenuHtml(): string {
+    if (!this.contextMenu || !this.snapshot) return "";
+    const m = this.contextMenu;
+    const activeTtl = (this.snapshot.chat_timers ?? {})[m.id] ?? null;
+    const presets: Array<{ label: string; ttl: number | null }> = [
+      { label: "OFF", ttl: null },
+      { label: "5m", ttl: 300 },
+      { label: "1h", ttl: 3600 },
+      { label: "5h", ttl: 18000 },
+      { label: "24h", ttl: 86400 },
+      { label: "7d", ttl: 604800 },
+    ];
+    const deleteLabel =
+      m.confirmAction === "delete" ? "CONFIRM: WIPE BOTH SIDES?" : "DELETE CHAT (COMPLETELY)";
+    const removeBase = m.kind === "peer" ? "REMOVE PEER" : "LEAVE GROUP";
+    const removeLabel = m.confirmAction === "remove" ? `CONFIRM: ${removeBase}?` : removeBase;
+
+    return `
+      <div class="context-menu-backdrop" id="ctx-backdrop"></div>
+      <div class="context-menu" style="left:${m.x}px;top:${m.y}px;">
+        <div class="context-menu-head">
+          <span>${escapeHtml(m.label)}</span>
+          <button type="button" id="ctx-close" style="padding:0 5px;">×</button>
+        </div>
+        <div class="context-menu-label">CHAT TIMER (AUTO-DELETE)</div>
+        <div class="context-timer-grid">
+          ${presets
+            .map(
+              (p) =>
+                `<button type="button" data-timer-ttl="${p.ttl ?? ""}" class="${
+                  activeTtl === p.ttl ? "active" : ""
+                }">${p.label}</button>`
+            )
+            .join("")}
+        </div>
+        <button type="button" id="ctx-delete-chat" class="context-menu-btn danger">${deleteLabel}</button>
+        <button type="button" id="ctx-remove-chan" class="context-menu-btn">${removeLabel}</button>
+      </div>
+    `;
+  }
+
+  private buildLightboxHtml(): string {
+    if (!this.lightboxSrc || !isSafeImageDataUrl(this.lightboxSrc)) return "";
+    return `
+      <div class="lightbox" id="lightbox-overlay">
+        <button type="button" class="lightbox-close">CLOSE [ESC]</button>
+        <img src="${this.lightboxSrc}" alt="full view" />
+      </div>
+    `;
+  }
+
+  private async attachImageFile(file: File) {
+    try {
+      const dataUrl = await compressImageFile(file);
+      this.pendingImageDataUrl = dataUrl;
+      const kb = Math.max(1, Math.round((dataUrl.length * 3) / 4 / 1024));
+      this.pendingImageLabel = `${file.name || "image"} (~${kb} KB)`;
+    } catch (err) {
+      this.pushLog("err", `Image error: ${String(err)}`);
+    }
+    this.render();
+    (this.root.querySelector("#cmd-input") as HTMLInputElement | null)?.focus();
+  }
+
   private async triggerInstallUpdate() {
     if (this.updateInProgress || !this.availableUpdate) return;
     this.updateInProgress = true;
@@ -1357,6 +1732,72 @@ function hashString(s: string): number {
     h = Math.imul(h, 16777619);
   }
   return Math.abs(h);
+}
+
+function parseDurationSecs(raw: string): number | undefined {
+  const m = raw.match(/^(\d+)\s*(s|m|h|d)?$/);
+  if (!m) return undefined;
+  const val = Number(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return undefined;
+  const unit = m[2] ?? "h";
+  const mult = unit === "d" ? 86400 : unit === "h" ? 3600 : unit === "m" ? 60 : 1;
+  return val * mult;
+}
+
+function formatTimerShort(secs: number): string {
+  if (secs % 86400 === 0) return `${secs / 86400}d`;
+  if (secs % 3600 === 0) return `${secs / 3600}h`;
+  if (secs % 60 === 0) return `${secs / 60}m`;
+  return `${secs}s`;
+}
+
+function isSafeImageDataUrl(url: string): boolean {
+  return /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(url);
+}
+
+async function compressImageFile(file: File): Promise<string> {
+  const rawUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ""));
+    reader.onerror = () => reject(new Error("Failed to read image file"));
+    reader.readAsDataURL(file);
+  });
+
+  if ((file.type === "image/gif" || file.size <= 220 * 1024) && isSafeImageDataUrl(rawUrl)) {
+    return rawUrl;
+  }
+
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error("Invalid or unsupported image"));
+    el.src = rawUrl;
+  });
+
+  const maxEdge = 1280;
+  let w = img.naturalWidth || img.width;
+  let h = img.naturalHeight || img.height;
+  if (w > maxEdge || h > maxEdge) {
+    const scale = maxEdge / Math.max(w, h);
+    w = Math.max(1, Math.round(w * scale));
+    h = Math.max(1, Math.round(h * scale));
+  }
+
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Canvas 2D unavailable");
+  ctx.drawImage(img, 0, 0, w, h);
+
+  let out = canvas.toDataURL("image/jpeg", 0.78);
+  if (out.length > 1.8 * 1024 * 1024) {
+    out = canvas.toDataURL("image/jpeg", 0.55);
+  }
+  if (out.length > 1.9 * 1024 * 1024) {
+    throw new Error("Compressed image still exceeds 1.9 MB");
+  }
+  return out;
 }
 
 const appRoot = document.getElementById("app");

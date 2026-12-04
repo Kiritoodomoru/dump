@@ -289,6 +289,13 @@ pub struct EncryptedEnvelope {
     pub ciphertext: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ChatControl {
+    DeleteAll,
+    SetTimer { ttl_secs: Option<u64> },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatPayload {
     pub msg_id: Uuid,
@@ -300,6 +307,12 @@ pub struct ChatPayload {
     pub sender_device_label: String,
     pub body: String,
     pub sent_at_ms: i64,
+    #[serde(default)]
+    pub image_data_url: Option<String>,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub control: Option<ChatControl>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -312,6 +325,12 @@ pub struct GroupChatPayload {
     pub sender_device_label: String,
     pub body: String,
     pub sent_at_ms: i64,
+    #[serde(default)]
+    pub image_data_url: Option<String>,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub control: Option<ChatControl>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
