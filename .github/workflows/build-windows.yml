@@ -1,0 +1,49 @@
+name: Build Windows Client
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/client/package-lock.json
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        working-directory: apps/client
+        run: npm ci
+
+      - name: Build Tauri Windows installers (NSIS & MSI)
+        working-directory: apps/client
+        run: npx tauri build --bundles nsis,msi
+
+      - name: List built artifacts
+        shell: bash
+        run: |
+          ls -la target/release/bundle/nsis/ || true
+          ls -la target/release/bundle/msi/ || true
+          ls -la target/release/dump-client.exe || true
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dump-windows
+          if-no-files-found: error
+          path: |
+            target/release/bundle/nsis/*.exe
+            target/release/bundle/msi/*.msi
+            target/release/dump-client.exe
