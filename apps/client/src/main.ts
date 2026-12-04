@@ -69,7 +69,7 @@ class DumpApp {
   }
 
   public async init() {
-    const ver = await dumpApi.getAppVersion().catch(() => "1.2.0");
+    const ver = await dumpApi.getAppVersion().catch(() => "1.3.0");
     this.pushLog("info", `DUMP v${ver} initialized. Type /help for terminal commands.`);
     await dumpApi.onState((snap) => {
       this.applySnapshot(snap);
@@ -110,6 +110,28 @@ class DumpApp {
         this.updateStatusText = `Downloading... ${(prog.downloaded / (1024 * 1024)).toFixed(1)} MB`;
       }
       this.render();
+    });
+    await dumpApi.onUpdateCheckRequested((info) => {
+      this.pushLog(
+        "warn",
+        `New Dump update v${info.version} pushed by server${info.notes ? `: ${info.notes}` : "!"}`
+      );
+      void this.checkUpdates(true);
+    });
+    await dumpApi.onUpdateTriggered(async (ev) => {
+      if (this.updateInProgress) return;
+      this.pushLog(
+        "warn",
+        `Update to v${ev.version} accepted on (${ev.triggered_by_device_label}) — proceeding update on this device...`
+      );
+      if (!this.availableUpdate || this.availableUpdate.version !== ev.version) {
+        await this.checkUpdates(true);
+      }
+      if (this.availableUpdate) {
+        await this.triggerInstallUpdate(true);
+      } else {
+        this.render();
+      }
     });
 
     try {
@@ -1536,7 +1558,7 @@ class DumpApp {
     const notesTxt = u.notes ? ` — ${escapeHtml(u.notes)}` : "";
     const label = this.updateInProgress
       ? escapeHtml(this.updateStatusText || `Updating to v${u.version}...`)
-      : `UPDATE AVAILABLE: v${escapeHtml(u.current_version)} → v${escapeHtml(u.version)}${notesTxt}`;
+      : `UPDATE AVAILABLE: v${escapeHtml(u.current_version)} → v${escapeHtml(u.version)}${notesTxt} (accepting updates all devices in your account)`;
     return `
       <div class="update-banner">
         <span>${label}</span>
@@ -1661,11 +1683,17 @@ class DumpApp {
     (this.root.querySelector("#cmd-input") as HTMLInputElement | null)?.focus();
   }
 
-  private async triggerInstallUpdate() {
+  private async triggerInstallUpdate(fromRemote = false) {
     if (this.updateInProgress || !this.availableUpdate) return;
     this.updateInProgress = true;
-    this.updateStatusText = `Starting update to v${this.availableUpdate.version}...`;
+    this.updateStatusText = fromRemote
+      ? `Account update synced — downloading v${this.availableUpdate.version}...`
+      : `Triggering update across all devices -> v${this.availableUpdate.version}...`;
     this.render();
+
+    if (!fromRemote) {
+      void dumpApi.triggerAccountUpdate(this.availableUpdate.version).catch(() => {});
+    }
 
     try {
       const androidApkPath = await dumpApi.installUpdate();

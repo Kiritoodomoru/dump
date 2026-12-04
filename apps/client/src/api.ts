@@ -142,6 +142,24 @@ export const dumpApi = {
 
   installUpdate: () => invoke<string | null>("install_update"),
 
+  triggerAccountUpdate: (version: string) =>
+    invoke<void>("trigger_account_update", { version }),
+
   onUpdateProgress: (cb: (ev: UpdateProgressEvent) => void): Promise<UnlistenFn> =>
     listen<UpdateProgressEvent>("dump://update-progress", (ev) => cb(ev.payload)),
+
+  onUpdateCheckRequested: (
+    cb: (info: { version: string; notes: string }) => void
+  ): Promise<UnlistenFn> =>
+    listen<{ version: string; notes: string }>("dump://update-check-requested", (ev) =>
+      cb(ev.payload)
+    ),
+
+  onUpdateTriggered: (
+    cb: (info: { version: string; triggered_by_device_label: string }) => void
+  ): Promise<UnlistenFn> =>
+    listen<{ version: string; triggered_by_device_label: string }>(
+      "dump://update-triggered",
+      (ev) => cb(ev.payload)
+    ),
 };

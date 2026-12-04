@@ -17,7 +17,7 @@ pub struct UpdateProgressEvent {
     pub stage: String,
 }
 
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[allow(dead_code)]
 pub fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
     let trimmed = raw.trim().trim_start_matches('v');
     let core = trimmed.split('-').next().unwrap_or(trimmed);
@@ -28,7 +28,7 @@ pub fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[allow(dead_code)]
 pub fn is_newer_semver(current: &str, candidate: &str) -> bool {
     match (parse_semver_tuple(current), parse_semver_tuple(candidate)) {
         (Some(cur), Some(cand)) => cand > cur,

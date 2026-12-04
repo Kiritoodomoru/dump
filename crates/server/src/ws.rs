@@ -61,6 +61,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, auth: AuthContex
         .get_groups_for_user(auth.user_id, &online)
         .unwrap_or_default();
 
+    let latest_update = state.read_current_update_announcement();
+
     let _ = tx.send(ServerWsMessage::Ready {
         user_id: auth.user_id,
         device_id: auth.device_id,
@@ -69,7 +71,16 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, auth: AuthContex
         peers,
         own_devices,
         groups,
+        latest_update,
     });
+
+    if let Some(pending) = state.pending_account_update_for(auth.user_id, auth.device_id) {
+        let _ = tx.send(ServerWsMessage::UpdateTriggered {
+            version: pending.version,
+            triggered_by_device_id: pending.triggered_by_device_id,
+            triggered_by_device_label: pending.triggered_by_device_label,
+        });
+    }
 
     // Flush queued offline E2EE chat envelopes for this device
     if let Ok(queued) = state.db.drain_offline_envelopes(auth.device_id) {
@@ -321,6 +332,17 @@ fn handle_client_message(
                         sender_user_id: auth.user_id,
                         sender_device_id: auth.device_id,
                     },
+                );
+            }
+        }
+        ClientWsMessage::TriggerAccountUpdate { version } => {
+            let trimmed = version.trim().to_string();
+            if !trimmed.is_empty() && trimmed.len() <= 32 {
+                state.trigger_account_update(
+                    auth.user_id,
+                    auth.device_id,
+                    auth.device_label.clone(),
+                    trimmed,
                 );
             }
         }

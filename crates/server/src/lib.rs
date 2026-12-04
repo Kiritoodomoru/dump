@@ -35,6 +35,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/groups/leave", post(routes::leave_group))
         .route("/v1/updates/latest.json", get(routes::get_latest_manifest))
         .route("/v1/updates/android.json", get(routes::get_android_manifest))
+        .route("/v1/updates/notify", post(routes::notify_updates))
         .route("/v1/updates/files/:filename", get(routes::get_update_file))
         .route("/v1/ws", get(ws::ws_handler))
         .layer(cors)
@@ -51,6 +52,7 @@ mod tests {
     use dump_protocol::{
         AuthSessionResponse, CodeType, CreateCodeRequest, CreateCodeResponse, Platform,
         RedeemLinkRequest, RedeemOnboardingRequest, RedeemPairRequest, RedeemPairResponse,
+        ServerWsMessage,
     };
     use tower::ServiceExt;
     use uuid::Uuid;
@@ -572,5 +574,128 @@ mod tests {
         assert_eq!(asuna.callsign, "asuna");
         assert_eq!(asuna.peers.len(), 1);
         assert_eq!(asuna.peers[0].callsign, "kirito");
+    }
+
+    #[tokio::test]
+    async fn update_watcher_and_account_trigger_work() {
+        let dir = std::env::temp_dir().join(format!("dump-upd-push-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let root_code = generate_redeem_code(CodeType::Root);
+        db.insert_redeem_code(&root_code, CodeType::Root, None, 3600)
+            .unwrap();
+        let state = AppState::with_updates_dir(db, dir.clone());
+        let app = build_router(state.clone());
+
+        // Onboard Alice (dev1) + link dev2 + invite Bob (dev_bob)
+        let a1_keys = DeviceKeyBundle::generate();
+        let (_, a1_opt) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/onboarding",
+            None,
+            &RedeemOnboardingRequest {
+                code: root_code,
+                callsign: "alice".into(),
+                device_label: "mac".into(),
+                platform: Platform::Macos,
+                ed25519_pubkey: a1_keys.ed25519_pubkey_b64,
+                x25519_pubkey: a1_keys.x25519_pubkey_b64,
+            },
+        )
+        .await;
+        let a1 = a1_opt.unwrap();
+
+        let (_, link_opt) = json_post::<_, CreateCodeResponse>(
+            &app,
+            "/v1/codes",
+            Some(&a1.auth_token),
+            &CreateCodeRequest {
+                code_type: CodeType::Link,
+                ttl_secs: Some(300),
+                group_id: None,
+            },
+        )
+        .await;
+        let a2_keys = DeviceKeyBundle::generate();
+        let (_, a2_opt) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/link",
+            None,
+            &RedeemLinkRequest {
+                code: link_opt.unwrap().code,
+                device_label: "windows".into(),
+                platform: Platform::Windows,
+                ed25519_pubkey: a2_keys.ed25519_pubkey_b64,
+                x25519_pubkey: a2_keys.x25519_pubkey_b64,
+            },
+        )
+        .await;
+        let a2 = a2_opt.unwrap();
+
+        let (_, inv_opt) = json_post::<_, CreateCodeResponse>(
+            &app,
+            "/v1/codes",
+            Some(&a1.auth_token),
+            &CreateCodeRequest {
+                code_type: CodeType::Inv,
+                ttl_secs: Some(3600),
+                group_id: None,
+            },
+        )
+        .await;
+        let b_keys = DeviceKeyBundle::generate();
+        let (_, b_opt) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/onboarding",
+            None,
+            &RedeemOnboardingRequest {
+                code: inv_opt.unwrap().code,
+                callsign: "bob".into(),
+                device_label: "android".into(),
+                platform: Platform::Android,
+                ed25519_pubkey: b_keys.ed25519_pubkey_b64,
+                x25519_pubkey: b_keys.x25519_pubkey_b64,
+            },
+        )
+        .await;
+        let bob = b_opt.unwrap();
+
+        let (tx_a1, mut rx_a1) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_a2, mut rx_a2) = tokio::sync::mpsc::unbounded_channel();
+        let (tx_b, mut rx_b) = tokio::sync::mpsc::unbounded_channel();
+        state.connections.insert(a1.device_id, tx_a1);
+        state.connections.insert(a2.device_id, tx_a2);
+        state.connections.insert(bob.device_id, tx_b);
+
+        // Publishing new manifests pushes UpdateAvailable to all connected devices across all users
+        std::fs::write(dir.join("latest.json"), br#"{"version":"1.3.0","notes":"sync"}"#).unwrap();
+        let ann = state.check_and_broadcast_updates().unwrap();
+        assert_eq!(ann.desktop_version.as_deref(), Some("1.3.0"));
+        assert!(matches!(rx_a1.try_recv(), Ok(ServerWsMessage::UpdateAvailable { .. })));
+        assert!(matches!(rx_a2.try_recv(), Ok(ServerWsMessage::UpdateAvailable { .. })));
+        assert!(matches!(rx_b.try_recv(), Ok(ServerWsMessage::UpdateAvailable { .. })));
+
+        // Re-running check without changes does not re-broadcast
+        state.check_and_broadcast_updates();
+        assert!(rx_a1.try_recv().is_err());
+
+        // Triggering account update on Alice's Mac pushes UpdateTriggered ONLY to Alice's Windows
+        state.trigger_account_update(a1.user_id, a1.device_id, "mac".into(), "1.3.0".into());
+        assert!(rx_a1.try_recv().is_err());
+        assert!(rx_b.try_recv().is_err());
+        match rx_a2.try_recv() {
+            Ok(ServerWsMessage::UpdateTriggered {
+                version,
+                triggered_by_device_label,
+                ..
+            }) => {
+                assert_eq!(version, "1.3.0");
+                assert_eq!(triggered_by_device_label, "mac");
+            }
+            other => panic!("Expected UpdateTriggered for a2, got {:?}", other),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

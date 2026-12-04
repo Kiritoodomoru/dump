@@ -199,6 +199,14 @@ async fn install_update(app: AppHandle) -> Result<Option<String>, String> {
     updater::install_update(&app).await
 }
 
+#[tauri::command]
+async fn trigger_account_update(
+    engine: State<'_, Arc<ClientEngine>>,
+    version: String,
+) -> Result<(), String> {
+    engine.trigger_account_update(version).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
@@ -248,6 +256,7 @@ pub fn run() {
             get_app_version,
             check_for_update,
             install_update,
+            trigger_account_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Dump application");

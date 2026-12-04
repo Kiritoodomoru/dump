@@ -1,14 +1,23 @@
 use crate::db::Database;
 use chrono::Utc;
 use dashmap::DashMap;
-use dump_protocol::{EncryptedEnvelope, ServerWsMessage};
+use dump_protocol::{EncryptedEnvelope, ServerWsMessage, UpdateAnnouncement};
 use std::collections::HashSet;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 pub const LOCATION_TTL_MS: i64 = 5 * 60 * 1000;
+pub const ACCOUNT_UPDATE_TTL_MS: i64 = 24 * 3600 * 1000;
+
+#[derive(Debug, Clone)]
+pub struct PendingAccountUpdate {
+    pub version: String,
+    pub triggered_by_device_id: Uuid,
+    pub triggered_by_device_label: String,
+    pub expires_at_ms: i64,
+}
 
 #[derive(Debug, Clone)]
 pub struct CachedLocation {
@@ -43,6 +52,10 @@ pub struct AppState {
     rate_buckets: DashMap<String, RateBucket>,
     /// Directory containing update manifests and release artifacts.
     pub updates_dir: PathBuf,
+    /// Last broadcast update announcement parsed from `updates_dir`.
+    last_update_announcement: Mutex<Option<UpdateAnnouncement>>,
+    /// Recent account-wide update triggers so offline/reconnecting devices in the account follow along.
+    pub pending_account_updates: DashMap<Uuid, PendingAccountUpdate>,
 }
 
 impl AppState {
@@ -51,6 +64,7 @@ impl AppState {
     }
 
     pub fn with_updates_dir(db: Database, updates_dir: PathBuf) -> Arc<Self> {
+        let initial_ann = read_update_announcement(&updates_dir);
         Arc::new(Self {
             db,
             connections: DashMap::new(),
@@ -58,6 +72,85 @@ impl AppState {
             challenges: DashMap::new(),
             rate_buckets: DashMap::new(),
             updates_dir,
+            last_update_announcement: Mutex::new(initial_ann),
+            pending_account_updates: DashMap::new(),
+        })
+    }
+
+    pub fn read_current_update_announcement(&self) -> Option<UpdateAnnouncement> {
+        read_update_announcement(&self.updates_dir)
+    }
+
+    pub fn check_and_broadcast_updates(&self) -> Option<UpdateAnnouncement> {
+        let current = read_update_announcement(&self.updates_dir);
+        let changed = {
+            let mut guard = self.last_update_announcement.lock().unwrap();
+            if *guard != current {
+                *guard = current.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            if let Some(ref update) = current {
+                for entry in self.connections.iter() {
+                    let _ = entry.value().send(ServerWsMessage::UpdateAvailable {
+                        update: update.clone(),
+                    });
+                }
+            }
+        }
+        current
+    }
+
+    pub fn trigger_account_update(
+        &self,
+        user_id: Uuid,
+        triggered_by_device_id: Uuid,
+        triggered_by_device_label: String,
+        version: String,
+    ) {
+        let expires_at_ms = Utc::now().timestamp_millis() + ACCOUNT_UPDATE_TTL_MS;
+        self.pending_account_updates.insert(
+            user_id,
+            PendingAccountUpdate {
+                version: version.clone(),
+                triggered_by_device_id,
+                triggered_by_device_label: triggered_by_device_label.clone(),
+                expires_at_ms,
+            },
+        );
+        let online = self.online_device_set();
+        if let Ok(devices) = self.db.get_user_devices(user_id, &online) {
+            for d in devices {
+                if d.device_id != triggered_by_device_id {
+                    self.send_to_device(
+                        d.device_id,
+                        ServerWsMessage::UpdateTriggered {
+                            version: version.clone(),
+                            triggered_by_device_id,
+                            triggered_by_device_label: triggered_by_device_label.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn pending_account_update_for(
+        &self,
+        user_id: Uuid,
+        device_id: Uuid,
+    ) -> Option<PendingAccountUpdate> {
+        let now = Utc::now().timestamp_millis();
+        self.pending_account_updates.get(&user_id).and_then(|entry| {
+            let p = entry.value();
+            if p.expires_at_ms > now && p.triggered_by_device_id != device_id {
+                Some(p.clone())
+            } else {
+                None
+            }
         })
     }
 
@@ -211,4 +304,32 @@ impl AppState {
             false
         }
     }
+}
+
+fn read_manifest_version_notes(path: &Path) -> Option<(String, Option<String>)> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let ver = val.get("version")?.as_str()?.trim().to_string();
+    if ver.is_empty() {
+        return None;
+    }
+    let notes = val
+        .get("notes")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    Some((ver, notes))
+}
+
+fn read_update_announcement(updates_dir: &Path) -> Option<UpdateAnnouncement> {
+    let desktop = read_manifest_version_notes(&updates_dir.join("latest.json"));
+    let android = read_manifest_version_notes(&updates_dir.join("android.json"));
+    if desktop.is_none() && android.is_none() {
+        return None;
+    }
+    Some(UpdateAnnouncement {
+        desktop_version: desktop.as_ref().map(|(v, _)| v.clone()),
+        desktop_notes: desktop.and_then(|(_, n)| n),
+        android_version: android.as_ref().map(|(v, _)| v.clone()),
+        android_notes: android.and_then(|(_, n)| n),
+    })
 }

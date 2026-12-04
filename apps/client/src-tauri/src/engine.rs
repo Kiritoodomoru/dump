@@ -11,7 +11,7 @@ use dump_protocol::{
     GroupSummary, LeaveGroupRequest, LocationPayload, LocationPrecision, PeerSummary, Platform,
     RedeemGroupRequest, RedeemGroupResponse, RedeemLinkRequest, RedeemOnboardingRequest,
     RedeemPairRequest, RedeemPairResponse, RevokeDeviceRequest, RevokePeerRequest,
-    ServerWsMessage, UpdateShareModeRequest, VerifyChallengeRequest,
+    ServerWsMessage, UpdateAnnouncement, UpdateShareModeRequest, VerifyChallengeRequest,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -1007,6 +1007,19 @@ impl ClientEngine {
         Ok(())
     }
 
+    pub async fn trigger_account_update(&self, version: String) -> Result<(), String> {
+        let trimmed = version.trim().to_string();
+        if trimmed.is_empty() {
+            return Err("Update version cannot be empty".into());
+        }
+        let ws_tx = self.inner.read().await.ws_tx.clone();
+        if let Some(tx) = ws_tx {
+            tx.send(ClientWsMessage::TriggerAccountUpdate { version: trimmed })
+                .map_err(|_| "Failed to queue account update trigger".to_string())?;
+        }
+        Ok(())
+    }
+
     pub async fn get_whois(&self, peer_user_id: Uuid) -> Result<WhoisInfo, String> {
         let guard = self.inner.read().await;
         let peer = guard
@@ -1181,6 +1194,7 @@ impl ClientEngine {
                 peers,
                 own_devices,
                 groups,
+                latest_update,
                 ..
             } => {
                 {
@@ -1191,6 +1205,30 @@ impl ClientEngine {
                     g.connected = true;
                 }
                 self.emit_snapshot().await;
+                if let Some(ann) = latest_update {
+                    self.notify_if_update_newer(&ann);
+                }
+            }
+            ServerWsMessage::UpdateAvailable { update } => {
+                self.notify_if_update_newer(&update);
+            }
+            ServerWsMessage::UpdateTriggered {
+                version,
+                triggered_by_device_id,
+                triggered_by_device_label,
+            } => {
+                let my_device_id = self.inner.read().await.profile.as_ref().map(|p| p.device_id);
+                if Some(triggered_by_device_id) != my_device_id
+                    && crate::updater::is_newer_semver(env!("CARGO_PKG_VERSION"), &version)
+                {
+                    let _ = self.app.emit(
+                        "dump://update-triggered",
+                        serde_json::json!({
+                            "version": version,
+                            "triggered_by_device_label": triggered_by_device_label,
+                        }),
+                    );
+                }
             }
             ServerWsMessage::ChatEnvelope { envelope, .. } => {
                 let mut notice: Option<(&'static str, String)> = None;
@@ -1480,6 +1518,25 @@ impl ClientEngine {
                     .emit("dump://error", serde_json::json!({ "code": code, "message": message }));
             }
             ServerWsMessage::Pong { .. } => {}
+        }
+    }
+
+    fn notify_if_update_newer(&self, ann: &UpdateAnnouncement) {
+        #[cfg(target_os = "android")]
+        let target = (ann.android_version.as_deref(), ann.android_notes.as_deref());
+        #[cfg(not(target_os = "android"))]
+        let target = (ann.desktop_version.as_deref(), ann.desktop_notes.as_deref());
+
+        if let Some(ver) = target.0 {
+            if crate::updater::is_newer_semver(env!("CARGO_PKG_VERSION"), ver) {
+                let _ = self.app.emit(
+                    "dump://update-check-requested",
+                    serde_json::json!({
+                        "version": ver,
+                        "notes": target.1.unwrap_or(""),
+                    }),
+                );
+            }
         }
     }
 }

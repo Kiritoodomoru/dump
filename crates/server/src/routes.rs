@@ -652,6 +652,11 @@ pub async fn get_android_manifest(State(state): State<Arc<AppState>>) -> Respons
     serve_update_manifest(&state, "android.json").await
 }
 
+pub async fn notify_updates(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let ann = state.check_and_broadcast_updates();
+    Json(json!({ "ok": true, "announced": ann }))
+}
+
 pub async fn get_update_file(
     State(state): State<Arc<AppState>>,
     Path(filename): Path<String>,

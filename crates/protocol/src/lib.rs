@@ -350,6 +350,18 @@ pub struct LocationPayload {
 
 // --- WebSocket Protocol ---
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct UpdateAnnouncement {
+    #[serde(default)]
+    pub desktop_version: Option<String>,
+    #[serde(default)]
+    pub desktop_notes: Option<String>,
+    #[serde(default)]
+    pub android_version: Option<String>,
+    #[serde(default)]
+    pub android_notes: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientWsMessage {
@@ -367,6 +379,9 @@ pub enum ClientWsMessage {
         envelopes: Vec<EncryptedEnvelope>,
     },
     ClearLocation,
+    TriggerAccountUpdate {
+        version: String,
+    },
     Ping {
         ts_ms: i64,
     },
@@ -384,6 +399,16 @@ pub enum ServerWsMessage {
         own_devices: Vec<DeviceInfo>,
         #[serde(default)]
         groups: Vec<GroupSummary>,
+        #[serde(default)]
+        latest_update: Option<UpdateAnnouncement>,
+    },
+    UpdateAvailable {
+        update: UpdateAnnouncement,
+    },
+    UpdateTriggered {
+        version: String,
+        triggered_by_device_id: Uuid,
+        triggered_by_device_label: String,
     },
     ChatEnvelope {
         msg_id: Uuid,

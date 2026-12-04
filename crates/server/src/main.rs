@@ -52,6 +52,15 @@ async fn main() {
         .expect("invalid DUMP_BIND address");
 
     let state = AppState::with_updates_dir(db, PathBuf::from(updates_dir));
+    let watcher_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            watcher_state.check_and_broadcast_updates();
+        }
+    });
     let app = build_router(state);
 
     info!("Dump relay server listening on http://{}", bind_addr);
