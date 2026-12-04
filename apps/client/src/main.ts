@@ -18,6 +18,7 @@ const BANNER = String.raw`
 `;
 
 const THEMES = ["phosphor", "amber", "cyan", "mono"] as const;
+const DEFAULT_RELAY_URL = "https://lil-mac.tail9795d9.ts.net";
 
 class DumpApp {
   private root: HTMLElement;
@@ -28,6 +29,7 @@ class DumpApp {
   private showChatDevices = false;
   private mobileTab: "peers" | "chat" | "radar" = "chat";
   private gateMode: "onboarding" | "link" = "onboarding";
+  private showCustomServer = false;
   private gateError = "";
   private gateBusy = false;
   private themeIdx = 0;
@@ -119,13 +121,15 @@ class DumpApp {
 
   private renderGate() {
     const defaultLabel = detectDefaultDeviceLabel();
-    const savedServer = localStorage.getItem("dump_last_server_url") || "http://127.0.0.1:8787";
+    const rawSaved = localStorage.getItem("dump_last_server_url");
+    const savedServer =
+      rawSaved && !rawSaved.startsWith("http://127.0.0.1") ? rawSaved : DEFAULT_RELAY_URL;
     this.root.innerHTML = `
       <div class="gate-wrap">
         <div class="gate-card">
           <pre class="ascii-banner">${BANNER}</pre>
           <div class="gate-sub">
-            ZERO-SEARCH E2EE TERMINAL RELAY // REDEEM CODE REQUIRED TO ACCESS
+            ZERO-SEARCH E2EE TERMINAL // REDEEM CODE REQUIRED TO ACCESS
           </div>
           <div class="gate-tabs">
             <button id="tab-onboard" class="${this.gateMode === "onboarding" ? "active" : ""}">
@@ -136,10 +140,14 @@ class DumpApp {
             </button>
           </div>
           <form id="gate-form">
-            <div class="field">
-              <label>Relay Server URL (use Mac LAN IP on phone, e.g. http://192.168.1.x:8787)</label>
-              <input id="f-server" type="text" value="${escapeHtml(savedServer)}" placeholder="http://192.168.1.x:8787" required />
-            </div>
+            ${
+              this.showCustomServer
+                ? `<div class="field">
+                    <label>Server Endpoint (optional override)</label>
+                    <input id="f-server" type="text" value="${escapeHtml(savedServer)}" placeholder="${DEFAULT_RELAY_URL}" required />
+                  </div>`
+                : `<input id="f-server" type="hidden" value="${escapeHtml(savedServer)}" />`
+            }
             <div class="field">
               <label>${this.gateMode === "onboarding" ? "Redeem Code (ROOT-... or INV-...)" : "Device Link Code (LINK-...)"}</label>
               <input id="f-code" type="text" placeholder="${this.gateMode === "onboarding" ? "INV-XXXX-XXXX-XXXX-XXXX" : "LINK-XXXX-XXXX-XXXX-XXXX"}" required autocomplete="off" />
@@ -159,6 +167,11 @@ class DumpApp {
             <button class="gate-submit" type="submit" ${this.gateBusy ? "disabled" : ""}>
               ${this.gateBusy ? "AUTHENTICATING & GENERATING E2EE KEYS..." : "REDEEM & INITIALIZE TERMINAL"}
             </button>
+            <div style="margin-top:10px;text-align:right;">
+              <button type="button" id="toggle-server" style="font-size:11px;color:var(--fg-dim);border:none;padding:2px 0;">
+                ${this.showCustomServer ? "Hide server settings" : "Custom server…"}
+              </button>
+            </div>
             ${this.gateError ? `<div class="gate-error">${escapeHtml(this.gateError)}</div>` : ""}
           </form>
         </div>
@@ -175,15 +188,25 @@ class DumpApp {
       this.gateError = "";
       this.renderGate();
     });
+    this.root.querySelector("#toggle-server")?.addEventListener("click", () => {
+      this.showCustomServer = !this.showCustomServer;
+      this.renderGate();
+    });
 
     this.root.querySelector("#gate-form")?.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       if (this.gateBusy) return;
-      const server = (this.root.querySelector("#f-server") as HTMLInputElement).value.trim();
+      const server =
+        (this.root.querySelector("#f-server") as HTMLInputElement | null)?.value.trim() ||
+        DEFAULT_RELAY_URL;
       const code = (this.root.querySelector("#f-code") as HTMLInputElement).value.trim();
       const label = (this.root.querySelector("#f-label") as HTMLInputElement).value.trim();
       const callsignInput = this.root.querySelector("#f-callsign") as HTMLInputElement | null;
-      localStorage.setItem("dump_last_server_url", server);
+      if (server !== DEFAULT_RELAY_URL) {
+        localStorage.setItem("dump_last_server_url", server);
+      } else {
+        localStorage.removeItem("dump_last_server_url");
+      }
 
       this.gateBusy = true;
       this.gateError = "";
