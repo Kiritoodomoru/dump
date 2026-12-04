@@ -36,6 +36,9 @@ class DumpApp {
   private themeIdx = 0;
   private addressCache = new Map<string, string>();
   private pendingGeocode = new Set<string>();
+  private stickToBottom = true;
+  private savedScrollTop = 0;
+  private lastChannelKey = "";
 
   private systemLogs: SystemLogLine[] = [];
   private commandHistory: string[] = [];
@@ -67,7 +70,7 @@ class DumpApp {
   }
 
   public async init() {
-    const ver = await dumpApi.getAppVersion().catch(() => "1.4.0");
+    const ver = await dumpApi.getAppVersion().catch(() => "1.4.1");
     this.pushLog("info", `DUMP v${ver} initialized. Type /help for terminal commands.`);
     await dumpApi.onState((snap) => {
       this.applySnapshot(snap);
@@ -325,6 +328,22 @@ class DumpApp {
     const prevValue = prevInput?.value ?? "";
     const hadFocus = document.activeElement === prevInput;
 
+    // Preserve chat scroll position when user is reading older messages
+    const channelKey = this.selectedChannel
+      ? `${this.selectedChannel.kind}:${this.selectedChannel.id}`
+      : "";
+    const prevStream = this.root.querySelector("#terminal-stream") as HTMLElement | null;
+    if (channelKey !== this.lastChannelKey) {
+      this.stickToBottom = true;
+      this.savedScrollTop = 0;
+      this.lastChannelKey = channelKey;
+    } else if (prevStream) {
+      const distFromBottom =
+        prevStream.scrollHeight - prevStream.scrollTop - prevStream.clientHeight;
+      this.stickToBottom = distFromBottom <= 40;
+      this.savedScrollTop = prevStream.scrollTop;
+    }
+
     const timers = snap.chat_timers ?? {};
 
     const peerRowsHtml =
@@ -516,7 +535,15 @@ class DumpApp {
               </span>
             </div>
             ${chatDeviceDrawerHtml}
-            <div class="stream" id="terminal-stream">${combinedStreamHtml}</div>
+            <div class="stream-wrap">
+              <div class="stream" id="terminal-stream">${combinedStreamHtml}</div>
+              <button
+                type="button"
+                id="btn-scroll-bottom"
+                class="scroll-bottom-btn ${this.stickToBottom ? "hidden" : ""}"
+                title="Jump to latest message"
+              >↓ LATEST</button>
+            </div>
           </section>
 
           ${
@@ -597,9 +624,29 @@ class DumpApp {
     cmdInput.value = prevValue;
     if (hadFocus) cmdInput.focus();
 
-    // Auto-scroll stream
-    const streamEl = this.root.querySelector("#terminal-stream");
-    if (streamEl) streamEl.scrollTop = streamEl.scrollHeight;
+    // Restore scroll position or stick to latest message
+    const streamEl = this.root.querySelector("#terminal-stream") as HTMLElement | null;
+    const scrollBtn = this.root.querySelector("#btn-scroll-bottom") as HTMLButtonElement | null;
+    if (streamEl) {
+      if (this.stickToBottom) {
+        streamEl.scrollTop = streamEl.scrollHeight;
+      } else {
+        streamEl.scrollTop = this.savedScrollTop;
+      }
+      const syncScrollBtn = () => {
+        const dist = streamEl.scrollHeight - streamEl.scrollTop - streamEl.clientHeight;
+        this.stickToBottom = dist <= 40;
+        this.savedScrollTop = streamEl.scrollTop;
+        scrollBtn?.classList.toggle("hidden", this.stickToBottom);
+      };
+      syncScrollBtn();
+      streamEl.addEventListener("scroll", syncScrollBtn, { passive: true });
+      scrollBtn?.addEventListener("click", () => {
+        this.stickToBottom = true;
+        scrollBtn.classList.add("hidden");
+        streamEl.scrollTo({ top: streamEl.scrollHeight, behavior: "smooth" });
+      });
+    }
 
     // Bind events
     this.bindShellEvents(cmdInput);
@@ -1237,6 +1284,7 @@ class DumpApp {
         return;
       }
       const img = this.pendingImageDataUrl;
+      this.stickToBottom = true;
       try {
         if (this.selectedChannel.kind === "group") {
           await dumpApi.sendGroupMessage(this.selectedChannel.id, raw, img);
