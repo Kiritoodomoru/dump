@@ -10,6 +10,7 @@ Group=dump
 WorkingDirectory=/var/lib/dump
 Environment="DUMP_BIND=0.0.0.0:8787"
 Environment="DUMP_DB=/var/lib/dump/dump_server.db"
+Environment="DUMP_UPDATES_DIR=/var/lib/dump/updates"
 Environment="RUST_LOG=info"
 ExecStart=/usr/local/bin/dump-server
 Restart=always

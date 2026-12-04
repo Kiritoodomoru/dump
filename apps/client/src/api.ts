@@ -9,6 +9,8 @@ import type {
   LocationPrecision,
   MyLocation,
   PeerSummary,
+  UpdateAvailableInfo,
+  UpdateProgressEvent,
   WhoisInfo,
 } from "./types";
 
@@ -90,4 +92,13 @@ export const dumpApi = {
 
   onError: (cb: (err: { code: string; message: string }) => void): Promise<UnlistenFn> =>
     listen<{ code: string; message: string }>("dump://error", (ev) => cb(ev.payload)),
+
+  getAppVersion: () => invoke<string>("get_app_version"),
+
+  checkForUpdate: () => invoke<UpdateAvailableInfo | null>("check_for_update"),
+
+  installUpdate: () => invoke<string | null>("install_update"),
+
+  onUpdateProgress: (cb: (ev: UpdateProgressEvent) => void): Promise<UnlistenFn> =>
+    listen<UpdateProgressEvent>("dump://update-progress", (ev) => cb(ev.payload)),
 };

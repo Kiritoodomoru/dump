@@ -6,6 +6,7 @@ import type {
   LocationPrecision,
   PeerSummary,
   SystemLogLine,
+  UpdateAvailableInfo,
 } from "./types";
 
 const BANNER = String.raw`
@@ -43,6 +44,11 @@ class DumpApp {
   private simTimerId: number | null = null;
   private simAngle = 0;
 
+  private availableUpdate: UpdateAvailableInfo | null = null;
+  private updateDismissed = false;
+  private updateInProgress = false;
+  private updateStatusText = "";
+
   constructor(root: HTMLElement) {
     this.root = root;
   }
@@ -63,6 +69,16 @@ class DumpApp {
       this.pushLog("err", `[RELAY ${err.code}] ${err.message}`);
       this.render();
     });
+    await dumpApi.onUpdateProgress((prog) => {
+      if (prog.stage === "installing") {
+        this.updateStatusText = "Installing update...";
+      } else if (prog.percent !== null) {
+        this.updateStatusText = `Downloading v${this.availableUpdate?.version ?? ""}... ${prog.percent}%`;
+      } else {
+        this.updateStatusText = `Downloading... ${(prog.downloaded / (1024 * 1024)).toFixed(1)} MB`;
+      }
+      this.render();
+    });
 
     try {
       const snap = await dumpApi.getSnapshot();
@@ -71,6 +87,9 @@ class DumpApp {
       this.gateError = `Unable to reach Dump Rust engine: ${String(e)}`;
       this.render();
     }
+
+    window.setTimeout(() => void this.checkUpdates(true), 3000);
+    window.setInterval(() => void this.checkUpdates(true), 30 * 60 * 1000);
   }
 
   private applySnapshot(snap: ClientSnapshot) {
@@ -125,6 +144,7 @@ class DumpApp {
     const savedServer =
       rawSaved && !rawSaved.startsWith("http://127.0.0.1") ? rawSaved : DEFAULT_RELAY_URL;
     this.root.innerHTML = `
+      ${this.buildUpdateBannerHtml()}
       <div class="gate-wrap">
         <div class="gate-card">
           <pre class="ascii-banner">${BANNER}</pre>
@@ -183,6 +203,7 @@ class DumpApp {
       this.gateError = "";
       this.renderGate();
     });
+    this.bindUpdateBannerEvents();
     this.root.querySelector("#tab-link")?.addEventListener("click", () => {
       this.gateMode = "link";
       this.gateError = "";
@@ -324,6 +345,7 @@ class DumpApp {
             <button id="btn-theme">THEME</button>
           </div>
         </header>
+        ${this.buildUpdateBannerHtml()}
 
         <main class="workspace ${this.showRadar ? "" : "radar-hidden"}">
           <section class="pane" data-mobile-hidden="${this.mobileTab !== "peers"}">
@@ -401,6 +423,7 @@ class DumpApp {
             <button data-qcmd="/loc fuzzy">/loc fuzzy</button>
             <button data-qcmd="/loc ghost">/loc ghost</button>
             <button data-qcmd="/simloc">/simloc</button>
+            <button data-qcmd="/update">/update</button>
             <button data-qcmd="/help">/help</button>
           </div>
           <form class="prompt-form" id="cmd-form">
@@ -429,6 +452,7 @@ class DumpApp {
 
     // Bind events
     this.bindShellEvents(cmdInput);
+    this.bindUpdateBannerEvents();
 
     // Mount/refresh radar canvas
     const canvas = this.root.querySelector("#radar-canvas") as HTMLCanvasElement | null;
@@ -710,6 +734,7 @@ class DumpApp {
               "  /loc <live|fuzzy|ghost> Set location precision",
               "  /simloc [lat lon]       Send/toggle simulated live GPS movement for testing",
               "  /radar                  Toggle radar pane",
+              "  /update                 Check for & install Dump updates",
               "  /theme <name>           Switch theme (phosphor, amber, cyan, mono)",
               "  /revoke <@callsign>     Permanently sever peer link",
               "  /clear                  Clear local system console lines",
@@ -855,6 +880,20 @@ class DumpApp {
           this.systemLogs = [];
           break;
         }
+        case "update": {
+          if (args[0] === "install" && this.availableUpdate) {
+            await this.triggerInstallUpdate();
+          } else {
+            await this.checkUpdates(false);
+            if (this.availableUpdate) {
+              this.pushLog(
+                "warn",
+                `Update v${this.availableUpdate.version} ready! Click [INSTALL & RESTART] or run /update install.`
+              );
+            }
+          }
+          break;
+        }
         case "logout": {
           this.stopAllLocationLoops();
           await dumpApi.logout();
@@ -943,6 +982,91 @@ class DumpApp {
     if (this.simTimerId !== null) {
       window.clearInterval(this.simTimerId);
       this.simTimerId = null;
+    }
+  }
+
+  private buildUpdateBannerHtml(): string {
+    if (!this.availableUpdate || this.updateDismissed) return "";
+    const u = this.availableUpdate;
+    const notesTxt = u.notes ? ` — ${escapeHtml(u.notes)}` : "";
+    const label = this.updateInProgress
+      ? escapeHtml(this.updateStatusText || `Updating to v${u.version}...`)
+      : `UPDATE AVAILABLE: v${escapeHtml(u.current_version)} → v${escapeHtml(u.version)}${notesTxt}`;
+    return `
+      <div class="update-banner">
+        <span>${label}</span>
+        <div class="update-banner-actions">
+          ${
+            this.updateInProgress
+              ? ""
+              : `<button id="btn-update-install" class="primary">${
+                  u.platform === "android" ? "DOWNLOAD & INSTALL" : "INSTALL & RESTART"
+                }</button>
+                 <button id="btn-update-later">LATER</button>`
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  private bindUpdateBannerEvents() {
+    this.root.querySelector("#btn-update-install")?.addEventListener("click", () => {
+      void this.triggerInstallUpdate();
+    });
+    this.root.querySelector("#btn-update-later")?.addEventListener("click", () => {
+      this.updateDismissed = true;
+      this.render();
+    });
+  }
+
+  private async checkUpdates(silent: boolean) {
+    try {
+      const info = await dumpApi.checkForUpdate();
+      if (info) {
+        this.availableUpdate = info;
+        this.updateDismissed = false;
+        this.render();
+      } else if (!silent) {
+        const cur = await dumpApi.getAppVersion().catch(() => "0.1.0");
+        this.pushLog("ok", `Already on the latest version (v${cur}).`);
+        this.render();
+      }
+    } catch (err) {
+      if (!silent) {
+        this.pushLog("warn", `Update check skipped: ${String(err)}`);
+        this.render();
+      }
+    }
+  }
+
+  private async triggerInstallUpdate() {
+    if (this.updateInProgress || !this.availableUpdate) return;
+    this.updateInProgress = true;
+    this.updateStatusText = `Starting update to v${this.availableUpdate.version}...`;
+    this.render();
+
+    try {
+      const androidApkPath = await dumpApi.installUpdate();
+      if (androidApkPath) {
+        const bridge = (
+          window as unknown as {
+            DumpAndroidUpdater?: { installApk(path: string): void };
+          }
+        ).DumpAndroidUpdater;
+        if (bridge) {
+          bridge.installApk(androidApkPath);
+          this.pushLog("ok", "Downloaded update APK. Opening Android installer...");
+        } else {
+          this.pushLog("warn", `APK downloaded to ${androidApkPath}`);
+        }
+        this.updateInProgress = false;
+        this.render();
+      }
+    } catch (err) {
+      this.updateInProgress = false;
+      this.updateStatusText = "";
+      this.pushLog("err", `Update failed: ${String(err)}`);
+      this.render();
     }
   }
 }

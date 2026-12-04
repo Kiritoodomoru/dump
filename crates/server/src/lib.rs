@@ -29,6 +29,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/peers/share-mode", post(routes::update_share_mode))
         .route("/v1/peers/revoke", post(routes::revoke_peer))
         .route("/v1/devices/revoke", post(routes::revoke_device))
+        .route("/v1/updates/latest.json", get(routes::get_latest_manifest))
+        .route("/v1/updates/android.json", get(routes::get_android_manifest))
+        .route("/v1/updates/files/:filename", get(routes::get_update_file))
         .route("/v1/ws", get(ws::ws_handler))
         .layer(cors)
         .with_state(state)
@@ -46,6 +49,7 @@ mod tests {
         RedeemLinkRequest, RedeemOnboardingRequest, RedeemPairRequest, RedeemPairResponse,
     };
     use tower::ServiceExt;
+    use uuid::Uuid;
 
     async fn json_post<T: serde::Serialize, R: serde::de::DeserializeOwned>(
         app: &Router,
@@ -255,5 +259,86 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(paired_opt.unwrap().peer.callsign, "kirito");
+    }
+
+    #[tokio::test]
+    async fn updates_endpoints_handle_missing_present_and_traversal() {
+        let dir = std::env::temp_dir().join(format!("dump-updates-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let state = AppState::with_updates_dir(db, dir.clone());
+        let app = build_router(state);
+
+        // Missing manifests return 204 No Content
+        for uri in ["/v1/updates/latest.json", "/v1/updates/android.json"] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        }
+
+        // Directory traversal attempt returns 400 Bad Request
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/updates/files/..secret.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Missing valid artifact returns 404
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/updates/files/missing.apk")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Present manifest & artifact return 200 with exact bytes
+        std::fs::write(dir.join("latest.json"), br#"{"version":"0.2.0"}"#).unwrap();
+        std::fs::write(dir.join("android.json"), br#"{"version":"0.2.0"}"#).unwrap();
+        std::fs::write(dir.join("Dump-v0.2.0.apk"), b"apk-payload").unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/updates/latest.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], br#"{"version":"0.2.0"}"#);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/updates/files/Dump-v0.2.0.apk")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"apk-payload");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

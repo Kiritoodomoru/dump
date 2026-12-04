@@ -1,11 +1,12 @@
 mod engine;
 mod storage;
+mod updater;
 
 use dump_protocol::{ChatPayload, CodeType, CreateCodeResponse, LocationPrecision, PeerSummary};
 use engine::{ClientEngine, ClientSnapshot, MyLocation, WhoisInfo};
 use std::sync::Arc;
 use storage::ProfileStore;
-use tauri::{Manager, State};
+use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
 #[tauri::command]
@@ -114,6 +115,21 @@ async fn get_whois(
     engine.get_whois(peer_user_id).await
 }
 
+#[tauri::command]
+fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+async fn check_for_update(app: AppHandle) -> Result<Option<updater::UpdateAvailableInfo>, String> {
+    updater::check_for_update(&app).await
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<Option<String>, String> {
+    updater::install_update(&app).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
@@ -122,7 +138,13 @@ pub fn run() {
         )
         .init();
 
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    }
+
+    builder
         .setup(|app| {
             let data_dir = app
                 .path()
@@ -146,6 +168,9 @@ pub fn run() {
             revoke_peer,
             revoke_device,
             get_whois,
+            get_app_version,
+            check_for_update,
+            install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Dump application");

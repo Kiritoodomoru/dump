@@ -247,6 +247,31 @@ button.active {
   color: var(--err);
 }
 
+.update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--warn);
+  color: var(--warn);
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+
+.update-banner-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.update-banner-actions button.primary {
+  border-color: var(--warn);
+  color: var(--bg);
+  background: var(--warn);
+  font-weight: 700;
+}
+
 .workspace {
   display: grid;
   grid-template-columns: 230px 1fr 310px;

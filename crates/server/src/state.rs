@@ -3,6 +3,7 @@ use chrono::Utc;
 use dashmap::DashMap;
 use dump_protocol::{EncryptedEnvelope, ServerWsMessage};
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -40,16 +41,23 @@ pub struct AppState {
     pub challenges: DashMap<Uuid, PendingChallenge>,
     /// Rate limit buckets for redeem/auth endpoints.
     rate_buckets: DashMap<String, RateBucket>,
+    /// Directory containing update manifests and release artifacts.
+    pub updates_dir: PathBuf,
 }
 
 impl AppState {
     pub fn new(db: Database) -> Arc<Self> {
+        Self::with_updates_dir(db, PathBuf::from("updates"))
+    }
+
+    pub fn with_updates_dir(db: Database, updates_dir: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             db,
             connections: DashMap::new(),
             locations: DashMap::new(),
             challenges: DashMap::new(),
             rate_buckets: DashMap::new(),
+            updates_dir,
         })
     }
 

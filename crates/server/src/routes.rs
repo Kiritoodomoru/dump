@@ -1,8 +1,10 @@
 use crate::db::{AuthContext, DbError};
 use crate::state::{AppState, PendingChallenge};
 use axum::{
-    extract::State,
-    http::{HeaderMap, StatusCode},
+    body::Body,
+    extract::{Path, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use chrono::Utc;
@@ -466,4 +468,85 @@ pub async fn get_me(
         "peers": peers,
         "own_devices": own_devices,
     })))
+}
+
+async fn serve_update_manifest(state: &AppState, name: &str) -> Response {
+    let path = state.updates_dir.join(name);
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            bytes,
+        )
+            .into_response(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            (StatusCode::NO_CONTENT, "").into_response()
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to read update manifest",
+        )
+            .into_response(),
+    }
+}
+
+pub async fn get_latest_manifest(State(state): State<Arc<AppState>>) -> Response {
+    serve_update_manifest(&state, "latest.json").await
+}
+
+pub async fn get_android_manifest(State(state): State<Arc<AppState>>) -> Response {
+    serve_update_manifest(&state, "android.json").await
+}
+
+pub async fn get_update_file(
+    State(state): State<Arc<AppState>>,
+    Path(filename): Path<String>,
+) -> Response {
+    if filename.is_empty()
+        || filename.len() > 128
+        || filename.contains("..")
+        || !filename
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return (StatusCode::BAD_REQUEST, "Invalid update filename").into_response();
+    }
+
+    let path = state.updates_dir.join(&filename);
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (StatusCode::NOT_FOUND, "Update artifact not found").into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to open update artifact",
+            )
+                .into_response();
+        }
+    };
+
+    let len = file.metadata().await.map(|m| m.len()).ok();
+    let stream = futures_util::stream::try_unfold(file, |mut f| async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 64 * 1024];
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            Ok::<_, std::io::Error>(None)
+        } else {
+            buf.truncate(n);
+            Ok(Some((axum::body::Bytes::from(buf), f)))
+        }
+    });
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream");
+    if let Some(size) = len {
+        builder = builder.header(header::CONTENT_LENGTH, size);
+    }
+    builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

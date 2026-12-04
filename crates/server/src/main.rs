@@ -3,6 +3,7 @@ use dump_protocol::CodeType;
 use dump_server::{build_router, db::Database, state::AppState};
 use std::env;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -42,12 +43,15 @@ async fn main() {
         println!("================================================================");
     }
 
+    let updates_dir = env::var("DUMP_UPDATES_DIR").unwrap_or_else(|_| "updates".to_string());
+    let _ = std::fs::create_dir_all(&updates_dir);
+
     let bind_addr: SocketAddr = env::var("DUMP_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8787".to_string())
         .parse()
         .expect("invalid DUMP_BIND address");
 
-    let state = AppState::new(db);
+    let state = AppState::with_updates_dir(db, PathBuf::from(updates_dir));
     let app = build_router(state);
 
     info!("Dump relay server listening on http://{}", bind_addr);

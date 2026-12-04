@@ -111,3 +111,17 @@ export interface SystemLogLine {
   kind: "info" | "ok" | "warn" | "err" | "code";
   text: string;
 }
+
+export interface UpdateAvailableInfo {
+  current_version: string;
+  version: string;
+  notes: string;
+  platform: string;
+}
+
+export interface UpdateProgressEvent {
+  downloaded: number;
+  total: number | null;
+  percent: number | null;
+  stage: string;
+}
