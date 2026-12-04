@@ -128,6 +128,12 @@ pub struct PeerSummary {
     pub devices: Vec<DeviceInfo>,
     pub share_mode_from_me: LocationPrecision,
     pub linked_at_ms: i64,
+    #[serde(default)]
+    pub invited_by_callsign: Option<String>,
+    #[serde(default)]
+    pub invited_count: u64,
+    #[serde(default)]
+    pub joined_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,6 +184,12 @@ pub struct AuthSessionResponse {
     pub own_devices: Vec<DeviceInfo>,
     #[serde(default)]
     pub groups: Vec<GroupSummary>,
+    #[serde(default)]
+    pub invited_by_callsign: Option<String>,
+    #[serde(default)]
+    pub invited_count: u64,
+    #[serde(default)]
+    pub joined_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -401,6 +413,12 @@ pub enum ServerWsMessage {
         groups: Vec<GroupSummary>,
         #[serde(default)]
         latest_update: Option<UpdateAnnouncement>,
+        #[serde(default)]
+        invited_by_callsign: Option<String>,
+        #[serde(default)]
+        invited_count: u64,
+        #[serde(default)]
+        joined_at_ms: i64,
     },
     UpdateAvailable {
         update: UpdateAnnouncement,

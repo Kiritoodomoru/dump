@@ -207,6 +207,15 @@ async fn trigger_account_update(
     engine.trigger_account_update(version).await
 }
 
+#[tauri::command]
+async fn reverse_geocode(
+    engine: State<'_, Arc<ClientEngine>>,
+    lat: f64,
+    lon: f64,
+) -> Result<String, String> {
+    engine.reverse_geocode(lat, lon).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
@@ -257,6 +266,7 @@ pub fn run() {
             check_for_update,
             install_update,
             trigger_account_update,
+            reverse_geocode,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Dump application");

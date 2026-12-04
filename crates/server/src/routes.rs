@@ -145,7 +145,7 @@ pub async fn redeem_onboarding(
 
     let online = state.online_device_set();
 
-    // If redeemed via INV code, push live PeerUpdated to the inviter's online devices.
+    // If redeemed via INV code, push live PeerUpdated to the inviter's online devices and refresh inviter's peers (updated invite count).
     if let Some(inviter_id) = inviter_opt {
         if let Ok(Some(new_peer_for_inviter)) =
             state.db.get_single_peer_summary(inviter_id, auth.user_id, &online)
@@ -154,6 +154,7 @@ pub async fn redeem_onboarding(
                 peer: new_peer_for_inviter.clone(),
             });
         }
+        state.notify_user_and_peers_updated(inviter_id);
     }
 
     let peers = state
@@ -168,6 +169,10 @@ pub async fn redeem_onboarding(
         .db
         .get_groups_for_user(auth.user_id, &online)
         .map_err(map_db_err)?;
+    let (invited_by_callsign, invited_count, joined_at_ms) = state
+        .db
+        .get_user_invite_meta(auth.user_id)
+        .map_err(map_db_err)?;
 
     Ok(Json(AuthSessionResponse {
         user_id: auth.user_id,
@@ -178,6 +183,9 @@ pub async fn redeem_onboarding(
         peers,
         own_devices,
         groups,
+        invited_by_callsign,
+        invited_count,
+        joined_at_ms,
     }))
 }
 
@@ -232,6 +240,10 @@ pub async fn redeem_link(
         .db
         .get_groups_for_user(auth.user_id, &online)
         .map_err(map_db_err)?;
+    let (invited_by_callsign, invited_count, joined_at_ms) = state
+        .db
+        .get_user_invite_meta(auth.user_id)
+        .map_err(map_db_err)?;
 
     Ok(Json(AuthSessionResponse {
         user_id: auth.user_id,
@@ -242,6 +254,9 @@ pub async fn redeem_link(
         peers,
         own_devices,
         groups,
+        invited_by_callsign,
+        invited_count,
+        joined_at_ms,
     }))
 }
 
@@ -319,6 +334,10 @@ pub async fn auth_verify(
         .db
         .get_groups_for_user(auth.user_id, &online)
         .map_err(map_db_err)?;
+    let (invited_by_callsign, invited_count, joined_at_ms) = state
+        .db
+        .get_user_invite_meta(auth.user_id)
+        .map_err(map_db_err)?;
 
     Ok(Json(AuthSessionResponse {
         user_id: auth.user_id,
@@ -329,6 +348,9 @@ pub async fn auth_verify(
         peers,
         own_devices,
         groups,
+        invited_by_callsign,
+        invited_count,
+        joined_at_ms,
     }))
 }
 
@@ -512,6 +534,10 @@ pub async fn get_me(
         .db
         .get_groups_for_user(auth.user_id, &online)
         .map_err(map_db_err)?;
+    let (invited_by_callsign, invited_count, joined_at_ms) = state
+        .db
+        .get_user_invite_meta(auth.user_id)
+        .map_err(map_db_err)?;
 
     Ok(Json(json!({
         "user_id": auth.user_id,
@@ -521,6 +547,9 @@ pub async fn get_me(
         "peers": peers,
         "own_devices": own_devices,
         "groups": groups,
+        "invited_by_callsign": invited_by_callsign,
+        "invited_count": invited_count,
+        "joined_at_ms": joined_at_ms,
     })))
 }
 

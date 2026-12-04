@@ -19,6 +19,9 @@ export interface PeerSummary {
   devices: DeviceInfo[];
   share_mode_from_me: LocationPrecision;
   linked_at_ms: number;
+  invited_by_callsign?: string | null;
+  invited_count?: number;
+  joined_at_ms?: number;
 }
 
 export interface GroupMember {
@@ -103,6 +106,9 @@ export interface SessionSummary {
   device_label: string;
   platform: Platform;
   fingerprint: string;
+  invited_by_callsign?: string | null;
+  invited_count?: number;
+  joined_at_ms?: number;
 }
 
 export interface ClientSnapshot {

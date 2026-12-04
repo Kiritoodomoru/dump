@@ -633,22 +633,47 @@ impl Database {
         Ok(out)
     }
 
+    pub fn get_user_invite_meta(&self, user_id: Uuid) -> Result<(Option<String>, u64, i64), DbError> {
+        let uid_str = user_id.to_string();
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(Option<String>, i64, i64)> = conn
+            .query_row(
+                "SELECT inv.callsign,
+                        (SELECT COUNT(*) FROM users ch WHERE ch.invited_by = u.id) AS invited_count,
+                        u.created_at_ms
+                 FROM users u
+                 LEFT JOIN users inv ON inv.id = u.invited_by
+                 WHERE u.id = ?1",
+                params![uid_str],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((inviter, count, joined_at_ms)) => (inviter, count.max(0) as u64, joined_at_ms),
+            None => (None, 0, 0),
+        })
+    }
+
     pub fn get_peers_for_user(
         &self,
         user_id: Uuid,
         online_devices: &HashSet<Uuid>,
     ) -> Result<Vec<PeerSummary>, DbError> {
         let uid_str = user_id.to_string();
-        let peer_rows: Vec<(Uuid, String, LocationPrecision, i64)> = {
+        let peer_rows: Vec<(Uuid, String, LocationPrecision, i64, Option<String>, u64, i64)> = {
             let conn = self.conn.lock().unwrap();
             let mut stmt = conn.prepare(
                 "SELECT
                     CASE WHEN pl.user_a = ?1 THEN pl.user_b ELSE pl.user_a END AS peer_id,
                     u.callsign,
                     CASE WHEN pl.user_a = ?1 THEN pl.share_mode_a ELSE pl.share_mode_b END AS my_mode,
-                    pl.created_at_ms
+                    pl.created_at_ms,
+                    inv.callsign AS invited_by_callsign,
+                    (SELECT COUNT(*) FROM users ch WHERE ch.invited_by = u.id) AS invited_count,
+                    u.created_at_ms AS joined_at_ms
                  FROM peer_links pl
                  JOIN users u ON u.id = (CASE WHEN pl.user_a = ?1 THEN pl.user_b ELSE pl.user_a END)
+                 LEFT JOIN users inv ON inv.id = u.invited_by
                  WHERE pl.user_a = ?1 OR pl.user_b = ?1
                  ORDER BY pl.created_at_ms ASC",
             )?;
@@ -657,20 +682,56 @@ impl Database {
                 let callsign: String = r.get(1)?;
                 let mode: String = r.get(2)?;
                 let linked_at_ms: i64 = r.get(3)?;
-                Ok((pid, callsign, mode, linked_at_ms))
+                let invited_by_callsign: Option<String> = r.get(4)?;
+                let invited_count: i64 = r.get(5)?;
+                let joined_at_ms: i64 = r.get(6)?;
+                Ok((
+                    pid,
+                    callsign,
+                    mode,
+                    linked_at_ms,
+                    invited_by_callsign,
+                    invited_count,
+                    joined_at_ms,
+                ))
             })?;
             let mut list = Vec::new();
             for row in mapped {
-                let (pid, callsign, mode, linked_at_ms) = row?;
+                let (
+                    pid,
+                    callsign,
+                    mode,
+                    linked_at_ms,
+                    invited_by_callsign,
+                    invited_count,
+                    joined_at_ms,
+                ) = row?;
                 if let Ok(uuid) = Uuid::parse_str(&pid) {
-                    list.push((uuid, callsign, str_to_precision(&mode), linked_at_ms));
+                    list.push((
+                        uuid,
+                        callsign,
+                        str_to_precision(&mode),
+                        linked_at_ms,
+                        invited_by_callsign,
+                        invited_count.max(0) as u64,
+                        joined_at_ms,
+                    ));
                 }
             }
             list
         };
 
         let mut peers = Vec::with_capacity(peer_rows.len());
-        for (peer_id, callsign, share_mode_from_me, linked_at_ms) in peer_rows {
+        for (
+            peer_id,
+            callsign,
+            share_mode_from_me,
+            linked_at_ms,
+            invited_by_callsign,
+            invited_count,
+            joined_at_ms,
+        ) in peer_rows
+        {
             let devices = self.get_user_devices(peer_id, online_devices)?;
             peers.push(PeerSummary {
                 user_id: peer_id,
@@ -678,6 +739,9 @@ impl Database {
                 devices,
                 share_mode_from_me,
                 linked_at_ms,
+                invited_by_callsign,
+                invited_count,
+                joined_at_ms,
             });
         }
         Ok(peers)

@@ -62,6 +62,12 @@ pub struct SessionSummary {
     pub device_label: String,
     pub platform: Platform,
     pub fingerprint: String,
+    #[serde(default)]
+    pub invited_by_callsign: Option<String>,
+    #[serde(default)]
+    pub invited_count: u64,
+    #[serde(default)]
+    pub joined_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +113,9 @@ struct InnerState {
     own_devices: Vec<DeviceInfo>,
     locations: HashMap<Uuid, LiveDeviceTelemetry>,
     my_location: Option<MyLocation>,
+    invited_by_callsign: Option<String>,
+    invited_count: u64,
+    joined_at_ms: i64,
     connected: bool,
     ws_tx: Option<mpsc::UnboundedSender<ClientWsMessage>>,
     ws_task: Option<tauri::async_runtime::JoinHandle<()>>,
@@ -117,6 +126,7 @@ pub struct ClientEngine {
     store: ProfileStore,
     http: reqwest::Client,
     inner: RwLock<InnerState>,
+    address_cache: RwLock<HashMap<(i64, i64), String>>,
 }
 
 impl ClientEngine {
@@ -138,10 +148,14 @@ impl ClientEngine {
                 own_devices: Vec::new(),
                 locations: HashMap::new(),
                 my_location: None,
+                invited_by_callsign: None,
+                invited_count: 0,
+                joined_at_ms: 0,
                 connected: false,
                 ws_tx: None,
                 ws_task: None,
             }),
+            address_cache: RwLock::new(HashMap::new()),
         });
 
         let eng_clone = engine.clone();
@@ -195,6 +209,9 @@ impl ClientEngine {
                     device_label: p.device_label.clone(),
                     platform: Platform::current(),
                     fingerprint: safety_fingerprint(&p.keys.ed25519_pubkey_b64),
+                    invited_by_callsign: guard.invited_by_callsign.clone(),
+                    invited_count: guard.invited_count,
+                    joined_at_ms: guard.joined_at_ms,
                 }),
                 p.precision,
                 p.messages.clone(),
@@ -320,6 +337,9 @@ impl ClientEngine {
             guard.peers = auth.peers;
             guard.groups = auth.groups;
             guard.own_devices = auth.own_devices;
+            guard.invited_by_callsign = auth.invited_by_callsign;
+            guard.invited_count = auth.invited_count;
+            guard.joined_at_ms = auth.joined_at_ms;
             guard.locations.clear();
             guard.connected = false;
             guard.ws_tx = None;
@@ -341,6 +361,9 @@ impl ClientEngine {
         guard.own_devices.clear();
         guard.locations.clear();
         guard.my_location = None;
+        guard.invited_by_callsign = None;
+        guard.invited_count = 0;
+        guard.joined_at_ms = 0;
         guard.connected = false;
         guard.ws_tx = None;
         drop(guard);
@@ -1007,6 +1030,56 @@ impl ClientEngine {
         Ok(())
     }
 
+    pub async fn reverse_geocode(&self, lat: f64, lon: f64) -> Result<String, String> {
+        if !lat.is_finite() || !lon.is_finite() {
+            return Err("Invalid coordinates".into());
+        }
+        let key = ((lat * 10000.0).round() as i64, (lon * 10000.0).round() as i64);
+        if let Some(cached) = self.address_cache.read().await.get(&key).cloned() {
+            return Ok(cached);
+        }
+
+        let url = format!(
+            "https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat={:.6}&lon={:.6}&zoom=18&addressdetails=1",
+            lat, lon
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(6))
+            .header(
+                "User-Agent",
+                concat!("DumpTerminal/", env!("CARGO_PKG_VERSION")),
+            )
+            .header("Accept-Language", "en")
+            .send()
+            .await
+            .map_err(|e| format!("Geocode request failed: {}", e))?;
+
+        if !resp.status().is_success() {
+            return Err(format!("Geocode HTTP {}", resp.status()));
+        }
+
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Geocode parse failed: {}", e))?;
+
+        let address = val
+            .get("display_name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{:.5}, {:.5}", lat, lon));
+
+        let mut cache = self.address_cache.write().await;
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache.insert(key, address.clone());
+        Ok(address)
+    }
+
     pub async fn trigger_account_update(&self, version: String) -> Result<(), String> {
         let trimmed = version.trim().to_string();
         if trimmed.is_empty() {
@@ -1195,6 +1268,9 @@ impl ClientEngine {
                 own_devices,
                 groups,
                 latest_update,
+                invited_by_callsign,
+                invited_count,
+                joined_at_ms,
                 ..
             } => {
                 {
@@ -1202,6 +1278,9 @@ impl ClientEngine {
                     g.peers = peers;
                     g.own_devices = own_devices;
                     g.groups = groups;
+                    g.invited_by_callsign = invited_by_callsign;
+                    g.invited_count = invited_count;
+                    g.joined_at_ms = joined_at_ms;
                     g.connected = true;
                 }
                 self.emit_snapshot().await;

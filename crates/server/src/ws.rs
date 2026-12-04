@@ -62,6 +62,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, auth: AuthContex
         .unwrap_or_default();
 
     let latest_update = state.read_current_update_announcement();
+    let (invited_by_callsign, invited_count, joined_at_ms) = state
+        .db
+        .get_user_invite_meta(auth.user_id)
+        .unwrap_or((None, 0, 0));
 
     let _ = tx.send(ServerWsMessage::Ready {
         user_id: auth.user_id,
@@ -72,6 +76,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, auth: AuthContex
         own_devices,
         groups,
         latest_update,
+        invited_by_callsign,
+        invited_count,
+        joined_at_ms,
     });
 
     if let Some(pending) = state.pending_account_update_for(auth.user_id, auth.device_id) {

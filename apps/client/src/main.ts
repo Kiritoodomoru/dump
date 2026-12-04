@@ -1,6 +1,5 @@
 import "./style.css";
 import { dumpApi } from "./api";
-import { TerminalRadar } from "./radar";
 import type {
   ClientSnapshot,
   GroupSummary,
@@ -26,18 +25,17 @@ class DumpApp {
   private root: HTMLElement;
   private snapshot: ClientSnapshot | null = null;
   private selectedChannel: { kind: "peer" | "group"; id: string } | null = null;
-  private inspectedRadarUserId: string | null = null;
-  private showRadar = true;
+  private showProfile = true;
   private showChatDevices = false;
   private showGroupCreate = false;
-  private mobileTab: "peers" | "chat" | "radar" = "chat";
+  private mobileTab: "peers" | "chat" | "info" = "chat";
   private gateMode: "onboarding" | "link" = "onboarding";
   private showCustomServer = false;
   private gateError = "";
   private gateBusy = false;
   private themeIdx = 0;
-  private radarRange = 2000;
-  private radar: TerminalRadar | null = null;
+  private addressCache = new Map<string, string>();
+  private pendingGeocode = new Set<string>();
 
   private systemLogs: SystemLogLine[] = [];
   private commandHistory: string[] = [];
@@ -69,7 +67,7 @@ class DumpApp {
   }
 
   public async init() {
-    const ver = await dumpApi.getAppVersion().catch(() => "1.3.0");
+    const ver = await dumpApi.getAppVersion().catch(() => "1.4.0");
     this.pushLog("info", `DUMP v${ver} initialized. Type /help for terminal commands.`);
     await dumpApi.onState((snap) => {
       this.applySnapshot(snap);
@@ -177,7 +175,6 @@ class DumpApp {
       );
     }
     this.render();
-    this.syncRadarData();
   }
 
   private pushLog(kind: SystemLogLine["kind"], text: string) {
@@ -194,10 +191,6 @@ class DumpApp {
 
   private render() {
     if (!this.snapshot?.session) {
-      if (this.radar) {
-        this.radar.stop();
-        this.radar = null;
-      }
       this.renderGate();
       return;
     }
@@ -247,7 +240,7 @@ class DumpApp {
                 : ""
             }
             <div class="field">
-              <label>This Device Label (shown on radar click & in chat)</label>
+              <label>This Device Label (shown in profile & in chat)</label>
               <input id="f-label" type="text" value="${escapeHtml(defaultLabel)}" placeholder="mac / iphone / windows / android" maxlength="24" required autocomplete="off" />
             </div>
             <button class="gate-submit" type="submit" ${this.gateBusy ? "disabled" : ""}>
@@ -331,12 +324,6 @@ class DumpApp {
     const prevInput = this.root.querySelector("#cmd-input") as HTMLInputElement | null;
     const prevValue = prevInput?.value ?? "";
     const hadFocus = document.activeElement === prevInput;
-
-    const existingCanvas = this.root.querySelector("#radar-canvas") as HTMLCanvasElement | null;
-    if (this.radar && !existingCanvas) {
-      this.radar.stop();
-      this.radar = null;
-    }
 
     const timers = snap.chat_timers ?? {};
 
@@ -440,7 +427,7 @@ class DumpApp {
       </div>`;
     }
 
-    const telemetryInspectorHtml = this.buildTelemetryInspectorHtml();
+    const profilePanelHtml = this.buildProfilePanelHtml(selectedPeer, selectedGroup);
     const promptPath = selectedPeer
       ? `~/chat/${selectedPeer.callsign}`
       : selectedGroup
@@ -466,17 +453,17 @@ class DumpApp {
             <div class="mobile-tabs">
               <button data-mtab="peers" class="${this.mobileTab === "peers" ? "active" : ""}">PEERS</button>
               <button data-mtab="chat" class="${this.mobileTab === "chat" ? "active" : ""}">CHAT</button>
-              <button data-mtab="radar" class="${this.mobileTab === "radar" ? "active" : ""}">RADAR</button>
+              <button data-mtab="info" class="${this.mobileTab === "info" ? "active" : ""}">INFO</button>
             </div>
             <button id="btn-gps" class="${this.gpsWatchId !== null ? "active" : ""}">GPS</button>
             <button id="btn-sim" class="${this.simTimerId !== null ? "active" : ""}">SIM</button>
-            <button id="btn-radar" class="${this.showRadar ? "active" : ""}">RADAR</button>
+            <button id="btn-info" class="${this.showProfile ? "active" : ""}">INFO</button>
             <button id="btn-theme">THEME</button>
           </div>
         </header>
         ${this.buildUpdateBannerHtml()}
 
-        <main class="workspace ${this.showRadar ? "" : "radar-hidden"}">
+        <main class="workspace ${this.showProfile ? "" : "info-hidden"}">
           <section class="pane" data-mobile-hidden="${this.mobileTab !== "peers"}">
             <div class="pane-header">
               <span><strong>PEERS</strong> (${snap.peers.length})</span>
@@ -533,32 +520,28 @@ class DumpApp {
           </section>
 
           ${
-            this.showRadar
+            this.showProfile
               ? `
-            <section class="pane" data-mobile-hidden="${this.mobileTab !== "radar"}">
+            <section class="pane" data-mobile-hidden="${this.mobileTab !== "info"}">
               <div class="pane-header">
-                <span><strong>RADAR</strong> (CLICK BLIP FOR DEVICES)</span>
-                <span>${snap.my_location ? `${snap.my_location.lat.toFixed(3)},${snap.my_location.lon.toFixed(3)}` : "NO FIX"}</span>
+                <span><strong>${
+                  selectedPeer
+                    ? `PROFILE: @${escapeHtml(selectedPeer.callsign)}`
+                    : selectedGroup
+                    ? `GROUP: #${escapeHtml(selectedGroup.name)}`
+                    : `PROFILE: @${escapeHtml(session.callsign)}`
+                }</strong></span>
+                <span>${
+                  selectedPeer
+                    ? selectedPeer.devices.some((d) => d.online)
+                      ? "● ONLINE"
+                      : "○ OFFLINE"
+                    : selectedGroup
+                    ? `${selectedGroup.members.length} MBR`
+                    : "YOU"
+                }</span>
               </div>
-              <div class="radar-canvas-wrap">
-                <canvas id="radar-canvas"></canvas>
-              </div>
-              <div class="radar-controls">
-                ${[500, 2000, 10000, 50000]
-                  .map(
-                    (r) =>
-                      `<button data-range="${r}" class="${this.radarRange === r ? "active" : ""}">${
-                        r >= 1000 ? `${r / 1000}km` : `${r}m`
-                      }</button>`
-                  )
-                  .join("")}
-                ${
-                  this.inspectedRadarUserId
-                    ? `<button id="btn-clear-inspect">ALL</button>`
-                    : ""
-                }
-              </div>
-              <div class="telemetry-panel">${telemetryInspectorHtml}</div>
+              <div class="profile-panel">${profilePanelHtml}</div>
             </section>
           `
               : ""
@@ -621,21 +604,6 @@ class DumpApp {
     // Bind events
     this.bindShellEvents(cmdInput);
     this.bindUpdateBannerEvents();
-
-    // Mount/refresh radar canvas
-    const canvas = this.root.querySelector("#radar-canvas") as HTMLCanvasElement | null;
-    if (canvas) {
-      if (this.radar) this.radar.stop();
-      this.radar = new TerminalRadar(canvas);
-      this.radar.rangeMeters = this.radarRange;
-      this.radar.onSelectUser = (userId) => {
-        this.inspectedRadarUserId = this.inspectedRadarUserId === userId ? null : userId;
-        this.render();
-        this.syncRadarData();
-      };
-      this.syncRadarData();
-      this.radar.start();
-    }
   }
 
   private buildStreamHtml(
@@ -687,79 +655,211 @@ class DumpApp {
       .join("");
   }
 
-  private buildTelemetryInspectorHtml(): string {
-    const snap = this.snapshot!;
-    const targetPeer = snap.peers.find((p) => p.user_id === this.inspectedRadarUserId) ?? null;
+  private getAddressFor(lat: number, lon: number): string {
+    const key = `${lat.toFixed(4)},${lon.toFixed(4)}`;
+    const cached = this.addressCache.get(key);
+    if (cached) return cached;
+    if (!this.pendingGeocode.has(key)) {
+      this.pendingGeocode.add(key);
+      void dumpApi
+        .reverseGeocode(lat, lon)
+        .then((addr) => {
+          this.addressCache.set(key, addr);
+        })
+        .catch(() => {
+          this.addressCache.set(key, "Address unavailable");
+        })
+        .finally(() => {
+          this.pendingGeocode.delete(key);
+          this.render();
+        });
+    }
+    return "Resolving possible address...";
+  }
 
-    if (!targetPeer) {
-      // Overview list: unified peers only, click any row or radar blip to reveal per-device breakdown
-      if (snap.peers.length === 0) {
-        return `<div style="color:var(--fg-dim)">No peers on radar. Pair with someone using /invite or /pair.</div>`;
-      }
-      const rows = snap.peers
-        .map((peer) => {
-          const closest = this.getClosestTelemetry(peer);
+  private buildProfilePanelHtml(
+    selectedPeer: PeerSummary | null,
+    selectedGroup: GroupSummary | null
+  ): string {
+    const snap = this.snapshot!;
+    const session = snap.session!;
+
+    if (selectedPeer) {
+      const onlineDevs = selectedPeer.devices.filter((d) => d.online).length;
+      const broughtBy = selectedPeer.invited_by_callsign
+        ? `@${selectedPeer.invited_by_callsign}`
+        : "ROOT (Founder)";
+      const invitedCount = selectedPeer.invited_count ?? 0;
+      const joinedLabel = formatDateShort(
+        selectedPeer.joined_at_ms && selectedPeer.joined_at_ms > 0
+          ? selectedPeer.joined_at_ms
+          : selectedPeer.linked_at_ms
+      );
+
+      const deviceCards = selectedPeer.devices
+        .map((dev) => {
+          const telem = snap.locations[dev.device_id];
+          const addr = telem ? this.getAddressFor(telem.lat, telem.lon) : null;
           return `
-            <div class="device-card" style="cursor:pointer" data-inspect-user="${peer.user_id}">
+            <div class="device-card">
               <div class="device-card-head">
-                <span>@${escapeHtml(peer.callsign)}</span>
-                <span>${closest ? `${closest.arrow ?? ""} ${closest.distance_label ?? "—"}` : "NO FIX"}</span>
+                <span>${escapeHtml(selectedPeer.callsign)} (${escapeHtml(dev.label)})</span>
+                <span>${dev.online ? "● LIVE" : "○ OFF"}</span>
               </div>
-              <div style="color:var(--fg-dim);font-size:11px;">
-                Click to inspect live devices & coordinates
-              </div>
+              ${
+                telem
+                  ? `
+                <div class="device-card-grid">
+                  <span>POS: ${telem.lat.toFixed(5)}, ${telem.lon.toFixed(5)}</span>
+                  <span>DIST: ${telem.distance_label ?? "—"} ${telem.arrow ?? ""}</span>
+                  <span>BRG: ${telem.bearing_deg !== null ? `${Math.round(telem.bearing_deg)}° ${telem.cardinal ?? ""}` : "—"}</span>
+                  <span>ACC: ±${Math.round(telem.accuracy_m)}m (${telem.precision})</span>
+                  <span>SPD: ${telem.speed_mps !== null ? `${(telem.speed_mps * 3.6).toFixed(1)}km/h` : "0.0km/h"}</span>
+                  <span>PING: ${formatAge(telem.ts_ms)} ago</span>
+                </div>
+                <div class="profile-addr"><strong>POSSIBLE ADDRESS:</strong> ${escapeHtml(addr ?? "")}</div>
+              `
+                  : `<div style="color:var(--fg-dim);font-size:11px;">No live position reported from this device yet (${escapeHtml(dev.platform)}).</div>`
+              }
             </div>
           `;
         })
         .join("");
-      return `<div class="telemetry-title"><span>RADAR TARGETS</span><span>CLICK TO INSPECT</span></div>${rows}`;
+
+      return `
+        <div class="profile-card">
+          <div class="profile-title">
+            <span>@${escapeHtml(selectedPeer.callsign)}</span>
+            <span style="font-size:11px;color:var(--fg-dim)">${onlineDevs}/${selectedPeer.devices.length} DEVS</span>
+          </div>
+          <div class="profile-row">
+            <span class="profile-label">BROUGHT TO DUMP BY</span>
+            <span class="profile-val"><strong>${escapeHtml(broughtBy)}</strong></span>
+          </div>
+          <div class="profile-row">
+            <span class="profile-label">FRIENDS BROUGHT</span>
+            <span class="profile-val"><strong>${invitedCount}</strong> ${invitedCount === 1 ? "friend" : "friends"}</span>
+          </div>
+          <div class="profile-row">
+            <span class="profile-label">JOINED DUMP</span>
+            <span class="profile-val">${escapeHtml(joinedLabel)}</span>
+          </div>
+          <div class="profile-row">
+            <span class="profile-label">YOUR LOC SHARE</span>
+            <span class="profile-val">${selectedPeer.share_mode_from_me.toUpperCase()}</span>
+          </div>
+        </div>
+        <div class="profile-section-title">POSITION & POSSIBLE ADDRESS</div>
+        ${deviceCards}
+      `;
     }
 
-    // Inspected peer -> reveal device divider (e.g. kirito (iphone), kirito (mac))!
-    const deviceCards = targetPeer.devices
-      .map((dev) => {
-        const telem = snap.locations[dev.device_id];
-        return `
-          <div class="device-card">
-            <div class="device-card-head">
-              <span>${escapeHtml(targetPeer.callsign)} (${escapeHtml(dev.label)})</span>
-              <span>${dev.online ? "● LIVE" : "○ OFF"}</span>
-            </div>
-            ${
-              telem
-                ? `
-              <div class="device-card-grid">
-                <span>POS: ${telem.lat.toFixed(5)}, ${telem.lon.toFixed(5)}</span>
-                <span>DIST: ${telem.distance_label ?? "—"} ${telem.arrow ?? ""}</span>
-                <span>BRG: ${telem.bearing_deg !== null ? `${Math.round(telem.bearing_deg)}° ${telem.cardinal ?? ""}` : "—"}</span>
-                <span>ACC: ±${Math.round(telem.accuracy_m)}m (${telem.precision})</span>
-                <span>SPD: ${telem.speed_mps !== null ? `${(telem.speed_mps * 3.6).toFixed(1)}km/h` : "0.0km/h"}</span>
-                <span>PING: ${formatAge(telem.ts_ms)} ago</span>
+    if (selectedGroup) {
+      const memberCards = selectedGroup.members
+        .map((m) => {
+          const peerMatch = snap.peers.find((p) => p.user_id === m.user_id);
+          const isMe = m.user_id === session.user_id;
+          const broughtBy = isMe
+            ? session.invited_by_callsign
+              ? `@${session.invited_by_callsign}`
+              : "ROOT (Founder)"
+            : peerMatch?.invited_by_callsign
+            ? `@${peerMatch.invited_by_callsign}`
+            : peerMatch
+            ? "ROOT (Founder)"
+            : "—";
+          const invitedCount = isMe
+            ? session.invited_count ?? 0
+            : peerMatch?.invited_count;
+          const liveDev = m.devices.find((d) => Boolean(snap.locations[d.device_id]));
+          const telem = liveDev ? snap.locations[liveDev.device_id] : null;
+          const addr = telem ? this.getAddressFor(telem.lat, telem.lon) : null;
+          const anyOnline = m.devices.some((d) => d.online);
+          return `
+            <div class="device-card">
+              <div class="device-card-head">
+                <span>@${escapeHtml(m.callsign)}${isMe ? " (YOU)" : ""}</span>
+                <span>${anyOnline ? "● ONLINE" : "○ OFF"}</span>
               </div>
-            `
-                : `<div style="color:var(--fg-dim);font-size:11px;">No live coordinates reported from this device yet (${escapeHtml(dev.platform)}).</div>`
-            }
+              <div class="profile-row">
+                <span class="profile-label">BROUGHT BY</span>
+                <span class="profile-val">${escapeHtml(broughtBy)}</span>
+              </div>
+              ${
+                invitedCount !== undefined
+                  ? `<div class="profile-row"><span class="profile-label">FRIENDS BROUGHT</span><span class="profile-val"><strong>${invitedCount}</strong></span></div>`
+                  : ""
+              }
+              ${
+                telem
+                  ? `<div class="profile-row"><span class="profile-label">POS</span><span class="profile-val">${telem.lat.toFixed(5)}, ${telem.lon.toFixed(5)} (${telem.distance_label ?? "—"})</span></div>
+                     <div class="profile-addr">${escapeHtml(addr ?? "")}</div>`
+                  : `<div style="color:var(--fg-dim);font-size:11px;">No live position reported.</div>`
+              }
+            </div>
+          `;
+        })
+        .join("");
+
+      return `
+        <div class="profile-card">
+          <div class="profile-title">
+            <span>#${escapeHtml(selectedGroup.name)}</span>
+            <span style="font-size:11px;color:var(--fg-dim)">${selectedGroup.members.length} MEMBERS</span>
           </div>
-        `;
-      })
-      .join("");
+          <div class="profile-row">
+            <span class="profile-label">CREATED</span>
+            <span class="profile-val">${escapeHtml(formatDateShort(selectedGroup.created_at_ms))}</span>
+          </div>
+        </div>
+        <div class="profile-section-title">MEMBERS & POSITIONS</div>
+        ${memberCards}
+      `;
+    }
+
+    // Fallback: Own profile when no peer/group is selected
+    const myBroughtBy = session.invited_by_callsign
+      ? `@${session.invited_by_callsign}`
+      : "ROOT (Founder)";
+    const myInvited = session.invited_count ?? 0;
+    const myAddr = snap.my_location
+      ? this.getAddressFor(snap.my_location.lat, snap.my_location.lon)
+      : null;
 
     return `
-      <div class="telemetry-title">
-        <span>INSPECT: @${escapeHtml(targetPeer.callsign)} (${targetPeer.devices.length} DEVS)</span>
-        <button id="btn-chat-from-radar">CHAT</button>
+      <div class="profile-card">
+        <div class="profile-title">
+          <span>@${escapeHtml(session.callsign)}</span>
+          <span style="font-size:11px;color:var(--fg-dim)">${snap.own_devices.length} DEVS</span>
+        </div>
+        <div class="profile-row">
+          <span class="profile-label">BROUGHT TO DUMP BY</span>
+          <span class="profile-val"><strong>${escapeHtml(myBroughtBy)}</strong></span>
+        </div>
+        <div class="profile-row">
+          <span class="profile-label">FRIENDS BROUGHT</span>
+          <span class="profile-val"><strong>${myInvited}</strong> ${myInvited === 1 ? "friend" : "friends"}</span>
+        </div>
+        <div class="profile-row">
+          <span class="profile-label">FINGERPRINT</span>
+          <span class="profile-val">${escapeHtml(session.fingerprint)}</span>
+        </div>
       </div>
-      ${deviceCards}
+      <div class="profile-section-title">YOUR POSITION & POSSIBLE ADDRESS</div>
+      <div class="device-card">
+        ${
+          snap.my_location
+            ? `
+          <div class="device-card-grid">
+            <span>POS: ${snap.my_location.lat.toFixed(5)}, ${snap.my_location.lon.toFixed(5)}</span>
+            <span>ACC: ±${Math.round(snap.my_location.accuracy_m)}m (${snap.precision})</span>
+          </div>
+          <div class="profile-addr"><strong>POSSIBLE ADDRESS:</strong> ${escapeHtml(myAddr ?? "")}</div>
+        `
+            : `<div style="color:var(--fg-dim);font-size:11px;">Click <strong>GPS</strong> or <strong>SIM</strong> in the top bar to share your position.</div>`
+        }
+      </div>
     `;
-  }
-
-  private syncRadarData() {
-    if (!this.radar || !this.snapshot) return;
-    this.radar.rangeMeters = this.radarRange;
-    this.radar.inspectedUserId = this.inspectedRadarUserId;
-    this.radar.myLocation = this.snapshot.my_location;
-    this.radar.peers = this.snapshot.peers;
-    this.radar.locations = this.snapshot.locations;
   }
 
   private getClosestTelemetry(peer: PeerSummary) {
@@ -1056,35 +1156,13 @@ class DumpApp {
       this.render();
     });
 
-    this.root.querySelectorAll<HTMLElement>("[data-inspect-user]").forEach((el) => {
-      el.addEventListener("click", () => {
-        this.inspectedRadarUserId = el.dataset.inspectUser ?? null;
-        this.render();
-        this.syncRadarData();
-      });
-    });
-
-    this.root.querySelector("#btn-chat-from-radar")?.addEventListener("click", () => {
-      if (this.inspectedRadarUserId) {
-        this.selectedChannel = { kind: "peer", id: this.inspectedRadarUserId };
-        this.mobileTab = "chat";
-        this.render();
-      }
-    });
-
-    this.root.querySelector("#btn-clear-inspect")?.addEventListener("click", () => {
-      this.inspectedRadarUserId = null;
-      this.render();
-      this.syncRadarData();
-    });
-
     this.root.querySelector("#btn-chat-devs")?.addEventListener("click", () => {
       this.showChatDevices = !this.showChatDevices;
       this.render();
     });
 
-    this.root.querySelector("#btn-radar")?.addEventListener("click", () => {
-      this.showRadar = !this.showRadar;
+    this.root.querySelector("#btn-info")?.addEventListener("click", () => {
+      this.showProfile = !this.showProfile;
       this.render();
     });
 
@@ -1103,17 +1181,9 @@ class DumpApp {
       this.toggleSimLocation();
     });
 
-    this.root.querySelectorAll<HTMLElement>("[data-range]").forEach((el) => {
-      el.addEventListener("click", () => {
-        this.radarRange = Number(el.dataset.range) || 2000;
-        this.render();
-        this.syncRadarData();
-      });
-    });
-
     this.root.querySelectorAll<HTMLElement>("[data-mtab]").forEach((el) => {
       el.addEventListener("click", () => {
-        const t = el.dataset.mtab as "peers" | "chat" | "radar";
+        const t = el.dataset.mtab as "peers" | "chat" | "info";
         this.mobileTab = t;
         this.render();
       });
@@ -1208,7 +1278,7 @@ class DumpApp {
               "  /whois [@callsign]      Inspect peer devices, E2EE fingerprints & telemetry",
               "  /loc <live|fuzzy|ghost> Set location precision",
               "  /simloc [lat lon]       Send/toggle simulated live GPS movement for testing",
-              "  /radar                  Toggle radar pane",
+              "  /info                   Toggle profile info panel",
               "  /update                 Check for & install Dump updates",
               "  /theme <name>           Switch theme (phosphor, amber, cyan, mono)",
               "  /revoke <@callsign>     Permanently sever peer link",
@@ -1381,8 +1451,9 @@ class DumpApp {
           }
           break;
         }
+        case "info":
         case "radar": {
-          this.showRadar = !this.showRadar;
+          this.showProfile = !this.showProfile;
           break;
         }
         case "theme": {
@@ -1735,6 +1806,12 @@ function formatClock(ms: number): string {
   const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function formatDateShort(ms: number): string {
+  if (!ms || ms <= 0) return "—";
+  const d = new Date(ms);
+  return d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
 }
 
 function formatAge(ms: number): string {

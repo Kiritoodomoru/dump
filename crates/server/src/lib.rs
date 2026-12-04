@@ -203,6 +203,9 @@ mod tests {
         assert_eq!(alice.peers.len(), 1);
         assert_eq!(alice.peers[0].callsign, "kirito");
         assert_eq!(alice.peers[0].devices.len(), 2);
+        assert_eq!(alice.invited_by_callsign.as_deref(), Some("kirito"));
+        assert_eq!(alice.peers[0].invited_by_callsign, None);
+        assert_eq!(alice.peers[0].invited_count, 1);
 
         // 4. Verify Alice can encrypt a chat message to BOTH of Kirito's devices
         for dev in &alice.peers[0].devices {

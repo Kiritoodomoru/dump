@@ -145,6 +145,9 @@ export const dumpApi = {
   triggerAccountUpdate: (version: string) =>
     invoke<void>("trigger_account_update", { version }),
 
+  reverseGeocode: (lat: number, lon: number) =>
+    invoke<string>("reverse_geocode", { lat, lon }),
+
   onUpdateProgress: (cb: (ev: UpdateProgressEvent) => void): Promise<UnlistenFn> =>
     listen<UpdateProgressEvent>("dump://update-progress", (ev) => cb(ev.payload)),
 
