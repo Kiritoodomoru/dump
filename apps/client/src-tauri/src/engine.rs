@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
+use tauri_plugin_notification::NotificationExt;
 use tokio::sync::{mpsc, RwLock};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{info, warn};
@@ -1586,6 +1587,7 @@ impl ClientEngine {
             ServerWsMessage::ChatEnvelope { envelope, .. } => {
                 let mut notice: Option<(&'static str, String)> = None;
                 let mut changed = false;
+                let mut should_notify = false;
                 let decrypted_opt = {
                     let mut g = self.inner.write().await;
                     let Some(keys) = g.profile.as_ref().map(|p| p.keys.clone()) else {
@@ -1686,6 +1688,9 @@ impl ClientEngine {
                                                 if !list.iter().any(|m| m.msg_id == payload.msg_id) {
                                                     list.push(payload.clone());
                                                     let _ = self.store.save(p_mut);
+                                                    if payload.sender_user_id != my_user_id {
+                                                        should_notify = true;
+                                                    }
                                                 }
                                             }
                                             Some(payload)
@@ -1710,6 +1715,11 @@ impl ClientEngine {
                         .emit("dump://system", serde_json::json!({ "kind": kind, "text": text }));
                 }
                 if let Some(chat) = decrypted_opt {
+                    if should_notify {
+                        let title = format!("@{} ({})", chat.sender_callsign, chat.sender_device_label);
+                        let body = format_notification_body(&chat.body, chat.image_data_url.is_some());
+                        self.send_chat_notification(&title, &body);
+                    }
                     let _ = self.app.emit("dump://chat", chat);
                     self.emit_snapshot().await;
                 } else if changed {
@@ -1721,11 +1731,17 @@ impl ClientEngine {
             } => {
                 let mut notice: Option<(&'static str, String)> = None;
                 let mut changed = false;
+                let mut should_notify = false;
+                let mut group_name = String::from("group");
                 let decrypted_opt = {
                     let mut g = self.inner.write().await;
                     let Some(keys) = g.profile.as_ref().map(|p| p.keys.clone()) else {
                         return;
                     };
+                    let my_user_id = g.profile.as_ref().unwrap().user_id;
+                    if let Some(grp) = g.groups.iter().find(|grp| grp.group_id == group_id) {
+                        group_name = grp.name.clone();
+                    }
                     let now_ms = Utc::now().timestamp_millis();
                     match keys.decrypt(&envelope, CONTEXT_CHAT) {
                         Ok(bytes) => match serde_json::from_slice::<GroupChatPayload>(&bytes) {
@@ -1780,6 +1796,9 @@ impl ClientEngine {
                                             if !list.iter().any(|m| m.msg_id == payload.msg_id) {
                                                 list.push(payload.clone());
                                                 let _ = self.store.save(p_mut);
+                                                if payload.sender_user_id != my_user_id {
+                                                    should_notify = true;
+                                                }
                                             }
                                         }
                                         Some(payload)
@@ -1803,6 +1822,11 @@ impl ClientEngine {
                         .emit("dump://system", serde_json::json!({ "kind": kind, "text": text }));
                 }
                 if let Some(chat) = decrypted_opt {
+                    if should_notify {
+                        let title = format!("@{} in #{}", chat.sender_callsign, group_name);
+                        let body = format_notification_body(&chat.body, chat.image_data_url.is_some());
+                        self.send_chat_notification(&title, &body);
+                    }
                     let _ = self.app.emit("dump://group-chat", chat);
                     self.emit_snapshot().await;
                 } else if changed {
@@ -1959,6 +1983,44 @@ impl ClientEngine {
                 );
             }
         }
+    }
+
+    fn send_chat_notification(&self, title: &str, body: &str) {
+        if body.is_empty() {
+            return;
+        }
+        if let Err(err) = self
+            .app
+            .notification()
+            .builder()
+            .title(title)
+            .body(body)
+            .show()
+        {
+            warn!("Failed to show chat notification: {}", err);
+        }
+    }
+}
+
+fn format_notification_body(body: &str, has_image: bool) -> String {
+    let trimmed = body.trim();
+    let text = if trimmed.is_empty() && has_image {
+        "[Image]".to_string()
+    } else if !trimmed.is_empty() && has_image {
+        format!("[Image] {}", trimmed)
+    } else {
+        trimmed.to_string()
+    };
+    truncate_chars(&text, 180)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}…", collected)
+    } else {
+        collected
     }
 }
 
@@ -2198,5 +2260,16 @@ mod tests {
         let json = serde_json::to_string(&ctrl).unwrap();
         let back: ChatControl = serde_json::from_str(&json).unwrap();
         assert_eq!(ctrl, back);
+    }
+
+    #[test]
+    fn format_notification_body_handles_text_images_and_truncation() {
+        assert_eq!(format_notification_body("  hello world  ", false), "hello world");
+        assert_eq!(format_notification_body("", true), "[Image]");
+        assert_eq!(format_notification_body("look at this", true), "[Image] look at this");
+        let long = "a".repeat(200);
+        let formatted = format_notification_body(&long, false);
+        assert_eq!(formatted.chars().count(), 181);
+        assert!(formatted.ends_with('…'));
     }
 }

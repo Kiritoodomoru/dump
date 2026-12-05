@@ -1,5 +1,6 @@
 import "maplibre-gl/dist/maplibre-gl.css";
 import "./style.css";
+import { isPermissionGranted, requestPermission } from "@tauri-apps/plugin-notification";
 import { dumpApi } from "./api";
 import { MapView, defaultColorFor, validHex, type MapPerson, type MapPingInput } from "./map";
 import type {
@@ -52,12 +53,14 @@ class DumpApp {
   private historyIdx = -1;
   private gpsWatchId: number | null = null;
   private desktopGpsTimerId: number | null = null;
+  private androidGpsActive = false;
   private simTimerId: number | null = null;
   private simCoords: { lat: number; lon: number } | null = null;
   private simRestoredOnBoot = false;
 
   private availableUpdate: UpdateAvailableInfo | null = null;
   private updateDismissed = false;
+  private dismissedUpdateVersion: string | null = null;
   private updateInProgress = false;
   private updateStatusText = "";
 
@@ -78,9 +81,21 @@ class DumpApp {
     this.root = root;
   }
 
+  private async ensureNotificationPermission() {
+    try {
+      const granted = await isPermissionGranted();
+      if (!granted) {
+        await requestPermission();
+      }
+    } catch {
+      // Ignore when running outside Tauri runtime.
+    }
+  }
+
   public async init() {
     const ver = await dumpApi.getAppVersion().catch(() => "1.5.0");
     this.pushLog("info", `DUMP v${ver} initialized. Type /help for terminal commands.`);
+    void this.ensureNotificationPermission();
     await dumpApi.onState((snap) => {
       this.applySnapshot(snap);
     });
@@ -535,7 +550,8 @@ class DumpApp {
       !this.contextMenu &&
       !this.lightboxSrc &&
       !this.showGroupCreate &&
-      !this.buildUpdateBannerHtml()
+      !this.buildUpdateBannerHtml() &&
+      !this.root.querySelector(".update-banner")
     ) {
       const wsPill = this.root.querySelector(".topbar-left .pill:nth-child(3)");
       if (wsPill) {
@@ -853,7 +869,21 @@ class DumpApp {
   }
 
   private isGpsActive(): boolean {
-    return this.gpsWatchId !== null || this.desktopGpsTimerId !== null;
+    return this.gpsWatchId !== null || this.desktopGpsTimerId !== null || this.androidGpsActive;
+  }
+
+  private getAndroidLocationBridge(): {
+    startLocationUpdates(): void;
+    stopLocationUpdates(): void;
+  } | undefined {
+    return (
+      window as unknown as {
+        DumpAndroidLocation?: {
+          startLocationUpdates(): void;
+          stopLocationUpdates(): void;
+        };
+      }
+    ).DumpAndroidLocation;
   }
 
   private isDesktopPlatform(): boolean {
@@ -2081,6 +2111,10 @@ class DumpApp {
         window.clearInterval(this.desktopGpsTimerId);
         this.desktopGpsTimerId = null;
       }
+      if (this.androidGpsActive) {
+        this.getAndroidLocationBridge()?.stopLocationUpdates();
+        this.androidGpsActive = false;
+      }
       this.pushLog("info", "Live GPS watcher stopped.");
       this.mapView?.notify("LIVE GPS STOPPED");
       this.render();
@@ -2146,6 +2180,58 @@ class DumpApp {
         void pollDesktopGps();
       }, 5000);
       void pollDesktopGps();
+      this.render();
+      return;
+    }
+
+    // On Android, use native LocationManager bridge exposed by MainActivity
+    const androidLoc = this.getAndroidLocationBridge();
+    if (androidLoc) {
+      let announced = false;
+      const win = window as unknown as {
+        __dumpAndroidLocation?: (fix: {
+          lat: number;
+          lon: number;
+          accuracy: number;
+          heading: number | null;
+          speed: number | null;
+          provider: string;
+        }) => void;
+        __dumpAndroidLocationError?: (msg: string) => void;
+      };
+      win.__dumpAndroidLocation = (fix) => {
+        if (!this.androidGpsActive) return;
+        if (typeof fix.lat !== "number" || typeof fix.lon !== "number") return;
+        void dumpApi.publishLocation(
+          fix.lat,
+          fix.lon,
+          typeof fix.accuracy === "number" && Number.isFinite(fix.accuracy) ? fix.accuracy : 20,
+          typeof fix.heading === "number" && Number.isFinite(fix.heading) ? fix.heading : null,
+          typeof fix.speed === "number" && Number.isFinite(fix.speed) ? fix.speed : null,
+          false
+        );
+        if (!announced) {
+          announced = true;
+          const acc = Math.round(fix.accuracy ?? 20);
+          this.pushLog(
+            "ok",
+            `Android native GPS active (${fix.lat.toFixed(5)}, ${fix.lon.toFixed(5)}, ±${acc}m, ${fix.provider}).`
+          );
+          this.mapView?.notify(`REAL GPS LOCKED (±${acc}m)`);
+          this.render();
+        }
+      };
+      win.__dumpAndroidLocationError = (msg) => {
+        this.androidGpsActive = false;
+        this.pushLog("err", `Android GPS error: ${msg}`);
+        this.mapView?.notify(`GPS ERROR: ${msg}`);
+        this.render();
+      };
+
+      this.androidGpsActive = true;
+      this.pushLog("info", "Starting native Android GPS...");
+      this.mapView?.notify("ACQUIRING REAL GPS...");
+      androidLoc.startLocationUpdates();
       this.render();
       return;
     }
@@ -2297,6 +2383,10 @@ class DumpApp {
       window.clearInterval(this.desktopGpsTimerId);
       this.desktopGpsTimerId = null;
     }
+    if (this.androidGpsActive) {
+      this.getAndroidLocationBridge()?.stopLocationUpdates();
+      this.androidGpsActive = false;
+    }
     if (this.simTimerId !== null) {
       window.clearInterval(this.simTimerId);
       this.simTimerId = null;
@@ -2333,6 +2423,8 @@ class DumpApp {
     });
     this.root.querySelector("#btn-update-later")?.addEventListener("click", () => {
       this.updateDismissed = true;
+      this.dismissedUpdateVersion = this.availableUpdate?.version ?? null;
+      this.root.querySelectorAll(".update-banner").forEach((el) => el.remove());
       this.render();
     });
   }
@@ -2341,12 +2433,22 @@ class DumpApp {
     try {
       const info = await dumpApi.checkForUpdate();
       if (info) {
+        const isSameDismissed =
+          silent &&
+          this.updateDismissed &&
+          this.dismissedUpdateVersion === info.version;
         this.availableUpdate = info;
-        this.updateDismissed = false;
+        if (!isSameDismissed) {
+          this.updateDismissed = false;
+        }
         this.render();
-      } else if (!silent) {
-        const cur = await dumpApi.getAppVersion().catch(() => "0.1.0");
-        this.pushLog("ok", `Already on the latest version (v${cur}).`);
+      } else {
+        this.availableUpdate = null;
+        this.updateDismissed = false;
+        if (!silent) {
+          const cur = await dumpApi.getAppVersion().catch(() => "0.1.0");
+          this.pushLog("ok", `Already on the latest version (v${cur}).`);
+        }
         this.render();
       }
     } catch (err) {

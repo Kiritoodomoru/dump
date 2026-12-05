@@ -700,11 +700,24 @@ pub async fn get_update_file(
         return (StatusCode::BAD_REQUEST, "Invalid update filename").into_response();
     }
 
-    let path = state.updates_dir.join(&filename);
-    let file = match tokio::fs::File::open(&path).await {
+    let primary = state.updates_dir.join(&filename);
+    let fallback = state.updates_dir.join("files").join(&filename);
+    let file = match tokio::fs::File::open(&primary).await {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return (StatusCode::NOT_FOUND, "Update artifact not found").into_response();
+            match tokio::fs::File::open(&fallback).await {
+                Ok(f) => f,
+                Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => {
+                    return (StatusCode::NOT_FOUND, "Update artifact not found").into_response();
+                }
+                Err(_) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Failed to open update artifact",
+                    )
+                        .into_response();
+                }
+            }
         }
         Err(_) => {
             return (

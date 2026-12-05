@@ -1,7 +1,7 @@
 {
   "name": "dump-client-ui",
   "private": true,
-  "version": "1.7.0",
+  "version": "1.7.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",
+    "@tauri-apps/plugin-notification": "^2.8.1",
     "maplibre-gl": "^4.7.1"
   },
   "devDependencies": {
