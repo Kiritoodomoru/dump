@@ -109,7 +109,17 @@ export interface PingEvent {
   lon: number;
   color: string | null;
   simulated?: boolean;
+  active?: boolean;
   ts_ms: number;
+}
+
+export interface DeviceLocationFix {
+  lat: number;
+  lon: number;
+  accuracy_m: number;
+  heading_deg: number | null;
+  speed_mps: number | null;
+  provider: string;
 }
 
 export interface SessionSummary {
@@ -136,6 +146,7 @@ export interface ClientSnapshot {
   group_messages: Record<string, GroupChatPayload[]>;
   chat_timers?: Record<string, number>;
   my_color?: string | null;
+  my_ping_active?: boolean;
   locations: Record<string, LiveDeviceTelemetry>;
   my_location: MyLocation | null;
 }

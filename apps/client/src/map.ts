@@ -29,6 +29,7 @@ export interface MapPingInput {
   userId?: string;
   isMe?: boolean;
   simulated?: boolean;
+  active: boolean;
 }
 
 // ---------- colour helpers ----------
@@ -491,6 +492,10 @@ export class MapView {
   private map: maplibregl.Map | null = null;
   private resizeObs: ResizeObserver | null = null;
   private markers = new Map<string, Pin>();
+  private activePings = new Map<
+    string,
+    { marker: maplibregl.Marker; el: HTMLElement; isMe: boolean; label: string }
+  >();
   private people: MapPerson[] = [];
   private focusedKey: string | null = null;
   private fitted = false;
@@ -498,10 +503,10 @@ export class MapView {
   private pickingSim = false;
   private lastW = 0;
   private lastH = 0;
-  private pingCooldownUntil = 0;
   private colorTimer: number | null = null;
   private statusTimer: number | null = null;
   private pingToastTimer: number | null = null;
+  private pingToastKey: string | null = null;
   private lastErrorAt = 0;
   private lastPingTarget: { lat: number; lon: number } | null = null;
 
@@ -607,12 +612,15 @@ export class MapView {
     });
 
     this.picker.addEventListener("input", () => {
-      this.hexInput.value = this.picker.value;
+      const hex = this.picker.value;
+      this.hexInput.value = hex;
+      // Update own pin and active ping wave colour immediately with zero lag
+      this.applyLiveColor("me", hex);
       if (this.colorTimer !== null) window.clearTimeout(this.colorTimer);
       this.colorTimer = window.setTimeout(() => {
         this.colorTimer = null;
-        this.onColor?.(this.picker.value);
-      }, 280);
+        this.onColor?.(hex);
+      }, 220);
     });
 
     const commitHex = () => {
@@ -620,6 +628,7 @@ export class MapView {
       if (hex) {
         this.picker.value = hex;
         this.hexInput.value = hex;
+        this.applyLiveColor("me", hex);
         this.onColor?.(hex);
       } else {
         this.showStatus("INVALID HEXCODE — USE FORMAT LIKE #39FF88");
@@ -775,14 +784,64 @@ export class MapView {
     this.picker.value = hex;
     if (document.activeElement !== this.hexInput) this.hexInput.value = hex;
     this.autoBtn.classList.toggle("active", !custom);
+    this.applyLiveColor("me", hex);
   }
 
-  update(people: MapPerson[], myColor: string, customColor: boolean) {
+  private applyLiveColor(key: string, hex: string) {
+    const pin = this.markers.get(key);
+    if (pin) pin.el.style.setProperty("--c", hex);
+    const ping = this.activePings.get(key);
+    if (ping) ping.el.style.setProperty("--c", hex);
+  }
+
+  setPingButtonActive(active: boolean) {
+    this.pingBtn.classList.toggle("active", active);
+    this.pingBtn.textContent = active ? "◉ PING ON" : "◉ PING";
+    this.pingBtn.title = active
+      ? "Click to turn OFF your map ping"
+      : "Flash your position on every friend's map";
+  }
+
+  update(people: MapPerson[], myColor: string, customColor: boolean, myPingActive: boolean) {
     this.people = people;
     this.setMyColor(myColor, customColor);
+    this.setPingButtonActive(myPingActive);
     this.syncMarkers();
+    this.syncActivePings(myPingActive);
     this.refreshPinCard();
     this.maybeFit();
+  }
+
+  private syncActivePings(myPingActive: boolean) {
+    const me = this.people.find((p) => p.isMe);
+    if (myPingActive && me) {
+      this.setPingState({
+        lat: me.lat,
+        lon: me.lon,
+        color: me.color,
+        label: me.label,
+        userId: me.userId,
+        isMe: true,
+        simulated: me.simulated,
+        active: true,
+      });
+    } else if (!myPingActive && this.activePings.has("me")) {
+      this.removePingByKey("me");
+    }
+
+    // Keep every active friend ping synced with their latest colour & coordinates immediately
+    for (const p of this.people) {
+      if (p.isMe) continue;
+      const existing = this.activePings.get(p.userId);
+      if (existing) {
+        existing.marker.setLngLat([p.lon, p.lat]);
+        existing.el.style.setProperty("--c", p.color);
+        if (this.pingToastKey === p.userId) {
+          this.pingToastEl.style.setProperty("--c", p.color);
+          this.lastPingTarget = { lat: p.lat, lon: p.lon };
+        }
+      }
+    }
   }
 
   private syncMarkers() {
@@ -952,32 +1011,60 @@ export class MapView {
   }
 
   private triggerPing() {
-    const now = Date.now();
-    if (now < this.pingCooldownUntil) return;
-    this.pingCooldownUntil = now + 3000;
-    this.pingBtn.classList.add("cooling");
-    window.setTimeout(() => this.pingBtn.classList.remove("cooling"), 3000);
     this.onPing?.();
   }
 
-  /** Flashes pulsing rings + core beacon at a position, in the sender's colour. */
-  showPing(p: MapPingInput) {
+  private removePingByKey(key: string) {
+    const existing = this.activePings.get(key);
+    if (existing) {
+      existing.marker.remove();
+      this.activePings.delete(key);
+    }
+    if (this.pingToastKey === key) {
+      this.pingToastKey = null;
+      this.pingToastEl.classList.add("hidden");
+      if (this.pingToastTimer !== null) {
+        window.clearTimeout(this.pingToastTimer);
+        this.pingToastTimer = null;
+      }
+    }
+  }
+
+  /** Toggles or updates a pure graphical pulsing wave at a position in the sender's colour. */
+  setPingState(p: MapPingInput) {
     const map = this.map;
     if (!map) return;
-    const el = document.createElement("div");
-    el.className = "map-ping";
-    el.style.setProperty("--c", p.color);
-    const tagLabel = p.simulated ? `PING ${p.label} [SIM]` : `PING ${p.label}`;
-    el.innerHTML =
-      '<span class="ring"></span><span class="ring r2"></span><span class="ring r3"></span><span class="beacon"></span><span class="tag"></span>';
-    (el.querySelector(".tag") as HTMLElement).textContent = tagLabel;
-    const marker = new maplibregl.Marker({ element: el, anchor: "center" })
-      .setLngLat([p.lon, p.lat])
-      .addTo(map);
-    window.setTimeout(() => marker.remove(), 9000);
+    const key = p.isMe ? "me" : p.userId ?? p.label;
 
-    if (!p.isMe) {
+    if (!p.active) {
+      this.removePingByKey(key);
+      if (p.isMe) this.setPingButtonActive(false);
+      return;
+    }
+
+    const existing = this.activePings.get(key);
+    if (existing) {
+      existing.marker.setLngLat([p.lon, p.lat]);
+      existing.el.style.setProperty("--c", p.color);
+      existing.label = p.label;
+    } else {
+      const el = document.createElement("div");
+      el.className = "map-ping";
+      el.style.setProperty("--c", p.color);
+      // Pure graphical wave only (no "PING YOU" text label)
+      el.innerHTML =
+        '<span class="ring"></span><span class="ring r2"></span><span class="ring r3"></span><span class="beacon"></span>';
+      const marker = new maplibregl.Marker({ element: el, anchor: "center" })
+        .setLngLat([p.lon, p.lat])
+        .addTo(map);
+      this.activePings.set(key, { marker, el, isMe: Boolean(p.isMe), label: p.label });
+    }
+
+    if (p.isMe) {
+      this.setPingButtonActive(true);
+    } else {
       this.lastPingTarget = { lat: p.lat, lon: p.lon };
+      this.pingToastKey = key;
       this.pingToastEl.style.setProperty("--c", p.color);
       this.pingToastEl.textContent = `◉ ${p.label}${p.simulated ? " [SIM]" : ""} PINGED — CLICK TO LOCATE`;
       this.pingToastEl.classList.remove("hidden");

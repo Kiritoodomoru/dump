@@ -7,6 +7,18 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MyLocation {
+    pub lat: f64,
+    pub lon: f64,
+    pub accuracy_m: f32,
+    pub heading_deg: Option<f32>,
+    pub speed_mps: Option<f32>,
+    pub ts_ms: i64,
+    #[serde(default)]
+    pub simulated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredProfile {
     pub server_url: String,
     pub user_id: Uuid,
@@ -25,6 +37,8 @@ pub struct StoredProfile {
     pub chat_timers: HashMap<Uuid, u64>,
     #[serde(default)]
     pub my_color: Option<String>,
+    #[serde(default)]
+    pub last_location: Option<MyLocation>,
 }
 
 pub struct ProfileStore {

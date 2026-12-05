@@ -301,6 +301,10 @@ pub struct EncryptedEnvelope {
     pub ciphertext: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum ChatControl {
@@ -308,7 +312,7 @@ pub enum ChatControl {
     SetTimer {
         ttl_secs: Option<u64>,
     },
-    /// Flashes the sender's position on every friend's live map.
+    /// Flashes (or stops flashing) the sender's position on every friend's live map.
     Ping {
         lat: f64,
         lon: f64,
@@ -316,6 +320,8 @@ pub enum ChatControl {
         color: Option<String>,
         #[serde(default)]
         simulated: bool,
+        #[serde(default = "default_true")]
+        active: bool,
     },
 }
 

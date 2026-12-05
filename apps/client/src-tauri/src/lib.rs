@@ -1,4 +1,5 @@
 mod engine;
+mod location;
 mod storage;
 mod updater;
 
@@ -225,8 +226,18 @@ async fn reverse_geocode(
 }
 
 #[tauri::command]
-async fn send_ping(engine: State<'_, Arc<ClientEngine>>) -> Result<engine::PingEvent, String> {
-    engine.send_ping().await
+async fn send_ping(
+    engine: State<'_, Arc<ClientEngine>>,
+    active: Option<bool>,
+) -> Result<engine::PingEvent, String> {
+    engine.send_ping(active).await
+}
+
+#[tauri::command]
+async fn get_device_location(
+    engine: State<'_, Arc<ClientEngine>>,
+) -> Result<location::DeviceLocationFix, String> {
+    engine.get_device_location().await
 }
 
 #[tauri::command]
@@ -286,6 +297,7 @@ pub fn run() {
             trigger_account_update,
             reverse_geocode,
             send_ping,
+            get_device_location,
             set_my_color,
         ])
         .run(tauri::generate_context!())

@@ -5,6 +5,7 @@ import type {
   ClientSnapshot,
   CodeType,
   CreateCodeResponse,
+  DeviceLocationFix,
   GroupChatPayload,
   GroupSummary,
   LiveDeviceTelemetry,
@@ -151,7 +152,10 @@ export const dumpApi = {
   reverseGeocode: (lat: number, lon: number) =>
     invoke<string>("reverse_geocode", { lat, lon }),
 
-  sendPing: () => invoke<PingEvent>("send_ping"),
+  sendPing: (active?: boolean) =>
+    invoke<PingEvent>("send_ping", { active: active ?? null }),
+
+  getDeviceLocation: () => invoke<DeviceLocationFix>("get_device_location"),
 
   setMyColor: (color: string) => invoke<void>("set_my_color", { color }),
 

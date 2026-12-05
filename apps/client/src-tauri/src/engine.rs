@@ -1,3 +1,5 @@
+use crate::location::{resolve_device_location, DeviceLocationFix};
+pub use crate::storage::MyLocation;
 use crate::storage::{ProfileStore, StoredProfile};
 use chrono::Utc;
 use dump_crypto::{safety_fingerprint, DeviceKeyBundle, CONTEXT_CHAT, CONTEXT_LOCATION};
@@ -23,16 +25,8 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MyLocation {
-    pub lat: f64,
-    pub lon: f64,
-    pub accuracy_m: f32,
-    pub heading_deg: Option<f32>,
-    pub speed_mps: Option<f32>,
-    pub ts_ms: i64,
-    #[serde(default)]
-    pub simulated: bool,
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +63,8 @@ pub struct PingEvent {
     pub color: Option<String>,
     #[serde(default)]
     pub simulated: bool,
+    #[serde(default = "default_true")]
+    pub active: bool,
     pub ts_ms: i64,
 }
 
@@ -103,6 +99,8 @@ pub struct ClientSnapshot {
     pub chat_timers: HashMap<Uuid, u64>,
     #[serde(default)]
     pub my_color: Option<String>,
+    #[serde(default)]
+    pub my_ping_active: bool,
     pub locations: HashMap<Uuid, LiveDeviceTelemetry>,
     pub my_location: Option<MyLocation>,
 }
@@ -134,6 +132,7 @@ struct InnerState {
     own_devices: Vec<DeviceInfo>,
     locations: HashMap<Uuid, LiveDeviceTelemetry>,
     my_location: Option<MyLocation>,
+    my_ping_active: bool,
     invited_by_callsign: Option<String>,
     invited_count: u64,
     joined_at_ms: i64,
@@ -158,6 +157,7 @@ impl ClientEngine {
                 let _ = store.save(p);
             }
         }
+        let restored_loc = loaded.as_ref().and_then(|p| p.last_location.clone());
         let engine = Arc::new(Self {
             app,
             store,
@@ -168,7 +168,8 @@ impl ClientEngine {
                 groups: Vec::new(),
                 own_devices: Vec::new(),
                 locations: HashMap::new(),
-                my_location: None,
+                my_location: restored_loc,
+                my_ping_active: false,
                 invited_by_callsign: None,
                 invited_count: 0,
                 joined_at_ms: 0,
@@ -259,6 +260,7 @@ impl ClientEngine {
             group_messages,
             chat_timers,
             my_color: guard.profile.as_ref().and_then(|p| p.my_color.clone()),
+            my_ping_active: guard.my_ping_active,
             locations: guard.locations.clone(),
             my_location: guard.my_location.clone(),
         }
@@ -348,6 +350,7 @@ impl ClientEngine {
             group_messages: HashMap::new(),
             chat_timers: HashMap::new(),
             my_color: None,
+            last_location: None,
         };
         self.store.save(&profile)?;
 
@@ -384,6 +387,7 @@ impl ClientEngine {
         guard.own_devices.clear();
         guard.locations.clear();
         guard.my_location = None;
+        guard.my_ping_active = false;
         guard.invited_by_callsign = None;
         guard.invited_count = 0;
         guard.joined_at_ms = 0;
@@ -857,9 +861,13 @@ impl ClientEngine {
             simulated,
         };
 
-        let (ws_msg_opt, ws_tx) = {
+        let (ws_msg_opt, ws_tx, ping_active) = {
             let mut guard = self.inner.write().await;
             guard.my_location = Some(my_loc.clone());
+            if let Some(p_mut) = guard.profile.as_mut() {
+                p_mut.last_location = Some(my_loc.clone());
+                let _ = self.store.save(p_mut);
+            }
 
             // Recompute relative distances/bearings for all known peer devices
             for telem in guard.locations.values_mut() {
@@ -871,7 +879,11 @@ impl ClientEngine {
             };
 
             if profile.precision == LocationPrecision::Ghost {
-                (Some(ClientWsMessage::ClearLocation), guard.ws_tx.clone())
+                (
+                    Some(ClientWsMessage::ClearLocation),
+                    guard.ws_tx.clone(),
+                    guard.my_ping_active,
+                )
             } else {
                 let mut envelopes = Vec::new();
                 for peer in &guard.peers {
@@ -965,6 +977,7 @@ impl ClientEngine {
                         Some(ClientWsMessage::SendLocation { envelopes })
                     },
                     guard.ws_tx.clone(),
+                    guard.my_ping_active,
                 )
             }
         };
@@ -973,6 +986,9 @@ impl ClientEngine {
             let _ = tx.send(msg);
         }
         self.emit_snapshot().await;
+        if ping_active {
+            let _ = self.send_ping(Some(true)).await;
+        }
         Ok(my_loc)
     }
 
@@ -1079,7 +1095,7 @@ impl ClientEngine {
             )
         };
 
-        let my_loc = {
+        let (my_loc, ping_active) = {
             let mut guard = self.inner.write().await;
             let p = guard
                 .profile
@@ -1087,10 +1103,11 @@ impl ClientEngine {
                 .ok_or_else(|| "Not logged in".to_string())?;
             p.my_color = new_color;
             let _ = self.store.save(p);
-            guard.my_location.clone()
+            (guard.my_location.clone(), guard.my_ping_active)
         };
 
         // Re-publish immediately so friends see the new colour without waiting for the next GPS tick.
+        // (publish_location also updates the active ping colour when ping_active is true.)
         if let Some(l) = my_loc {
             let _ = self
                 .publish_location(
@@ -1104,14 +1121,22 @@ impl ClientEngine {
                 .await;
         } else {
             self.emit_snapshot().await;
+            if ping_active {
+                let _ = self.send_ping(Some(true)).await;
+            }
         }
         Ok(())
     }
 
-    pub async fn send_ping(&self) -> Result<PingEvent, String> {
+    pub async fn get_device_location(&self) -> Result<DeviceLocationFix, String> {
+        resolve_device_location(&self.http).await
+    }
+
+    pub async fn send_ping(&self, active_override: Option<bool>) -> Result<PingEvent, String> {
         let now = Utc::now().timestamp_millis();
-        let (profile, peers, own_devices, my_loc, ws_tx) = {
+        let (profile, peers, own_devices, my_loc, ws_tx, target_active) = {
             let g = self.inner.read().await;
+            let next_active = active_override.unwrap_or(!g.my_ping_active);
             (
                 g.profile
                     .clone()
@@ -1120,119 +1145,147 @@ impl ClientEngine {
                 g.own_devices.clone(),
                 g.my_location.clone(),
                 g.ws_tx.clone(),
+                next_active,
             )
         };
 
-        let my_loc = my_loc
-            .ok_or_else(|| "No location fix yet. Turn on GPS or SIM first.".to_string())?;
-        if profile.precision == LocationPrecision::Ghost {
-            return Err("You are in GHOST mode. Use /loc live or /loc fuzzy to ping.".into());
-        }
         let color = sanitize_hex_color(profile.my_color.clone());
+        let (lat_base, lon_base, simulated) = if target_active {
+            let loc = my_loc
+                .ok_or_else(|| "No location fix yet. Turn on GPS or SIM first.".to_string())?;
+            if profile.precision == LocationPrecision::Ghost {
+                return Err("You are in GHOST mode. Use /loc live or /loc fuzzy to ping.".into());
+            }
+            (loc.lat, loc.lon, loc.simulated)
+        } else if let Some(loc) = my_loc {
+            (loc.lat, loc.lon, loc.simulated)
+        } else {
+            (0.0, 0.0, false)
+        };
+
+        {
+            let mut g = self.inner.write().await;
+            g.my_ping_active = target_active;
+        }
+        self.emit_snapshot().await;
 
         if peers.is_empty() {
             return Ok(PingEvent {
                 user_id: profile.user_id,
                 callsign: profile.callsign.clone(),
                 device_label: profile.device_label.clone(),
-                lat: my_loc.lat,
-                lon: my_loc.lon,
+                lat: lat_base,
+                lon: lon_base,
                 color,
-                simulated: my_loc.simulated,
+                simulated,
+                active: target_active,
                 ts_ms: now,
             });
         }
-        let ws_tx = ws_tx.ok_or_else(|| "Relay is disconnected; ping not sent.".to_string())?;
 
-        let mut own_synced = false;
-        let mut sent_any = false;
-        for peer in &peers {
-            let mode = effective_precision(profile.precision, peer.share_mode_from_me);
-            if mode == LocationPrecision::Ghost {
-                continue;
-            }
-            let (lat, lon) = if mode == LocationPrecision::Fuzzy {
-                fuzz_coordinates(my_loc.lat, my_loc.lon)
-            } else {
-                (my_loc.lat, my_loc.lon)
-            };
+        if let Some(ws_tx) = ws_tx {
+            let mut own_synced = false;
+            let mut sent_any = false;
+            for peer in &peers {
+                let mode = effective_precision(profile.precision, peer.share_mode_from_me);
+                if target_active && mode == LocationPrecision::Ghost {
+                    continue;
+                }
+                let (lat, lon) = if target_active && mode == LocationPrecision::Fuzzy {
+                    fuzz_coordinates(lat_base, lon_base)
+                } else {
+                    (lat_base, lon_base)
+                };
 
-            let msg_id = Uuid::now_v7();
-            let make_payload = |plat: f64, plon: f64| ChatPayload {
-                msg_id,
-                conversation_peer_id: peer.user_id,
-                sender_user_id: profile.user_id,
-                sender_device_id: profile.device_id,
-                sender_callsign: profile.callsign.clone(),
-                sender_device_label: profile.device_label.clone(),
-                body: String::new(),
-                sent_at_ms: now,
-                image_data_url: None,
-                expires_at_ms: None,
-                control: Some(ChatControl::Ping {
-                    lat: plat,
-                    lon: plon,
-                    color: color.clone(),
-                    simulated: my_loc.simulated,
-                }),
-            };
+                let msg_id = Uuid::now_v7();
+                let make_payload = |plat: f64, plon: f64| ChatPayload {
+                    msg_id,
+                    conversation_peer_id: peer.user_id,
+                    sender_user_id: profile.user_id,
+                    sender_device_id: profile.device_id,
+                    sender_callsign: profile.callsign.clone(),
+                    sender_device_label: profile.device_label.clone(),
+                    body: String::new(),
+                    sent_at_ms: now,
+                    image_data_url: None,
+                    expires_at_ms: None,
+                    control: Some(ChatControl::Ping {
+                        lat: plat,
+                        lon: plon,
+                        color: color.clone(),
+                        simulated,
+                        active: target_active,
+                    }),
+                };
 
-            let mut envelopes = Vec::new();
-            if let Ok(plain) = serde_json::to_vec(&make_payload(lat, lon)) {
-                for dev in &peer.devices {
-                    if let Ok(env) = profile.keys.encrypt_for(
-                        dev.device_id,
-                        &dev.x25519_pubkey,
-                        CONTEXT_CHAT,
-                        &plain,
-                    ) {
-                        envelopes.push(env);
+                let mut envelopes = Vec::new();
+                if let Ok(plain) = serde_json::to_vec(&make_payload(lat, lon)) {
+                    for dev in &peer.devices {
+                        if let Ok(env) = profile.keys.encrypt_for(
+                            dev.device_id,
+                            &dev.x25519_pubkey,
+                            CONTEXT_CHAT,
+                            &plain,
+                        ) {
+                            envelopes.push(env);
+                        }
                     }
                 }
-            }
 
-            // Own other devices get one exact-position copy, piggybacked on the first message.
-            if !own_synced {
-                own_synced = true;
-                if let Ok(plain) = serde_json::to_vec(&make_payload(my_loc.lat, my_loc.lon)) {
-                    for my_dev in &own_devices {
-                        if my_dev.device_id != profile.device_id {
-                            if let Ok(env) = profile.keys.encrypt_for(
-                                my_dev.device_id,
-                                &my_dev.x25519_pubkey,
-                                CONTEXT_CHAT,
-                                &plain,
-                            ) {
-                                envelopes.push(env);
+                // Own other devices get one exact-position copy, piggybacked on the first message.
+                if !own_synced {
+                    own_synced = true;
+                    if let Ok(plain) = serde_json::to_vec(&make_payload(lat_base, lon_base)) {
+                        for my_dev in &own_devices {
+                            if my_dev.device_id != profile.device_id {
+                                if let Ok(env) = profile.keys.encrypt_for(
+                                    my_dev.device_id,
+                                    &my_dev.x25519_pubkey,
+                                    CONTEXT_CHAT,
+                                    &plain,
+                                ) {
+                                    envelopes.push(env);
+                                }
                             }
                         }
                     }
                 }
+
+                if envelopes.is_empty() {
+                    continue;
+                }
+                let _ = ws_tx.send(ClientWsMessage::SendChat {
+                    msg_id,
+                    recipient_user_id: peer.user_id,
+                    envelopes,
+                });
+                sent_any = true;
             }
 
-            if envelopes.is_empty() {
-                continue;
+            if target_active && !sent_any {
+                let mut g = self.inner.write().await;
+                g.my_ping_active = false;
+                drop(g);
+                self.emit_snapshot().await;
+                return Err("Ping not sent: you are hidden (ghost) from every friend.".into());
             }
-            let _ = ws_tx.send(ClientWsMessage::SendChat {
-                msg_id,
-                recipient_user_id: peer.user_id,
-                envelopes,
-            });
-            sent_any = true;
-        }
-
-        if !sent_any {
-            return Err("Ping not sent: you are hidden (ghost) from every friend.".into());
+        } else if target_active {
+            let mut g = self.inner.write().await;
+            g.my_ping_active = false;
+            drop(g);
+            self.emit_snapshot().await;
+            return Err("Relay is disconnected; ping not sent.".into());
         }
 
         Ok(PingEvent {
             user_id: profile.user_id,
             callsign: profile.callsign.clone(),
             device_label: profile.device_label.clone(),
-            lat: my_loc.lat,
-            lon: my_loc.lon,
+            lat: lat_base,
+            lon: lon_base,
             color,
-            simulated: my_loc.simulated,
+            simulated,
+            active: target_active,
             ts_ms: now,
         })
     }
@@ -1480,7 +1533,7 @@ impl ClientEngine {
                 joined_at_ms,
                 ..
             } => {
-                {
+                let saved_loc = {
                     let mut g = self.inner.write().await;
                     g.peers = peers;
                     g.own_devices = own_devices;
@@ -1489,8 +1542,22 @@ impl ClientEngine {
                     g.invited_count = invited_count;
                     g.joined_at_ms = joined_at_ms;
                     g.connected = true;
-                }
+                    g.my_location.clone()
+                };
                 self.emit_snapshot().await;
+                // Re-broadcast saved last location on reconnect so friends see it immediately
+                if let Some(loc) = saved_loc {
+                    let _ = self
+                        .publish_location(
+                            loc.lat,
+                            loc.lon,
+                            loc.accuracy_m,
+                            loc.heading_deg,
+                            loc.speed_mps,
+                            loc.simulated,
+                        )
+                        .await;
+                }
                 if let Some(ann) = latest_update {
                     self.notify_if_update_newer(&ann);
                 }
@@ -1579,13 +1646,15 @@ impl ClientEngine {
                                         lon,
                                         color,
                                         simulated,
+                                        active,
                                     }) => {
                                         let fresh =
                                             now_ms.saturating_sub(payload.sent_at_ms) <= 90_000;
-                                        let valid_pos = lat.is_finite()
-                                            && lon.is_finite()
-                                            && (-90.0..=90.0).contains(&lat)
-                                            && (-180.0..=180.0).contains(&lon);
+                                        let valid_pos = !active
+                                            || (lat.is_finite()
+                                                && lon.is_finite()
+                                                && (-90.0..=90.0).contains(&lat)
+                                                && (-180.0..=180.0).contains(&lon));
                                         if fresh && valid_pos {
                                             let _ = self.app.emit(
                                                 "dump://ping",
@@ -1599,6 +1668,7 @@ impl ClientEngine {
                                                     lon,
                                                     color: sanitize_hex_color(color),
                                                     simulated,
+                                                    active,
                                                     ts_ms: now_ms,
                                                 },
                                             );
@@ -2123,6 +2193,7 @@ mod tests {
             lon: 139.7004,
             color: Some("#ff4d94".into()),
             simulated: true,
+            active: true,
         };
         let json = serde_json::to_string(&ctrl).unwrap();
         let back: ChatControl = serde_json::from_str(&json).unwrap();

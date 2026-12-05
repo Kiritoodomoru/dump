@@ -31,7 +31,7 @@ class DumpApp {
   private showProfile = true;
   private showMap = false;
   private mapView: MapView | null = null;
-  private pendingPings: Array<MapPingInput & { expiresAt: number }> = [];
+  private activePeerPings = new Map<string, MapPingInput>();
   private mapPingAlertUntil = 0;
   private showChatDevices = false;
   private showGroupCreate = false;
@@ -51,8 +51,10 @@ class DumpApp {
   private commandHistory: string[] = [];
   private historyIdx = -1;
   private gpsWatchId: number | null = null;
+  private desktopGpsTimerId: number | null = null;
   private simTimerId: number | null = null;
   private simCoords: { lat: number; lon: number } | null = null;
+  private simRestoredOnBoot = false;
 
   private availableUpdate: UpdateAvailableInfo | null = null;
   private updateDismissed = false;
@@ -195,6 +197,24 @@ class DumpApp {
           ? "Zero-search mode active. Use /invite, /pair, /link, /redeem <code>, /map, or /simloc."
           : "Zero-search mode active. Use /invite, /pair, /link, /redeem <code>, or /map."
       );
+    }
+    // Restore saved simulated location automatically on app reopen (Mac/Windows)
+    if (!this.simRestoredOnBoot && snap.session) {
+      this.simRestoredOnBoot = true;
+      if (snap.my_location?.simulated && this.isSimAllowed() && this.simTimerId === null) {
+        this.simCoords = { lat: snap.my_location.lat, lon: snap.my_location.lon };
+        this.simTimerId = window.setInterval(() => {
+          if (!this.simCoords) return;
+          void dumpApi.publishLocation(
+            this.simCoords.lat,
+            this.simCoords.lon,
+            6.0,
+            null,
+            0,
+            true
+          );
+        }, 5000);
+      }
     }
     this.render();
   }
@@ -527,7 +547,7 @@ class DumpApp {
         locPill.className = `pill ${locPillClass}`;
         locPill.textContent = `LOC: ${snap.precision.toUpperCase()}${locSourceTag}`;
       }
-      this.root.querySelector("#btn-gps")?.classList.toggle("active", this.gpsWatchId !== null);
+      this.root.querySelector("#btn-gps")?.classList.toggle("active", this.isGpsActive());
       this.root.querySelector("#btn-sim")?.classList.toggle("active", this.simTimerId !== null);
 
       const peersHead = this.root.querySelector(".workspace > section.pane:first-child .pane-header strong");
@@ -572,15 +592,11 @@ class DumpApp {
       this.mapView.update(
         this.buildMapPeople(),
         this.myMapColor(),
-        validHex(snap.my_color) !== null
+        validHex(snap.my_color) !== null,
+        Boolean(snap.my_ping_active)
       );
-      if (this.pendingPings.length > 0) {
-        const now = Date.now();
-        const fresh = this.pendingPings.filter((p) => p.expiresAt > now);
-        this.pendingPings = [];
-        for (const p of fresh) {
-          this.mapView.showPing(p);
-        }
+      for (const p of this.activePeerPings.values()) {
+        this.mapView.setPingState(p);
       }
       return;
     }
@@ -602,7 +618,7 @@ class DumpApp {
               <button data-mtab="info" class="${this.mobileTab === "info" ? "active" : ""}">INFO</button>
               <button data-mtab="map" class="${this.mobileTab === "map" ? "active" : ""} ${hasPingAlert ? "ping-alert" : ""}">MAP${hasPingAlert ? " ●" : ""}</button>
             </div>
-            <button id="btn-gps" class="${this.gpsWatchId !== null ? "active" : ""}">GPS</button>
+            <button id="btn-gps" class="${this.isGpsActive() ? "active" : ""}">GPS</button>
             ${simAllowed ? `<button id="btn-sim" class="${this.simTimerId !== null ? "active" : ""}">SIM</button>` : ""}
             <button id="btn-map" class="${this.showMap ? "active" : ""} ${hasPingAlert ? "ping-alert" : ""}">MAP${hasPingAlert ? " ●" : ""}</button>
             <button id="btn-info" class="${this.showProfile ? "active" : ""}">INFO</button>
@@ -826,18 +842,23 @@ class DumpApp {
         this.mapView.update(
           this.buildMapPeople(),
           this.myMapColor(),
-          validHex(snap.my_color) !== null
+          validHex(snap.my_color) !== null,
+          Boolean(snap.my_ping_active)
         );
-        if (this.pendingPings.length > 0) {
-          const now = Date.now();
-          const fresh = this.pendingPings.filter((p) => p.expiresAt > now);
-          this.pendingPings = [];
-          for (const p of fresh) {
-            this.mapView.showPing(p);
-          }
+        for (const p of this.activePeerPings.values()) {
+          this.mapView.setPingState(p);
         }
       }
     }
+  }
+
+  private isGpsActive(): boolean {
+    return this.gpsWatchId !== null || this.desktopGpsTimerId !== null;
+  }
+
+  private isDesktopPlatform(): boolean {
+    const plat = this.snapshot?.session?.platform;
+    return plat === "macos" || plat === "windows";
   }
 
   private isSimAllowed(): boolean {
@@ -929,6 +950,7 @@ class DumpApp {
   private async sendMapPing() {
     try {
       const ev = await dumpApi.sendPing();
+      const active = ev.active !== false;
       const pingPayload: MapPingInput = {
         lat: ev.lat,
         lon: ev.lon,
@@ -937,16 +959,21 @@ class DumpApp {
         userId: ev.user_id,
         isMe: true,
         simulated: Boolean(ev.simulated),
+        active,
       };
       if (this.showMap && this.mapView) {
-        this.mapView.showPing(pingPayload);
+        this.mapView.setPingState(pingPayload);
       }
-      const peerCount = this.snapshot?.peers.length ?? 0;
-      const msg =
-        peerCount > 0
-          ? "Ping sent — your position is flashing on your friends' maps."
-          : "Ping flashed on your map (link friends via /invite or /pair to ping them too).";
-      this.pushLog("ok", msg);
+      if (!active) {
+        this.pushLog("info", "Ping turned OFF.");
+      } else {
+        const peerCount = this.snapshot?.peers.length ?? 0;
+        const msg =
+          peerCount > 0
+            ? "Ping ON — flashing on your friends' maps (press PING again to stop)."
+            : "Ping ON on your map (press PING again to stop).";
+        this.pushLog("ok", msg);
+      }
     } catch (err) {
       const msg = String(err);
       this.pushLog("err", msg);
@@ -957,7 +984,9 @@ class DumpApp {
 
   private handlePing(ev: PingEvent) {
     const mine = ev.user_id === this.snapshot?.session?.user_id;
+    const active = ev.active !== false;
     const label = mine ? `@${ev.callsign} (${ev.device_label})` : `@${ev.callsign}`;
+    const key = mine ? "me" : ev.user_id;
     const pingInput: MapPingInput = {
       lat: ev.lat,
       lon: ev.lon,
@@ -966,15 +995,33 @@ class DumpApp {
       userId: ev.user_id,
       isMe: mine,
       simulated: Boolean(ev.simulated),
+      active,
     };
+
+    if (!active) {
+      if (!mine) {
+        this.activePeerPings.delete(key);
+        this.pushLog("info", `${label} turned ping OFF.`);
+      }
+      if (this.showMap && this.mapView) {
+        this.mapView.setPingState(pingInput);
+      }
+      this.render();
+      return;
+    }
+
     const srcNote = ev.simulated ? " [SIMULATED]" : " [REAL GPS]";
-    this.pushLog("warn", `${label} pinged at ${ev.lat.toFixed(4)}, ${ev.lon.toFixed(4)}${srcNote}.`);
+    const alreadyActive = !mine && this.activePeerPings.has(key);
+    if (!mine) {
+      this.activePeerPings.set(key, pingInput);
+    }
+    if (!alreadyActive) {
+      this.pushLog("warn", `${label} pinged at ${ev.lat.toFixed(4)}, ${ev.lon.toFixed(4)}${srcNote}.`);
+    }
     if (this.showMap && this.mapView) {
-      this.mapView.showPing(pingInput);
-    } else {
-      const expiresAt = Date.now() + 10000;
-      this.pendingPings.push({ ...pingInput, expiresAt });
-      this.mapPingAlertUntil = expiresAt;
+      this.mapView.setPingState(pingInput);
+    } else if (!mine) {
+      this.mapPingAlertUntil = Date.now() + 10000;
       window.setTimeout(() => {
         if (!this.showMap && Date.now() >= this.mapPingAlertUntil) {
           this.render();
@@ -2025,27 +2072,88 @@ class DumpApp {
   }
 
   private toggleRealGps() {
-    if (this.gpsWatchId !== null) {
-      navigator.geolocation.clearWatch(this.gpsWatchId);
-      this.gpsWatchId = null;
-      this.pushLog("info", "Live OS GPS watcher stopped.");
+    if (this.isGpsActive()) {
+      if (this.gpsWatchId !== null) {
+        navigator.geolocation.clearWatch(this.gpsWatchId);
+        this.gpsWatchId = null;
+      }
+      if (this.desktopGpsTimerId !== null) {
+        window.clearInterval(this.desktopGpsTimerId);
+        this.desktopGpsTimerId = null;
+      }
+      this.pushLog("info", "Live GPS watcher stopped.");
+      this.mapView?.notify("LIVE GPS STOPPED");
       this.render();
       return;
     }
-    if (!("geolocation" in navigator)) {
-      this.pushLog(
-        "warn",
-        this.isSimAllowed()
-          ? "Geolocation API unavailable here; use SIM or ◎ PICK SIM on the map."
-          : "Geolocation API unavailable on this device."
-      );
-      this.render();
-      return;
-    }
+
     // Stop simulated beacon when switching to real GPS
     if (this.simTimerId !== null) {
       window.clearInterval(this.simTimerId);
       this.simTimerId = null;
+    }
+
+    // On macOS and Windows, use native Rust OS Location Services (CoreLocation / GeoCoordinateWatcher + fallback)
+    if (this.isDesktopPlatform()) {
+      let announcedProvider: string | null = null;
+      let busy = false;
+      const pollDesktopGps = async () => {
+        if (busy) return;
+        busy = true;
+        try {
+          const fix = await dumpApi.getDeviceLocation();
+          await dumpApi.publishLocation(
+            fix.lat,
+            fix.lon,
+            fix.accuracy_m,
+            fix.heading_deg,
+            fix.speed_mps,
+            false
+          );
+          if (announcedProvider !== fix.provider) {
+            announcedProvider = fix.provider;
+            if (fix.provider === "os") {
+              this.pushLog(
+                "ok",
+                `Native OS GPS active (${fix.lat.toFixed(5)}, ${fix.lon.toFixed(5)}, ±${Math.round(fix.accuracy_m)}m).`
+              );
+              this.mapView?.notify(`REAL GPS LOCKED (±${Math.round(fix.accuracy_m)}m)`);
+            } else {
+              this.pushLog(
+                "ok",
+                `Real location active via network (${fix.lat.toFixed(5)}, ${fix.lon.toFixed(5)}). Enable OS Location Services for higher precision.`
+              );
+              this.mapView?.notify("REAL LOCATION ACTIVE (ENABLE OS LOCATION SERVICES FOR HIGH PRECISION)");
+            }
+            this.render();
+          }
+        } catch (err) {
+          this.pushLog("err", `GPS error: ${String(err)}`);
+          this.mapView?.notify(`GPS ERROR: ${String(err)}`);
+          if (this.desktopGpsTimerId !== null) {
+            window.clearInterval(this.desktopGpsTimerId);
+            this.desktopGpsTimerId = null;
+          }
+          this.render();
+        } finally {
+          busy = false;
+        }
+      };
+
+      this.pushLog("info", "Acquiring real OS location (CoreLocation / Windows Location)...");
+      this.mapView?.notify("ACQUIRING REAL GPS...");
+      this.desktopGpsTimerId = window.setInterval(() => {
+        void pollDesktopGps();
+      }, 5000);
+      void pollDesktopGps();
+      this.render();
+      return;
+    }
+
+    if (!("geolocation" in navigator)) {
+      this.pushLog("warn", "Geolocation API unavailable on this device.");
+      this.render();
+      return;
     }
     this.pushLog("info", "Starting live OS geolocation stream (REAL GPS)...");
     this.gpsWatchId = navigator.geolocation.watchPosition(
@@ -2060,12 +2168,7 @@ class DumpApp {
         );
       },
       (err) => {
-        this.pushLog(
-          "warn",
-          this.isSimAllowed()
-            ? `GPS error (${err.message}). You can use SIM or ◎ PICK SIM on macOS/Windows.`
-            : `GPS error (${err.message}).`
-        );
+        this.pushLog("warn", `GPS error (${err.message}).`);
         if (this.gpsWatchId !== null) {
           navigator.geolocation.clearWatch(this.gpsWatchId);
           this.gpsWatchId = null;
@@ -2108,6 +2211,10 @@ class DumpApp {
     if (this.gpsWatchId !== null) {
       navigator.geolocation.clearWatch(this.gpsWatchId);
       this.gpsWatchId = null;
+    }
+    if (this.desktopGpsTimerId !== null) {
+      window.clearInterval(this.desktopGpsTimerId);
+      this.desktopGpsTimerId = null;
     }
     if (this.simTimerId !== null) {
       window.clearInterval(this.simTimerId);
@@ -2185,6 +2292,10 @@ class DumpApp {
     if (this.gpsWatchId !== null) {
       navigator.geolocation.clearWatch(this.gpsWatchId);
       this.gpsWatchId = null;
+    }
+    if (this.desktopGpsTimerId !== null) {
+      window.clearInterval(this.desktopGpsTimerId);
+      this.desktopGpsTimerId = null;
     }
     if (this.simTimerId !== null) {
       window.clearInterval(this.simTimerId);
