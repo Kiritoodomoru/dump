@@ -839,33 +839,43 @@ export class MapView {
     if (!this.map) return;
     this.focusedKey = null;
     this.pinCardEl.classList.add("hidden");
-    this.map.easeTo({
+    const zoom = this.computeWorldZoom();
+    if (!animate) {
+      this.map.jumpTo({ center: WORLD_CENTER, zoom });
+      return;
+    }
+    this.map.flyTo({
       center: WORLD_CENTER,
-      zoom: this.computeWorldZoom(),
-      duration: animate ? 700 : 0,
+      zoom,
+      speed: 1.4,
+      curve: 1.42,
+      essential: true,
     });
   }
 
   fitAll(animate: boolean) {
     const map = this.map;
     if (!map) return;
-    const duration = animate ? 800 : 0;
     const pts = this.people;
     if (pts.length === 0) {
       this.fitWorld(animate);
       return;
     }
     if (pts.length === 1) {
-      map.easeTo({
-        center: [pts[0].lon, pts[0].lat],
+      const target = {
+        center: [pts[0].lon, pts[0].lat] as [number, number],
         zoom: Math.max(map.getZoom(), 14),
-        duration,
-      });
+      };
+      if (!animate) {
+        map.jumpTo(target);
+      } else {
+        map.flyTo({ ...target, speed: 1.4, curve: 1.42, essential: true });
+      }
       return;
     }
     const b = new maplibregl.LngLatBounds();
     pts.forEach((p) => b.extend([p.lon, p.lat]));
-    map.fitBounds(b, { padding: 90, maxZoom: 15, duration });
+    map.fitBounds(b, { padding: 90, maxZoom: 15, duration: animate ? 1000 : 0 });
   }
 
   private flyToKey(key: string, minZoom = 14.5) {
@@ -875,6 +885,8 @@ export class MapView {
       center: [p.lon, p.lat],
       zoom: Math.max(this.map.getZoom(), minZoom),
       speed: 1.4,
+      curve: 1.42,
+      essential: true,
     });
     return true;
   }
