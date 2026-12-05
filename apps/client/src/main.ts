@@ -1,3 +1,4 @@
+import "maplibre-gl/dist/maplibre-gl.css";
 import "./style.css";
 import { dumpApi } from "./api";
 import { MapView, defaultColorFor, validHex, type MapPerson, type MapPingInput } from "./map";
@@ -472,6 +473,89 @@ class DumpApp {
       ? `Message #${selectedGroup.name} or type /command...`
       : "Type /invite, /pair, /group create <name>, /redeem <code>, or /help...";
 
+    // Keep the live WebGL canvas mounted across background state ticks while in map mode
+    const existingShell = this.root.querySelector(".shell.map-mode");
+    const existingSlot = this.root.querySelector("#map-slot") as HTMLElement | null;
+    if (
+      this.showMap &&
+      existingShell &&
+      existingSlot &&
+      this.mapView &&
+      this.mapView.el.parentElement === existingSlot &&
+      !this.contextMenu &&
+      !this.lightboxSrc &&
+      !this.showGroupCreate &&
+      !this.buildUpdateBannerHtml()
+    ) {
+      const wsPill = this.root.querySelector(".topbar-left .pill:nth-child(3)");
+      if (wsPill) {
+        wsPill.className = `pill ${snap.connected ? "ok" : "err"}`;
+        wsPill.textContent = snap.connected ? "WS: ONLINE" : "WS: RECONNECTING";
+      }
+      const locPill = this.root.querySelector(".topbar-left .pill:nth-child(4)");
+      if (locPill) {
+        locPill.className = `pill ${snap.precision === "ghost" ? "warn" : "ok"}`;
+        locPill.textContent = `LOC: ${snap.precision.toUpperCase()}`;
+      }
+      this.root.querySelector("#btn-gps")?.classList.toggle("active", this.gpsWatchId !== null);
+      this.root.querySelector("#btn-sim")?.classList.toggle("active", this.simTimerId !== null);
+
+      const peersHead = this.root.querySelector(".workspace > section.pane:first-child .pane-header strong");
+      if (peersHead && peersHead.parentElement) {
+        peersHead.parentElement.innerHTML = `<strong>PEERS</strong> (${snap.peers.length})`;
+      }
+      const peersList = this.root.querySelector(".peers-list");
+      if (peersList) {
+        peersList.innerHTML = `
+          ${peerRowsHtml}
+          <div class="sidebar-section-head">
+            <span><strong>GROUPS</strong> (${groups.length})</span>
+            <button id="btn-group-toggle">${this.showGroupCreate ? "CLOSE" : "+ NEW"}</button>
+          </div>
+          ${groupRowsHtml}
+        `;
+        this.bindSidebarRows();
+        this.root.querySelector("#btn-group-toggle")?.addEventListener("click", () => {
+          this.showGroupCreate = !this.showGroupCreate;
+          this.render();
+        });
+      }
+
+      const mapHeadLeft = this.root.querySelector(".map-pane .pane-header > span:first-child");
+      if (mapHeadLeft) {
+        mapHeadLeft.innerHTML = `<strong>LIVE MAP</strong> (${mapPeopleCount} ON MAP)`;
+      }
+      const mapShareLabel = this.root.querySelector("#map-share-status");
+      if (mapShareLabel) {
+        mapShareLabel.textContent = snap.my_location
+          ? "● SHARING"
+          : "○ NO FIX — START GPS OR SIM";
+      }
+
+      const peersPane = this.root.querySelector(".workspace > section.pane:first-child");
+      const mapPane = this.root.querySelector(".map-pane");
+      peersPane?.setAttribute("data-mobile-hidden", String(this.mobileTab !== "peers"));
+      mapPane?.setAttribute("data-mobile-hidden", String(this.mobileTab !== "map"));
+      this.root.querySelectorAll<HTMLElement>("[data-mtab]").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.mtab === this.mobileTab);
+      });
+
+      this.mapView.update(
+        this.buildMapPeople(),
+        this.myMapColor(),
+        validHex(snap.my_color) !== null
+      );
+      if (this.pendingPings.length > 0) {
+        const now = Date.now();
+        const fresh = this.pendingPings.filter((p) => p.expiresAt > now);
+        this.pendingPings = [];
+        for (const p of fresh) {
+          this.mapView.showPing(p);
+        }
+      }
+      return;
+    }
+
     this.root.innerHTML = `
       <div class="shell ${this.showMap ? "map-mode" : ""}">
         <header class="topbar">
@@ -595,7 +679,7 @@ class DumpApp {
               <div class="pane-header">
                 <span><strong>LIVE MAP</strong> (${mapPeopleCount} ON MAP)</span>
                 <span style="display:flex;align-items:center;gap:8px;">
-                  <span>${snap.my_location ? "● SHARING" : "○ NO FIX — START GPS OR SIM"}</span>
+                  <span id="map-share-status">${snap.my_location ? "● SHARING" : "○ NO FIX — START GPS OR SIM"}</span>
                   <button type="button" id="btn-map-close" title="Close map and restore chat + profile">← CHAT</button>
                 </span>
               </div>
@@ -1117,7 +1201,7 @@ class DumpApp {
     return list.sort((a, b) => (a.distance_m ?? 1e12) - (b.distance_m ?? 1e12))[0];
   }
 
-  private bindShellEvents(cmdInput: HTMLInputElement) {
+  private bindSidebarRows() {
     const bindRow = (el: HTMLElement, kind: "peer" | "group", id: string | undefined) => {
       if (!id) return;
       const label = el.dataset.label ?? id;
@@ -1206,6 +1290,10 @@ class DumpApp {
     this.root.querySelectorAll<HTMLElement>("[data-group-id]").forEach((el) => {
       bindRow(el, "group", el.dataset.groupId);
     });
+  }
+
+  private bindShellEvents(cmdInput: HTMLInputElement) {
+    this.bindSidebarRows();
 
     this.root.querySelector("#btn-chan-menu")?.addEventListener("click", (ev) => {
       if (!this.selectedChannel || !this.snapshot) return;

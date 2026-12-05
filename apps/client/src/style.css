@@ -196,11 +196,12 @@ button.active {
 .shell {
   width: 100%;
   height: 100%;
-  display: grid;
-  grid-template-rows: 34px 1fr auto;
+  display: flex;
+  flex-direction: column;
 }
 
 .topbar {
+  flex: 0 0 34px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -248,6 +249,7 @@ button.active {
 }
 
 .update-banner {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -273,6 +275,7 @@ button.active {
 }
 
 .workspace {
+  flex: 1 1 0;
   display: grid;
   grid-template-columns: 230px 1fr 320px;
   min-height: 0;
@@ -632,6 +635,7 @@ button.active {
 
 /* --- Prompt Bar & Quick Touch Commands --- */
 .footer {
+  flex: 0 0 auto;
   border-top: 1px solid var(--border);
   background: var(--bg-panel);
 }
@@ -868,12 +872,17 @@ button.active {
 .map-view {
   position: absolute;
   inset: 0;
+  width: 100%;
+  height: 100%;
   background: var(--bg);
 }
 
-.map-canvas {
+.map-view .map-canvas,
+.map-view .map-canvas.maplibregl-map {
   position: absolute;
   inset: 0;
+  width: 100%;
+  height: 100%;
 }
 
 .map-toolbar {

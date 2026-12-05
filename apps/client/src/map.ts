@@ -1,5 +1,9 @@
 import maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
+import workerUrl from "maplibre-gl/dist/maplibre-gl-csp-worker.js?url";
+
+// Use a static same-origin worker asset instead of a blob: worker (required for Tauri WKWebView).
+maplibregl.setWorkerUrl(workerUrl);
 
 export interface MapPerson {
   key: string;
@@ -480,6 +484,7 @@ export class MapView {
   private pingBtn: HTMLButtonElement;
 
   private map: maplibregl.Map | null = null;
+  private resizeObs: ResizeObserver | null = null;
   private markers = new Map<string, Pin>();
   private people: MapPerson[] = [];
   private focusedKey: string | null = null;
@@ -646,7 +651,6 @@ export class MapView {
     map.addControl(
       new maplibregl.AttributionControl({
         compact: true,
-        customAttribution: "OpenFreeMap © OpenMapTiles · Data © OpenStreetMap",
       }),
       "bottom-right"
     );
@@ -655,13 +659,30 @@ export class MapView {
       this.focusedKey = null;
       this.pinCardEl.classList.add("hidden");
     });
-    map.on("error", () => {
+    map.on("error", (ev) => {
+      const msg = (ev as { error?: { message?: string } })?.error?.message ?? "";
+      console.error("[DumpMap] MapLibre error:", ev);
       const now = Date.now();
       if (now - this.lastErrorAt < 15000) return;
       this.lastErrorAt = now;
-      this.showStatus("MAP TILES UNREACHABLE — CHECK YOUR CONNECTION");
+      this.showStatus(
+        msg ? `MAP ERROR: ${msg.slice(0, 72)}` : "MAP TILES UNREACHABLE — CHECK YOUR CONNECTION"
+      );
     });
     this.map = map;
+    if (typeof ResizeObserver !== "undefined" && !this.resizeObs) {
+      this.resizeObs = new ResizeObserver(() => {
+        if (!this.map) return;
+        const w = this.canvasEl.clientWidth;
+        const h = this.canvasEl.clientHeight;
+        if (w > 0 && h > 0 && (w !== this.lastW || h !== this.lastH)) {
+          this.lastW = w;
+          this.lastH = h;
+          this.map.resize();
+        }
+      });
+      this.resizeObs.observe(this.canvasEl);
+    }
     this.updateZoomBadge();
     this.syncMarkers();
     this.maybeFit();
