@@ -31,6 +31,8 @@ pub struct MyLocation {
     pub heading_deg: Option<f32>,
     pub speed_mps: Option<f32>,
     pub ts_ms: i64,
+    #[serde(default)]
+    pub simulated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +55,8 @@ pub struct LiveDeviceTelemetry {
     pub arrow: Option<String>,
     #[serde(default)]
     pub color: Option<String>,
+    #[serde(default)]
+    pub simulated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +67,8 @@ pub struct PingEvent {
     pub lat: f64,
     pub lon: f64,
     pub color: Option<String>,
+    #[serde(default)]
+    pub simulated: bool,
     pub ts_ms: i64,
 }
 
@@ -830,7 +836,16 @@ impl ClientEngine {
         accuracy_m: f32,
         heading_deg: Option<f32>,
         speed_mps: Option<f32>,
+        simulated: bool,
     ) -> Result<MyLocation, String> {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if simulated {
+            return Err(
+                "Simulated location is disabled on mobile (only available on macOS and Windows)."
+                    .into(),
+            );
+        }
+
         let now = Utc::now().timestamp_millis();
         let my_loc = MyLocation {
             lat,
@@ -839,6 +854,7 @@ impl ClientEngine {
             heading_deg,
             speed_mps,
             ts_ms: now,
+            simulated,
         };
 
         let (ws_msg_opt, ws_tx) = {
@@ -895,6 +911,7 @@ impl ClientEngine {
                         precision: effective_mode,
                         ts_ms: now,
                         color: sanitize_hex_color(profile.my_color.clone()),
+                        simulated,
                     };
                     if let Ok(plain) = serde_json::to_vec(&payload) {
                         for dev in &peer.devices {
@@ -924,6 +941,7 @@ impl ClientEngine {
                     precision: profile.precision,
                     ts_ms: now,
                     color: sanitize_hex_color(profile.my_color.clone()),
+                    simulated,
                 };
                 if let Ok(plain) = serde_json::to_vec(&own_payload) {
                     for my_dev in &guard.own_devices {
@@ -1075,7 +1093,14 @@ impl ClientEngine {
         // Re-publish immediately so friends see the new colour without waiting for the next GPS tick.
         if let Some(l) = my_loc {
             let _ = self
-                .publish_location(l.lat, l.lon, l.accuracy_m, l.heading_deg, l.speed_mps)
+                .publish_location(
+                    l.lat,
+                    l.lon,
+                    l.accuracy_m,
+                    l.heading_deg,
+                    l.speed_mps,
+                    l.simulated,
+                )
                 .await;
         } else {
             self.emit_snapshot().await;
@@ -1113,6 +1138,7 @@ impl ClientEngine {
                 lat: my_loc.lat,
                 lon: my_loc.lon,
                 color,
+                simulated: my_loc.simulated,
                 ts_ms: now,
             });
         }
@@ -1147,6 +1173,7 @@ impl ClientEngine {
                     lat: plat,
                     lon: plon,
                     color: color.clone(),
+                    simulated: my_loc.simulated,
                 }),
             };
 
@@ -1205,6 +1232,7 @@ impl ClientEngine {
             lat: my_loc.lat,
             lon: my_loc.lon,
             color,
+            simulated: my_loc.simulated,
             ts_ms: now,
         })
     }
@@ -1546,7 +1574,12 @@ impl ClientEngine {
                                         ));
                                         None
                                     }
-                                    Some(ChatControl::Ping { lat, lon, color }) => {
+                                    Some(ChatControl::Ping {
+                                        lat,
+                                        lon,
+                                        color,
+                                        simulated,
+                                    }) => {
                                         let fresh =
                                             now_ms.saturating_sub(payload.sent_at_ms) <= 90_000;
                                         let valid_pos = lat.is_finite()
@@ -1565,6 +1598,7 @@ impl ClientEngine {
                                                     lat,
                                                     lon,
                                                     color: sanitize_hex_color(color),
+                                                    simulated,
                                                     ts_ms: now_ms,
                                                 },
                                             );
@@ -1706,15 +1740,41 @@ impl ClientEngine {
                 }
             }
             ServerWsMessage::LocationEnvelope { envelope, .. } => {
+                let mut source_notice: Option<(&'static str, String)> = None;
                 let telem_opt = {
                     let mut g = self.inner.write().await;
                     let Some(keys) = g.profile.as_ref().map(|p| p.keys.clone()) else {
                         return;
                     };
+                    let my_user_id = g.profile.as_ref().unwrap().user_id;
                     let my_loc = g.my_location.clone();
                     match keys.decrypt(&envelope, CONTEXT_LOCATION) {
                         Ok(bytes) => match serde_json::from_slice::<LocationPayload>(&bytes) {
                             Ok(loc) => {
+                                let prev_sim = g
+                                    .locations
+                                    .get(&loc.sender_device_id)
+                                    .map(|existing| existing.simulated);
+                                if loc.sender_user_id != my_user_id && prev_sim != Some(loc.simulated)
+                                {
+                                    if loc.simulated {
+                                        source_notice = Some((
+                                            "warn",
+                                            format!(
+                                                "@{} ({}) is sharing a SIMULATED location.",
+                                                loc.sender_callsign, loc.sender_device_label
+                                            ),
+                                        ));
+                                    } else {
+                                        source_notice = Some((
+                                            "ok",
+                                            format!(
+                                                "@{} ({}) is sharing a REAL GPS location.",
+                                                loc.sender_callsign, loc.sender_device_label
+                                            ),
+                                        ));
+                                    }
+                                }
                                 let mut telem = LiveDeviceTelemetry {
                                     user_id: loc.sender_user_id,
                                     device_id: loc.sender_device_id,
@@ -1733,6 +1793,7 @@ impl ClientEngine {
                                     cardinal: None,
                                     arrow: None,
                                     color: sanitize_hex_color(loc.color.clone()),
+                                    simulated: loc.simulated,
                                 };
                                 recompute_relative(&mut telem, my_loc.as_ref());
                                 g.locations.insert(telem.device_id, telem.clone());
@@ -1747,6 +1808,11 @@ impl ClientEngine {
                     }
                 };
 
+                if let Some((kind, text)) = source_notice {
+                    let _ = self
+                        .app
+                        .emit("dump://system", serde_json::json!({ "kind": kind, "text": text }));
+                }
                 if let Some(telem) = telem_opt {
                     let _ = self.app.emit("dump://location", telem);
                     self.emit_snapshot().await;
@@ -2056,6 +2122,7 @@ mod tests {
             lat: 35.6595,
             lon: 139.7004,
             color: Some("#ff4d94".into()),
+            simulated: true,
         };
         let json = serde_json::to_string(&ctrl).unwrap();
         let back: ChatControl = serde_json::from_str(&json).unwrap();

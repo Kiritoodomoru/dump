@@ -77,6 +77,7 @@ export interface MyLocation {
   heading_deg: number | null;
   speed_mps: number | null;
   ts_ms: number;
+  simulated?: boolean;
 }
 
 export interface LiveDeviceTelemetry {
@@ -97,6 +98,7 @@ export interface LiveDeviceTelemetry {
   cardinal: string | null;
   arrow: string | null;
   color?: string | null;
+  simulated?: boolean;
 }
 
 export interface PingEvent {
@@ -106,6 +108,7 @@ export interface PingEvent {
   lat: number;
   lon: number;
   color: string | null;
+  simulated?: boolean;
   ts_ms: number;
 }
 

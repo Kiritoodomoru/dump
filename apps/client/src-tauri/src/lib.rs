@@ -145,9 +145,17 @@ async fn publish_location(
     accuracy_m: f32,
     heading_deg: Option<f32>,
     speed_mps: Option<f32>,
+    simulated: Option<bool>,
 ) -> Result<MyLocation, String> {
     engine
-        .publish_location(lat, lon, accuracy_m, heading_deg, speed_mps)
+        .publish_location(
+            lat,
+            lon,
+            accuracy_m,
+            heading_deg,
+            speed_mps,
+            simulated.unwrap_or(false),
+        )
         .await
 }
 

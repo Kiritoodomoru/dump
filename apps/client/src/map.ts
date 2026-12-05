@@ -18,6 +18,7 @@ export interface MapPerson {
   color: string;
   ts: number;
   isMe: boolean;
+  simulated: boolean;
 }
 
 export interface MapPingInput {
@@ -27,6 +28,7 @@ export interface MapPingInput {
   label: string;
   userId?: string;
   isMe?: boolean;
+  simulated?: boolean;
 }
 
 // ---------- colour helpers ----------
@@ -472,16 +474,19 @@ export class MapView {
   onPing: (() => void) | null = null;
   onColor: ((hex: string) => void) | null = null;
   onOpenChat: ((userId: string) => void) | null = null;
+  onPickSim: ((lat: number, lon: number) => void) | null = null;
 
   private canvasEl: HTMLDivElement;
   private statusEl: HTMLDivElement;
   private zoomBadgeEl: HTMLDivElement;
   private pinCardEl: HTMLDivElement;
   private pingToastEl: HTMLDivElement;
+  private pickBannerEl: HTMLDivElement;
   private picker: HTMLInputElement;
   private hexInput: HTMLInputElement;
   private autoBtn: HTMLButtonElement;
   private pingBtn: HTMLButtonElement;
+  private pickSimBtn: HTMLButtonElement;
 
   private map: maplibregl.Map | null = null;
   private resizeObs: ResizeObserver | null = null;
@@ -489,6 +494,8 @@ export class MapView {
   private people: MapPerson[] = [];
   private focusedKey: string | null = null;
   private fitted = false;
+  private simAllowed = false;
+  private pickingSim = false;
   private lastW = 0;
   private lastH = 0;
   private pingCooldownUntil = 0;
@@ -508,12 +515,14 @@ export class MapView {
         <button type="button" class="map-btn" data-act="fit" title="Zoom to show everyone">FIT ALL</button>
         <button type="button" class="map-btn" data-act="me" title="Centre on me">ME</button>
         <button type="button" class="map-btn" data-act="world" title="Zoom out to flat Earth map">EARTH</button>
+        <button type="button" class="map-btn hidden" data-act="pick-sim" title="Click anywhere on the map to set your simulated location (macOS/Windows only)">◎ PICK SIM</button>
         <span class="map-color">
           <input type="color" class="map-color-picker" value="#39ff88" title="Pick your map colour" />
           <input type="text" class="map-color-hex" maxlength="7" spellcheck="false" value="#39ff88" placeholder="#39ff88" title="Set your map colour via hexcode" />
           <button type="button" class="map-btn" data-act="auto" title="Reset to automatic colour">AUTO</button>
         </span>
       </div>
+      <div class="map-pick-banner hidden">◎ SIM PICK MODE — CLICK ANYWHERE ON THE MAP TO SET YOUR SIMULATED POSITION (ESC TO CANCEL)</div>
       <div class="map-zoom-badge">Z 1.2 · EARTH</div>
       <div class="map-pin-card hidden"></div>
       <div class="map-ping-toast hidden"></div>
@@ -525,10 +534,18 @@ export class MapView {
     this.zoomBadgeEl = this.el.querySelector(".map-zoom-badge") as HTMLDivElement;
     this.pinCardEl = this.el.querySelector(".map-pin-card") as HTMLDivElement;
     this.pingToastEl = this.el.querySelector(".map-ping-toast") as HTMLDivElement;
+    this.pickBannerEl = this.el.querySelector(".map-pick-banner") as HTMLDivElement;
     this.picker = this.el.querySelector(".map-color-picker") as HTMLInputElement;
     this.hexInput = this.el.querySelector(".map-color-hex") as HTMLInputElement;
     this.autoBtn = this.el.querySelector('[data-act="auto"]') as HTMLButtonElement;
     this.pingBtn = this.el.querySelector('[data-act="ping"]') as HTMLButtonElement;
+    this.pickSimBtn = this.el.querySelector('[data-act="pick-sim"]') as HTMLButtonElement;
+
+    window.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && this.pickingSim) {
+        this.setPickSimMode(false);
+      }
+    });
 
     this.el.querySelector(".map-toolbar")!.addEventListener("click", (ev) => {
       const btn = (ev.target as HTMLElement).closest("[data-act]") as HTMLElement | null;
@@ -545,12 +562,21 @@ export class MapView {
           if (me) {
             this.flyToKey(me.key);
           } else {
-            this.showStatus("NO OWN FIX YET — CLICK GPS OR SIM IN TOP BAR");
+            this.showStatus(
+              this.simAllowed
+                ? "NO OWN FIX YET — CLICK GPS, SIM, OR PICK SIM"
+                : "NO OWN FIX YET — CLICK GPS IN TOP BAR"
+            );
           }
           break;
         }
         case "world":
           this.fitWorld(true);
+          break;
+        case "pick-sim":
+          if (this.simAllowed) {
+            this.setPickSimMode(!this.pickingSim);
+          }
           break;
         case "auto":
           this.onColor?.("");
@@ -655,7 +681,12 @@ export class MapView {
       "bottom-right"
     );
     map.on("zoom", () => this.updateZoomBadge());
-    map.on("click", () => {
+    map.on("click", (ev) => {
+      if (this.pickingSim && this.simAllowed) {
+        this.setPickSimMode(false);
+        this.onPickSim?.(ev.lngLat.lat, ev.lngLat.lng);
+        return;
+      }
       this.focusedKey = null;
       this.pinCardEl.classList.add("hidden");
     });
@@ -720,6 +751,21 @@ export class MapView {
     this.showStatus(text);
   }
 
+  setSimAllowed(allowed: boolean) {
+    this.simAllowed = allowed;
+    this.pickSimBtn.classList.toggle("hidden", !allowed);
+    if (!allowed && this.pickingSim) {
+      this.setPickSimMode(false);
+    }
+  }
+
+  setPickSimMode(active: boolean) {
+    this.pickingSim = active && this.simAllowed;
+    this.el.classList.toggle("picking-sim", this.pickingSim);
+    this.pickSimBtn.classList.toggle("active", this.pickingSim);
+    this.pickBannerEl.classList.toggle("hidden", !this.pickingSim);
+  }
+
   /** Re-skins the map after the terminal theme changes. */
   applyTheme() {
     this.map?.setStyle(buildStyle(readTheme()));
@@ -766,9 +812,10 @@ export class MapView {
       }
       pin.marker.setLngLat([p.lon, p.lat]);
       pin.el.style.setProperty("--c", p.color);
-      pin.label.textContent = p.label;
+      pin.label.textContent = p.simulated ? `${p.label} [SIM]` : p.label;
       pin.el.title = p.title;
       pin.el.classList.toggle("me", p.isMe);
+      pin.el.classList.toggle("sim", p.simulated);
       pin.el.classList.toggle("stale", !p.isMe && now - p.ts > 120000);
     }
 
@@ -806,6 +853,9 @@ export class MapView {
         : `${Math.floor(ageSec / 3600)}h ago`;
 
     this.pinCardEl.style.setProperty("--c", p.color);
+    const srcHtml = p.simulated
+      ? `<span class="src-badge sim">SOURCE: SIMULATED LOCATION</span>`
+      : `<span class="src-badge real">SOURCE: REAL GPS</span>`;
     this.pinCardEl.innerHTML = `
       <div class="map-pin-card-head">
         <span class="map-pin-card-title">
@@ -816,6 +866,7 @@ export class MapView {
         <button type="button" data-card-close="1" class="map-card-x">×</button>
       </div>
       <div class="map-pin-card-meta">
+        ${srcHtml}
         <span>POS ${p.lat.toFixed(5)}, ${p.lon.toFixed(5)}</span>
         <span>${escapeMapHtml(p.detail)} · ${ageTxt}</span>
         <span>HEX ${p.color.toUpperCase()}</span>
@@ -916,9 +967,10 @@ export class MapView {
     const el = document.createElement("div");
     el.className = "map-ping";
     el.style.setProperty("--c", p.color);
+    const tagLabel = p.simulated ? `PING ${p.label} [SIM]` : `PING ${p.label}`;
     el.innerHTML =
       '<span class="ring"></span><span class="ring r2"></span><span class="ring r3"></span><span class="beacon"></span><span class="tag"></span>';
-    (el.querySelector(".tag") as HTMLElement).textContent = `PING ${p.label}`;
+    (el.querySelector(".tag") as HTMLElement).textContent = tagLabel;
     const marker = new maplibregl.Marker({ element: el, anchor: "center" })
       .setLngLat([p.lon, p.lat])
       .addTo(map);
@@ -927,7 +979,7 @@ export class MapView {
     if (!p.isMe) {
       this.lastPingTarget = { lat: p.lat, lon: p.lon };
       this.pingToastEl.style.setProperty("--c", p.color);
-      this.pingToastEl.textContent = `◉ ${p.label} PINGED — CLICK TO LOCATE`;
+      this.pingToastEl.textContent = `◉ ${p.label}${p.simulated ? " [SIM]" : ""} PINGED — CLICK TO LOCATE`;
       this.pingToastEl.classList.remove("hidden");
       if (this.pingToastTimer !== null) window.clearTimeout(this.pingToastTimer);
       this.pingToastTimer = window.setTimeout(() => {

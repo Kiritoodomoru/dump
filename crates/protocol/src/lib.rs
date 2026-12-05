@@ -314,6 +314,8 @@ pub enum ChatControl {
         lon: f64,
         #[serde(default)]
         color: Option<String>,
+        #[serde(default)]
+        simulated: bool,
     },
 }
 
@@ -370,6 +372,9 @@ pub struct LocationPayload {
     /// Sender-chosen map colour (`#rrggbb`), shown on every friend's map.
     #[serde(default)]
     pub color: Option<String>,
+    /// True when the sender is broadcasting a desktop simulated position rather than real GPS.
+    #[serde(default)]
+    pub simulated: bool,
 }
 
 // --- WebSocket Protocol ---

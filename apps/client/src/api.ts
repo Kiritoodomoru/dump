@@ -89,7 +89,8 @@ export const dumpApi = {
     lon: number,
     accuracyM: number,
     headingDeg?: number | null,
-    speedMps?: number | null
+    speedMps?: number | null,
+    simulated = false
   ) =>
     invoke<MyLocation>("publish_location", {
       lat,
@@ -97,6 +98,7 @@ export const dumpApi = {
       accuracyM,
       headingDeg: headingDeg ?? null,
       speedMps: speedMps ?? null,
+      simulated,
     }),
 
   setLocationPrecision: (mode: LocationPrecision, peerUserId?: string | null) =>

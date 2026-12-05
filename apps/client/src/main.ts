@@ -52,7 +52,7 @@ class DumpApp {
   private historyIdx = -1;
   private gpsWatchId: number | null = null;
   private simTimerId: number | null = null;
-  private simAngle = 0;
+  private simCoords: { lat: number; lon: number } | null = null;
 
   private availableUpdate: UpdateAvailableInfo | null = null;
   private updateDismissed = false;
@@ -103,6 +103,13 @@ class DumpApp {
     });
     await dumpApi.onSystemNotice((notice) => {
       this.pushLog(notice.kind, notice.text);
+      if (
+        this.showMap &&
+        this.mapView &&
+        (notice.text.includes("SIMULATED location") || notice.text.includes("REAL GPS location"))
+      ) {
+        this.mapView.notify(notice.text.toUpperCase());
+      }
       this.render();
     });
     window.addEventListener("keydown", (ev) => {
@@ -184,7 +191,9 @@ class DumpApp {
       );
       this.pushLog(
         "info",
-        "Zero-search mode active. Use /invite, /pair, /link, /redeem <code>, or /simloc."
+        this.isSimAllowed()
+          ? "Zero-search mode active. Use /invite, /pair, /link, /redeem <code>, /map, or /simloc."
+          : "Zero-search mode active. Use /invite, /pair, /link, /redeem <code>, or /map."
       );
     }
     this.render();
@@ -374,8 +383,13 @@ class DumpApp {
               const swatchHtml = this.showMap
                 ? `<span class="peer-swatch" style="--c:${this.colorForPeer(peer)}"></span>`
                 : "";
+              const srcTagHtml = closest
+                ? closest.simulated
+                  ? `<span class="loc-src-tag sim" title="Simulated location">SIM</span>`
+                  : `<span class="loc-src-tag real" title="Real GPS location">GPS</span>`
+                : "";
               const timerHtml = ttl ? `<span class="timer-badge">⏱${formatTimerShort(ttl)}</span>` : "";
-              return `<div class="peer-row ${selected}" data-peer-id="${peer.user_id}" data-label="@${escapeHtml(peer.callsign)}"><div class="peer-name">${swatchHtml}<span class="dot ${anyOnline ? "online" : "offline"}">${anyOnline ? "●" : "○"}</span><span>@${escapeHtml(peer.callsign)}</span>${timerHtml}</div><div class="peer-meta">${escapeHtml(meta)}</div></div>`;
+              return `<div class="peer-row ${selected}" data-peer-id="${peer.user_id}" data-label="@${escapeHtml(peer.callsign)}"><div class="peer-name">${swatchHtml}<span class="dot ${anyOnline ? "online" : "offline"}">${anyOnline ? "●" : "○"}</span><span>@${escapeHtml(peer.callsign)}</span>${srcTagHtml}${timerHtml}</div><div class="peer-meta">${escapeHtml(meta)}</div></div>`;
             })
             .join("");
 
@@ -424,8 +438,9 @@ class DumpApp {
       chatDeviceDrawerHtml = `<div class="chat-device-drawer"><div style="color:var(--warn);margin-bottom:4px;">ACTIVE DEVICES FOR @${escapeHtml(selectedPeer.callsign)} (${selectedPeer.devices.length})</div>${selectedPeer.devices
         .map((d) => {
           const telem = snap.locations[d.device_id];
+          const srcLabel = telem ? (telem.simulated ? " [SIM]" : " [REAL GPS]") : "";
           const locTxt = telem
-            ? `${telem.lat.toFixed(4)}, ${telem.lon.toFixed(4)} (${telem.distance_label ?? "—"} ${telem.cardinal ?? ""})`
+            ? `${telem.lat.toFixed(4)}, ${telem.lon.toFixed(4)} (${telem.distance_label ?? "—"} ${telem.cardinal ?? ""})${srcLabel}`
             : "no live fix";
           return `<div class="chat-device-row"><span><span class="dot ${d.online ? "online" : "offline"}">${d.online ? "●" : "○"}</span> <strong>${escapeHtml(selectedPeer.callsign)} (${escapeHtml(d.label)})</strong> <span style="color:var(--fg-dim)">[${escapeHtml(d.platform)}]</span></span><span style="color:var(--fg-dim)">${escapeHtml(locTxt)}</span></div>`;
         })
@@ -461,6 +476,21 @@ class DumpApp {
 
     const profilePanelHtml = this.buildProfilePanelHtml(selectedPeer, selectedGroup);
     const mapPeopleCount = this.showMap ? this.buildMapPeople().length : 0;
+    const simAllowed = this.isSimAllowed();
+    const locSourceTag = snap.my_location
+      ? snap.my_location.simulated
+        ? " [SIM]"
+        : " [REAL]"
+      : "";
+    const locPillClass =
+      snap.precision === "ghost" || snap.my_location?.simulated ? "warn" : "ok";
+    const mapShareText = snap.my_location
+      ? snap.my_location.simulated
+        ? "● SHARING [SIMULATED]"
+        : "● SHARING [REAL GPS]"
+      : simAllowed
+      ? "○ NO FIX — START GPS OR PICK SIM"
+      : "○ NO FIX — START GPS";
     const hasPingAlert = !this.showMap && Date.now() < this.mapPingAlertUntil;
     const promptPath = selectedPeer
       ? `~/chat/${selectedPeer.callsign}`
@@ -494,8 +524,8 @@ class DumpApp {
       }
       const locPill = this.root.querySelector(".topbar-left .pill:nth-child(4)");
       if (locPill) {
-        locPill.className = `pill ${snap.precision === "ghost" ? "warn" : "ok"}`;
-        locPill.textContent = `LOC: ${snap.precision.toUpperCase()}`;
+        locPill.className = `pill ${locPillClass}`;
+        locPill.textContent = `LOC: ${snap.precision.toUpperCase()}${locSourceTag}`;
       }
       this.root.querySelector("#btn-gps")?.classList.toggle("active", this.gpsWatchId !== null);
       this.root.querySelector("#btn-sim")?.classList.toggle("active", this.simTimerId !== null);
@@ -527,9 +557,7 @@ class DumpApp {
       }
       const mapShareLabel = this.root.querySelector("#map-share-status");
       if (mapShareLabel) {
-        mapShareLabel.textContent = snap.my_location
-          ? "● SHARING"
-          : "○ NO FIX — START GPS OR SIM";
+        mapShareLabel.textContent = mapShareText;
       }
 
       const peersPane = this.root.querySelector(".workspace > section.pane:first-child");
@@ -540,6 +568,7 @@ class DumpApp {
         btn.classList.toggle("active", btn.dataset.mtab === this.mobileTab);
       });
 
+      this.mapView.setSimAllowed(simAllowed);
       this.mapView.update(
         this.buildMapPeople(),
         this.myMapColor(),
@@ -563,7 +592,7 @@ class DumpApp {
             <span class="brand">DUMP</span>
             <span class="pill">@${escapeHtml(session.callsign)} (${escapeHtml(session.device_label)})</span>
             <span class="pill ${snap.connected ? "ok" : "err"}">${snap.connected ? "WS: ONLINE" : "WS: RECONNECTING"}</span>
-            <span class="pill ${snap.precision === "ghost" ? "warn" : "ok"}">LOC: ${snap.precision.toUpperCase()}</span>
+            <span class="pill ${locPillClass}">LOC: ${snap.precision.toUpperCase()}${locSourceTag}</span>
             <span class="pill ok">E2EE: X25519</span>
           </div>
           <div class="topbar-right">
@@ -574,7 +603,7 @@ class DumpApp {
               <button data-mtab="map" class="${this.mobileTab === "map" ? "active" : ""} ${hasPingAlert ? "ping-alert" : ""}">MAP${hasPingAlert ? " ●" : ""}</button>
             </div>
             <button id="btn-gps" class="${this.gpsWatchId !== null ? "active" : ""}">GPS</button>
-            <button id="btn-sim" class="${this.simTimerId !== null ? "active" : ""}">SIM</button>
+            ${simAllowed ? `<button id="btn-sim" class="${this.simTimerId !== null ? "active" : ""}">SIM</button>` : ""}
             <button id="btn-map" class="${this.showMap ? "active" : ""} ${hasPingAlert ? "ping-alert" : ""}">MAP${hasPingAlert ? " ●" : ""}</button>
             <button id="btn-info" class="${this.showProfile ? "active" : ""}">INFO</button>
             <button id="btn-theme">THEME</button>
@@ -679,7 +708,7 @@ class DumpApp {
               <div class="pane-header">
                 <span><strong>LIVE MAP</strong> (${mapPeopleCount} ON MAP)</span>
                 <span style="display:flex;align-items:center;gap:8px;">
-                  <span id="map-share-status">${snap.my_location ? "● SHARING" : "○ NO FIX — START GPS OR SIM"}</span>
+                  <span id="map-share-status">${mapShareText}</span>
                   <button type="button" id="btn-map-close" title="Close map and restore chat + profile">← CHAT</button>
                 </span>
               </div>
@@ -699,7 +728,8 @@ class DumpApp {
             <button data-qcmd="/loc live">/loc live</button>
             <button data-qcmd="/loc fuzzy">/loc fuzzy</button>
             <button data-qcmd="/loc ghost">/loc ghost</button>
-            <button data-qcmd="/simloc">/simloc</button>
+            ${simAllowed ? `<button data-qcmd="/simloc">/simloc</button>` : ""}
+            <button data-qcmd="/map">/map</button>
             <button data-qcmd="/update">/update</button>
             <button data-qcmd="/help">/help</button>
           </div>
@@ -787,7 +817,11 @@ class DumpApp {
             this.mobileTab = "chat";
             this.render();
           };
+          this.mapView.onPickSim = (lat, lon) => {
+            void this.setSimulatedLocation(lat, lon);
+          };
         }
+        this.mapView.setSimAllowed(simAllowed);
         this.mapView.attach(slot);
         this.mapView.update(
           this.buildMapPeople(),
@@ -804,6 +838,14 @@ class DumpApp {
         }
       }
     }
+  }
+
+  private isSimAllowed(): boolean {
+    const plat = this.snapshot?.session?.platform;
+    if (plat === "android" || plat === "ios") return false;
+    if (plat === "macos" || plat === "windows") return true;
+    const ua = navigator.userAgent.toLowerCase();
+    return !ua.includes("android") && !ua.includes("iphone") && !ua.includes("ipad");
   }
 
   private myMapColor(): string {
@@ -832,7 +874,7 @@ class DumpApp {
     const people: MapPerson[] = telems.map((t) => {
       const own = t.user_id === session.user_id;
       const multi = (perUser.get(t.user_id) ?? 0) > 1;
-      const detailParts = [t.precision.toUpperCase()];
+      const detailParts = [t.simulated ? "SIMULATED" : "REAL GPS", t.precision.toUpperCase()];
       if (t.distance_label) detailParts.push(`${t.distance_label} ${t.arrow ?? ""}`.trim());
       if (t.speed_mps !== null && t.speed_mps > 0.3) {
         detailParts.push(`${(t.speed_mps * 3.6).toFixed(1)} km/h`);
@@ -850,23 +892,26 @@ class DumpApp {
         color: validHex(t.color) ?? defaultColorFor(t.user_id),
         ts: t.ts_ms,
         isMe: false,
+        simulated: Boolean(t.simulated),
       };
     });
 
     if (snap.my_location) {
+      const isSim = Boolean(snap.my_location.simulated);
       people.push({
         key: "me",
         userId: session.user_id,
         callsign: session.callsign,
         deviceLabel: session.device_label,
         label: `@${session.callsign} (you)`,
-        title: `You · ${session.device_label}`,
-        detail: `${snap.precision.toUpperCase()} · ±${Math.round(snap.my_location.accuracy_m)}m`,
+        title: `You · ${session.device_label} · ${isSim ? "SIMULATED" : "REAL GPS"}`,
+        detail: `${isSim ? "SIMULATED" : "REAL GPS"} · ${snap.precision.toUpperCase()} · ±${Math.round(snap.my_location.accuracy_m)}m`,
         lat: snap.my_location.lat,
         lon: snap.my_location.lon,
         color: this.myMapColor(),
         ts: snap.my_location.ts_ms,
         isMe: true,
+        simulated: isSim,
       });
     }
     return people;
@@ -891,6 +936,7 @@ class DumpApp {
         label: "YOU",
         userId: ev.user_id,
         isMe: true,
+        simulated: Boolean(ev.simulated),
       };
       if (this.showMap && this.mapView) {
         this.mapView.showPing(pingPayload);
@@ -919,8 +965,10 @@ class DumpApp {
       label,
       userId: ev.user_id,
       isMe: mine,
+      simulated: Boolean(ev.simulated),
     };
-    this.pushLog("warn", `${label} pinged at ${ev.lat.toFixed(4)}, ${ev.lon.toFixed(4)}.`);
+    const srcNote = ev.simulated ? " [SIMULATED]" : " [REAL GPS]";
+    this.pushLog("warn", `${label} pinged at ${ev.lat.toFixed(4)}, ${ev.lon.toFixed(4)}${srcNote}.`);
     if (this.showMap && this.mapView) {
       this.mapView.showPing(pingInput);
     } else {
@@ -1040,12 +1088,13 @@ class DumpApp {
                 telem
                   ? `
                 <div class="device-card-grid">
+                  <span>SRC: <strong style="color:${telem.simulated ? "var(--warn)" : "var(--accent)"}">${telem.simulated ? "SIMULATED" : "REAL GPS"}</strong></span>
+                  <span>PING: ${formatAge(telem.ts_ms)} ago</span>
                   <span>POS: ${telem.lat.toFixed(5)}, ${telem.lon.toFixed(5)}</span>
                   <span>DIST: ${telem.distance_label ?? "—"} ${telem.arrow ?? ""}</span>
                   <span>BRG: ${telem.bearing_deg !== null ? `${Math.round(telem.bearing_deg)}° ${telem.cardinal ?? ""}` : "—"}</span>
                   <span>ACC: ±${Math.round(telem.accuracy_m)}m (${telem.precision})</span>
                   <span>SPD: ${telem.speed_mps !== null ? `${(telem.speed_mps * 3.6).toFixed(1)}km/h` : "0.0km/h"}</span>
-                  <span>PING: ${formatAge(telem.ts_ms)} ago</span>
                 </div>
                 <div class="profile-addr"><strong>POSSIBLE ADDRESS:</strong> ${escapeHtml(addr ?? "")}</div>
               `
@@ -1122,7 +1171,8 @@ class DumpApp {
               }
               ${
                 telem
-                  ? `<div class="profile-row"><span class="profile-label">POS</span><span class="profile-val">${telem.lat.toFixed(5)}, ${telem.lon.toFixed(5)} (${telem.distance_label ?? "—"})</span></div>
+                  ? `<div class="profile-row"><span class="profile-label">SOURCE</span><span class="profile-val" style="color:${telem.simulated ? "var(--warn)" : "var(--accent)"}"><strong>${telem.simulated ? "SIMULATED" : "REAL GPS"}</strong></span></div>
+                     <div class="profile-row"><span class="profile-label">POS</span><span class="profile-val">${telem.lat.toFixed(5)}, ${telem.lon.toFixed(5)} (${telem.distance_label ?? "—"})</span></div>
                      <div class="profile-addr">${escapeHtml(addr ?? "")}</div>`
                   : `<div style="color:var(--fg-dim);font-size:11px;">No live position reported.</div>`
               }
@@ -1181,12 +1231,17 @@ class DumpApp {
           snap.my_location
             ? `
           <div class="device-card-grid">
-            <span>POS: ${snap.my_location.lat.toFixed(5)}, ${snap.my_location.lon.toFixed(5)}</span>
+            <span>SRC: <strong style="color:${snap.my_location.simulated ? "var(--warn)" : "var(--accent)"}">${snap.my_location.simulated ? "SIMULATED" : "REAL GPS"}</strong></span>
             <span>ACC: ±${Math.round(snap.my_location.accuracy_m)}m (${snap.precision})</span>
+            <span>POS: ${snap.my_location.lat.toFixed(5)}, ${snap.my_location.lon.toFixed(5)}</span>
           </div>
           <div class="profile-addr"><strong>POSSIBLE ADDRESS:</strong> ${escapeHtml(myAddr ?? "")}</div>
         `
-            : `<div style="color:var(--fg-dim);font-size:11px;">Click <strong>GPS</strong> or <strong>SIM</strong> in the top bar to share your position.</div>`
+            : `<div style="color:var(--fg-dim);font-size:11px;">${
+                this.isSimAllowed()
+                  ? "Click <strong>GPS</strong> or <strong>SIM</strong> in the top bar (or <strong>◎ PICK SIM</strong> on the map) to share your position."
+                  : "Click <strong>GPS</strong> in the top bar to share your real live position."
+              }</div>`
         }
       </div>
     `;
@@ -1797,7 +1852,7 @@ class DumpApp {
             const info = await dumpApi.getWhois(peer.user_id);
             const lines = info.devices.map((d) => {
               const loc = d.telemetry
-                ? ` | POS ${d.telemetry.lat.toFixed(4)},${d.telemetry.lon.toFixed(4)} (${d.telemetry.distance_label ?? "—"})`
+                ? ` | ${d.telemetry.simulated ? "[SIM]" : "[REAL GPS]"} POS ${d.telemetry.lat.toFixed(4)},${d.telemetry.lon.toFixed(4)} (${d.telemetry.distance_label ?? "—"})`
                 : "";
               return `  ${d.online ? "●" : "○"} ${info.callsign} (${d.label}) [${d.platform}] FP=${d.fingerprint}${loc}`;
             });
@@ -1819,14 +1874,26 @@ class DumpApp {
           break;
         }
         case "simloc": {
-          if (args.length >= 2) {
+          if (!this.isSimAllowed()) {
+            this.pushLog("err", "Simulated location is disabled on Android — only available on macOS and Windows.");
+            break;
+          }
+          if (args[0]?.toLowerCase() === "off" || args[0]?.toLowerCase() === "stop") {
+            this.stopSimLocation();
+          } else if (args.length >= 2) {
             const lat = Number(args[0]);
             const lon = Number(args[1]);
-            if (Number.isFinite(lat) && Number.isFinite(lon)) {
-              await dumpApi.publishLocation(lat, lon, 6.0, 45.0, 1.4);
-              this.pushLog("ok", `Published manual GPS pin: ${lat.toFixed(5)}, ${lon.toFixed(5)}`);
+            if (
+              Number.isFinite(lat) &&
+              Number.isFinite(lon) &&
+              lat >= -90 &&
+              lat <= 90 &&
+              lon >= -180 &&
+              lon <= 180
+            ) {
+              await this.setSimulatedLocation(lat, lon);
             } else {
-              this.pushLog("warn", "Usage: /simloc [lat lon]");
+              this.pushLog("warn", "Usage: /simloc <lat> <lon> (or /simloc off)");
             }
           } else {
             this.toggleSimLocation();
@@ -1966,11 +2033,21 @@ class DumpApp {
       return;
     }
     if (!("geolocation" in navigator)) {
-      this.pushLog("warn", "Geolocation API unavailable here; use /simloc to test.");
+      this.pushLog(
+        "warn",
+        this.isSimAllowed()
+          ? "Geolocation API unavailable here; use SIM or ◎ PICK SIM on the map."
+          : "Geolocation API unavailable on this device."
+      );
       this.render();
       return;
     }
-    this.pushLog("info", "Starting live OS geolocation stream...");
+    // Stop simulated beacon when switching to real GPS
+    if (this.simTimerId !== null) {
+      window.clearInterval(this.simTimerId);
+      this.simTimerId = null;
+    }
+    this.pushLog("info", "Starting live OS geolocation stream (REAL GPS)...");
     this.gpsWatchId = navigator.geolocation.watchPosition(
       (pos) => {
         void dumpApi.publishLocation(
@@ -1978,11 +2055,17 @@ class DumpApp {
           pos.coords.longitude,
           pos.coords.accuracy ?? 10,
           pos.coords.heading,
-          pos.coords.speed
+          pos.coords.speed,
+          false
         );
       },
       (err) => {
-        this.pushLog("warn", `GPS error (${err.message}). You can use /simloc for desktop testing.`);
+        this.pushLog(
+          "warn",
+          this.isSimAllowed()
+            ? `GPS error (${err.message}). You can use SIM or ◎ PICK SIM on macOS/Windows.`
+            : `GPS error (${err.message}).`
+        );
         if (this.gpsWatchId !== null) {
           navigator.geolocation.clearWatch(this.gpsWatchId);
           this.gpsWatchId = null;
@@ -1994,32 +2077,108 @@ class DumpApp {
     this.render();
   }
 
-  private toggleSimLocation() {
-    if (this.simTimerId !== null) {
-      window.clearInterval(this.simTimerId);
-      this.simTimerId = null;
-      this.pushLog("info", "Simulated GPS beacon stopped.");
+  private loadSavedSimCoords(): { lat: number; lon: number } | null {
+    if (this.simCoords) return this.simCoords;
+    try {
+      const raw = localStorage.getItem("dump_sim_coords");
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { lat?: number; lon?: number };
+      if (
+        typeof parsed.lat === "number" &&
+        typeof parsed.lon === "number" &&
+        Number.isFinite(parsed.lat) &&
+        Number.isFinite(parsed.lon)
+      ) {
+        this.simCoords = { lat: parsed.lat, lon: parsed.lon };
+        return this.simCoords;
+      }
+    } catch {
+      // ignore invalid saved coords
+    }
+    return null;
+  }
+
+  private async setSimulatedLocation(lat: number, lon: number) {
+    if (!this.isSimAllowed()) {
+      this.pushLog("err", "Simulated location is disabled on Android — only available on macOS and Windows.");
       this.render();
       return;
     }
+    // Stop real GPS watcher so real GPS doesn't overwrite simulated location
+    if (this.gpsWatchId !== null) {
+      navigator.geolocation.clearWatch(this.gpsWatchId);
+      this.gpsWatchId = null;
+    }
+    if (this.simTimerId !== null) {
+      window.clearInterval(this.simTimerId);
+      this.simTimerId = null;
+    }
 
-    // Seed each device slightly differently around a base point so multi-device blips visibly separate on radar!
-    const devSeed = hashString(this.snapshot?.session?.device_id ?? "dump");
-    const baseLat = 35.6595 + ((devSeed % 100) - 50) * 0.00018;
-    const baseLon = 139.7004 + (((devSeed >> 8) % 100) - 50) * 0.00022;
+    this.simCoords = { lat, lon };
+    try {
+      localStorage.setItem("dump_sim_coords", JSON.stringify(this.simCoords));
+    } catch {
+      // ignore storage errors
+    }
 
-    const emitStep = () => {
-      this.simAngle += 0.25;
-      const lat = baseLat + Math.sin(this.simAngle) * 0.0022;
-      const lon = baseLon + Math.cos(this.simAngle) * 0.0025;
-      const heading = ((this.simAngle * 180) / Math.PI + 90) % 360;
-      void dumpApi.publishLocation(lat, lon, 7.5, heading, 1.8);
+    const publishSim = () => {
+      if (!this.simCoords) return;
+      void dumpApi.publishLocation(this.simCoords.lat, this.simCoords.lon, 6.0, null, 0, true);
     };
 
-    emitStep();
-    this.simTimerId = window.setInterval(emitStep, 3000);
-    this.pushLog("ok", "Simulated live GPS beacon active (publishing E2EE coordinates every 3s).");
+    try {
+      await dumpApi.publishLocation(lat, lon, 6.0, null, 0, true);
+      this.simTimerId = window.setInterval(publishSim, 5000);
+      this.pushLog(
+        "warn",
+        `Simulated location set to ${lat.toFixed(5)}, ${lon.toFixed(5)} (friends are notified it is SIMULATED).`
+      );
+      this.mapView?.notify(
+        `SIMULATED POSITION SET (${lat.toFixed(4)}, ${lon.toFixed(4)}) — FRIENDS NOTIFIED [SIM]`
+      );
+    } catch (err) {
+      this.pushLog("err", String(err));
+      this.mapView?.notify(String(err));
+    }
     this.render();
+  }
+
+  private stopSimLocation() {
+    if (this.simTimerId !== null) {
+      window.clearInterval(this.simTimerId);
+      this.simTimerId = null;
+      this.pushLog("info", "Simulated location stopped.");
+      this.mapView?.notify("SIMULATED LOCATION STOPPED");
+      this.render();
+    }
+  }
+
+  private toggleSimLocation() {
+    if (!this.isSimAllowed()) {
+      this.pushLog("err", "Simulated location is disabled on Android — only available on macOS and Windows.");
+      this.render();
+      return;
+    }
+    if (this.simTimerId !== null) {
+      this.stopSimLocation();
+      return;
+    }
+
+    const saved = this.loadSavedSimCoords();
+    if (saved) {
+      void this.setSimulatedLocation(saved.lat, saved.lon);
+      return;
+    }
+
+    // Open the live map directly in Pick-Sim mode so the user can click any desirable location!
+    this.showMap = true;
+    this.mobileTab = "map";
+    this.render();
+    this.mapView?.setPickSimMode(true);
+    this.pushLog(
+      "info",
+      "Simulated mode: click anywhere on the map to pick your location, or run /simloc <lat> <lon>."
+    );
   }
 
   private stopAllLocationLoops() {
@@ -2238,15 +2397,6 @@ function escapeHtml(s: string): string {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
-}
-
-function hashString(s: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return Math.abs(h);
 }
 
 function parseDurationSecs(raw: string): number | undefined {
