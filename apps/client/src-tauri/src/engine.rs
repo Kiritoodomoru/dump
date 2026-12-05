@@ -51,6 +51,19 @@ pub struct LiveDeviceTelemetry {
     pub bearing_deg: Option<f64>,
     pub cardinal: Option<String>,
     pub arrow: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PingEvent {
+    pub user_id: Uuid,
+    pub callsign: String,
+    pub device_label: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub color: Option<String>,
+    pub ts_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +95,8 @@ pub struct ClientSnapshot {
     pub group_messages: HashMap<Uuid, Vec<GroupChatPayload>>,
     #[serde(default)]
     pub chat_timers: HashMap<Uuid, u64>,
+    #[serde(default)]
+    pub my_color: Option<String>,
     pub locations: HashMap<Uuid, LiveDeviceTelemetry>,
     pub my_location: Option<MyLocation>,
 }
@@ -237,6 +252,7 @@ impl ClientEngine {
             messages,
             group_messages,
             chat_timers,
+            my_color: guard.profile.as_ref().and_then(|p| p.my_color.clone()),
             locations: guard.locations.clone(),
             my_location: guard.my_location.clone(),
         }
@@ -325,6 +341,7 @@ impl ClientEngine {
             messages: HashMap::new(),
             group_messages: HashMap::new(),
             chat_timers: HashMap::new(),
+            my_color: None,
         };
         self.store.save(&profile)?;
 
@@ -719,6 +736,7 @@ impl ClientEngine {
                         }
                         prune_expired_messages(p_mut, now_ms);
                     }
+                    ChatControl::Ping { .. } => {}
                 }
                 let _ = self.store.save(p_mut);
             }
@@ -876,6 +894,7 @@ impl ClientEngine {
                         speed_mps,
                         precision: effective_mode,
                         ts_ms: now,
+                        color: sanitize_hex_color(profile.my_color.clone()),
                     };
                     if let Ok(plain) = serde_json::to_vec(&payload) {
                         for dev in &peer.devices {
@@ -904,6 +923,7 @@ impl ClientEngine {
                     speed_mps,
                     precision: profile.precision,
                     ts_ms: now,
+                    color: sanitize_hex_color(profile.my_color.clone()),
                 };
                 if let Ok(plain) = serde_json::to_vec(&own_payload) {
                     for my_dev in &guard.own_devices {
@@ -1028,6 +1048,165 @@ impl ClientEngine {
         }
         self.emit_snapshot().await;
         Ok(())
+    }
+
+    pub async fn set_my_color(&self, color: String) -> Result<(), String> {
+        let trimmed = color.trim();
+        let new_color = if trimmed.is_empty() {
+            None
+        } else {
+            Some(
+                sanitize_hex_color(Some(trimmed.to_string()))
+                    .ok_or_else(|| "Color must be a hex code like #39ff88".to_string())?,
+            )
+        };
+
+        let my_loc = {
+            let mut guard = self.inner.write().await;
+            let p = guard
+                .profile
+                .as_mut()
+                .ok_or_else(|| "Not logged in".to_string())?;
+            p.my_color = new_color;
+            let _ = self.store.save(p);
+            guard.my_location.clone()
+        };
+
+        // Re-publish immediately so friends see the new colour without waiting for the next GPS tick.
+        if let Some(l) = my_loc {
+            let _ = self
+                .publish_location(l.lat, l.lon, l.accuracy_m, l.heading_deg, l.speed_mps)
+                .await;
+        } else {
+            self.emit_snapshot().await;
+        }
+        Ok(())
+    }
+
+    pub async fn send_ping(&self) -> Result<PingEvent, String> {
+        let now = Utc::now().timestamp_millis();
+        let (profile, peers, own_devices, my_loc, ws_tx) = {
+            let g = self.inner.read().await;
+            (
+                g.profile
+                    .clone()
+                    .ok_or_else(|| "Not logged in".to_string())?,
+                g.peers.clone(),
+                g.own_devices.clone(),
+                g.my_location.clone(),
+                g.ws_tx.clone(),
+            )
+        };
+
+        let my_loc = my_loc
+            .ok_or_else(|| "No location fix yet. Turn on GPS or SIM first.".to_string())?;
+        if profile.precision == LocationPrecision::Ghost {
+            return Err("You are in GHOST mode. Use /loc live or /loc fuzzy to ping.".into());
+        }
+        let color = sanitize_hex_color(profile.my_color.clone());
+
+        if peers.is_empty() {
+            return Ok(PingEvent {
+                user_id: profile.user_id,
+                callsign: profile.callsign.clone(),
+                device_label: profile.device_label.clone(),
+                lat: my_loc.lat,
+                lon: my_loc.lon,
+                color,
+                ts_ms: now,
+            });
+        }
+        let ws_tx = ws_tx.ok_or_else(|| "Relay is disconnected; ping not sent.".to_string())?;
+
+        let mut own_synced = false;
+        let mut sent_any = false;
+        for peer in &peers {
+            let mode = effective_precision(profile.precision, peer.share_mode_from_me);
+            if mode == LocationPrecision::Ghost {
+                continue;
+            }
+            let (lat, lon) = if mode == LocationPrecision::Fuzzy {
+                fuzz_coordinates(my_loc.lat, my_loc.lon)
+            } else {
+                (my_loc.lat, my_loc.lon)
+            };
+
+            let msg_id = Uuid::now_v7();
+            let make_payload = |plat: f64, plon: f64| ChatPayload {
+                msg_id,
+                conversation_peer_id: peer.user_id,
+                sender_user_id: profile.user_id,
+                sender_device_id: profile.device_id,
+                sender_callsign: profile.callsign.clone(),
+                sender_device_label: profile.device_label.clone(),
+                body: String::new(),
+                sent_at_ms: now,
+                image_data_url: None,
+                expires_at_ms: None,
+                control: Some(ChatControl::Ping {
+                    lat: plat,
+                    lon: plon,
+                    color: color.clone(),
+                }),
+            };
+
+            let mut envelopes = Vec::new();
+            if let Ok(plain) = serde_json::to_vec(&make_payload(lat, lon)) {
+                for dev in &peer.devices {
+                    if let Ok(env) = profile.keys.encrypt_for(
+                        dev.device_id,
+                        &dev.x25519_pubkey,
+                        CONTEXT_CHAT,
+                        &plain,
+                    ) {
+                        envelopes.push(env);
+                    }
+                }
+            }
+
+            // Own other devices get one exact-position copy, piggybacked on the first message.
+            if !own_synced {
+                own_synced = true;
+                if let Ok(plain) = serde_json::to_vec(&make_payload(my_loc.lat, my_loc.lon)) {
+                    for my_dev in &own_devices {
+                        if my_dev.device_id != profile.device_id {
+                            if let Ok(env) = profile.keys.encrypt_for(
+                                my_dev.device_id,
+                                &my_dev.x25519_pubkey,
+                                CONTEXT_CHAT,
+                                &plain,
+                            ) {
+                                envelopes.push(env);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if envelopes.is_empty() {
+                continue;
+            }
+            let _ = ws_tx.send(ClientWsMessage::SendChat {
+                msg_id,
+                recipient_user_id: peer.user_id,
+                envelopes,
+            });
+            sent_any = true;
+        }
+
+        if !sent_any {
+            return Err("Ping not sent: you are hidden (ghost) from every friend.".into());
+        }
+
+        Ok(PingEvent {
+            user_id: profile.user_id,
+            callsign: profile.callsign.clone(),
+            device_label: profile.device_label.clone(),
+            lat: my_loc.lat,
+            lon: my_loc.lon,
+            color,
+            ts_ms: now,
+        })
     }
 
     pub async fn reverse_geocode(&self, lat: f64, lon: f64) -> Result<String, String> {
@@ -1367,6 +1546,31 @@ impl ClientEngine {
                                         ));
                                         None
                                     }
+                                    Some(ChatControl::Ping { lat, lon, color }) => {
+                                        let fresh =
+                                            now_ms.saturating_sub(payload.sent_at_ms) <= 90_000;
+                                        let valid_pos = lat.is_finite()
+                                            && lon.is_finite()
+                                            && (-90.0..=90.0).contains(&lat)
+                                            && (-180.0..=180.0).contains(&lon);
+                                        if fresh && valid_pos {
+                                            let _ = self.app.emit(
+                                                "dump://ping",
+                                                PingEvent {
+                                                    user_id: payload.sender_user_id,
+                                                    callsign: payload.sender_callsign.clone(),
+                                                    device_label: payload
+                                                        .sender_device_label
+                                                        .clone(),
+                                                    lat,
+                                                    lon,
+                                                    color: sanitize_hex_color(color),
+                                                    ts_ms: now_ms,
+                                                },
+                                            );
+                                        }
+                                        None
+                                    }
                                     None => {
                                         let still_valid = payload
                                             .expires_at_ms
@@ -1461,6 +1665,7 @@ impl ClientEngine {
                                     ));
                                     None
                                 }
+                                Some(ChatControl::Ping { .. }) => None,
                                 None => {
                                     let still_valid =
                                         payload.expires_at_ms.map_or(true, |exp| exp > now_ms);
@@ -1527,6 +1732,7 @@ impl ClientEngine {
                                     bearing_deg: None,
                                     cardinal: None,
                                     arrow: None,
+                                    color: sanitize_hex_color(loc.color.clone()),
                                 };
                                 recompute_relative(&mut telem, my_loc.as_ref());
                                 g.locations.insert(telem.device_id, telem.clone());
@@ -1617,6 +1823,33 @@ impl ClientEngine {
                 );
             }
         }
+    }
+}
+
+fn sanitize_hex_color(opt: Option<String>) -> Option<String> {
+    let raw = opt?;
+    let s = raw.trim().trim_start_matches('#');
+    if s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(format!("#{}", s.to_ascii_lowercase()))
+    } else if s.len() == 3 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut out = String::with_capacity(7);
+        out.push('#');
+        for ch in s.chars() {
+            let lo = ch.to_ascii_lowercase();
+            out.push(lo);
+            out.push(lo);
+        }
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn effective_precision(mine: LocationPrecision, per_peer: LocationPrecision) -> LocationPrecision {
+    match (mine, per_peer) {
+        (LocationPrecision::Ghost, _) | (_, LocationPrecision::Ghost) => LocationPrecision::Ghost,
+        (LocationPrecision::Fuzzy, _) | (_, LocationPrecision::Fuzzy) => LocationPrecision::Fuzzy,
+        _ => LocationPrecision::Live,
     }
 }
 
@@ -1791,5 +2024,41 @@ async fn parse_api_response<T: serde::de::DeserializeOwned>(
         Err(format!("[{}] {}", api_err.code, api_err.message))
     } else {
         Err(format!("HTTP {}: {}", status.as_u16(), text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_hex_color_normalizes_and_rejects_invalid() {
+        assert_eq!(
+            sanitize_hex_color(Some("#39FF88".into())),
+            Some("#39ff88".into())
+        );
+        assert_eq!(
+            sanitize_hex_color(Some("ff00aa".into())),
+            Some("#ff00aa".into())
+        );
+        assert_eq!(
+            sanitize_hex_color(Some("#f0A".into())),
+            Some("#ff00aa".into())
+        );
+        assert_eq!(sanitize_hex_color(Some("not-a-hex".into())), None);
+        assert_eq!(sanitize_hex_color(Some("#12345".into())), None);
+        assert_eq!(sanitize_hex_color(None), None);
+    }
+
+    #[test]
+    fn chat_control_ping_roundtrips_json() {
+        let ctrl = ChatControl::Ping {
+            lat: 35.6595,
+            lon: 139.7004,
+            color: Some("#ff4d94".into()),
+        };
+        let json = serde_json::to_string(&ctrl).unwrap();
+        let back: ChatControl = serde_json::from_str(&json).unwrap();
+        assert_eq!(ctrl, back);
     }
 }

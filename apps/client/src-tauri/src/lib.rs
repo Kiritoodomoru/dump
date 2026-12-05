@@ -216,6 +216,16 @@ async fn reverse_geocode(
     engine.reverse_geocode(lat, lon).await
 }
 
+#[tauri::command]
+async fn send_ping(engine: State<'_, Arc<ClientEngine>>) -> Result<engine::PingEvent, String> {
+    engine.send_ping().await
+}
+
+#[tauri::command]
+async fn set_my_color(engine: State<'_, Arc<ClientEngine>>, color: String) -> Result<(), String> {
+    engine.set_my_color(color).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
@@ -267,6 +277,8 @@ pub fn run() {
             install_update,
             trigger_account_update,
             reverse_geocode,
+            send_ping,
+            set_my_color,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Dump application");

@@ -11,6 +11,7 @@ import type {
   LocationPrecision,
   MyLocation,
   PeerSummary,
+  PingEvent,
   UpdateAvailableInfo,
   UpdateProgressEvent,
   WhoisInfo,
@@ -147,6 +148,13 @@ export const dumpApi = {
 
   reverseGeocode: (lat: number, lon: number) =>
     invoke<string>("reverse_geocode", { lat, lon }),
+
+  sendPing: () => invoke<PingEvent>("send_ping"),
+
+  setMyColor: (color: string) => invoke<void>("set_my_color", { color }),
+
+  onPing: (cb: (ev: PingEvent) => void): Promise<UnlistenFn> =>
+    listen<PingEvent>("dump://ping", (ev) => cb(ev.payload)),
 
   onUpdateProgress: (cb: (ev: UpdateProgressEvent) => void): Promise<UnlistenFn> =>
     listen<UpdateProgressEvent>("dump://update-progress", (ev) => cb(ev.payload)),

@@ -301,11 +301,20 @@ pub struct EncryptedEnvelope {
     pub ciphertext: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum ChatControl {
     DeleteAll,
-    SetTimer { ttl_secs: Option<u64> },
+    SetTimer {
+        ttl_secs: Option<u64>,
+    },
+    /// Flashes the sender's position on every friend's live map.
+    Ping {
+        lat: f64,
+        lon: f64,
+        #[serde(default)]
+        color: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -358,6 +367,9 @@ pub struct LocationPayload {
     pub speed_mps: Option<f32>,
     pub precision: LocationPrecision,
     pub ts_ms: i64,
+    /// Sender-chosen map colour (`#rrggbb`), shown on every friend's map.
+    #[serde(default)]
+    pub color: Option<String>,
 }
 
 // --- WebSocket Protocol ---

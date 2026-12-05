@@ -840,3 +840,401 @@ button.active {
   background: var(--bg-panel);
   padding: 4px 10px;
 }
+
+/* --- Live Map mode: left list stays, chat + profile collapse --- */
+.shell.map-mode .footer {
+  display: none;
+}
+
+.workspace.map-mode {
+  grid-template-columns: 230px 1fr;
+}
+
+.workspace.map-mode .pane.collapsed {
+  display: none;
+}
+
+.map-pane {
+  position: relative;
+  min-width: 0;
+}
+
+.map-slot {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.map-view {
+  position: absolute;
+  inset: 0;
+  background: var(--bg);
+}
+
+.map-canvas {
+  position: absolute;
+  inset: 0;
+}
+
+.map-toolbar {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px;
+  max-width: calc(100% - 70px);
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55);
+}
+
+.map-btn {
+  font-size: 11.5px;
+  padding: 4px 9px;
+  background: var(--bg-panel);
+}
+
+.map-btn.primary {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.map-btn.primary.cooling {
+  opacity: 0.4;
+  pointer-events: none;
+}
+
+.map-color {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.map-color-picker {
+  width: 28px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border);
+  background: transparent;
+  cursor: pointer;
+}
+
+.map-color-hex {
+  width: 80px;
+  padding: 3px 6px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  outline: none;
+}
+
+.map-color-hex:focus {
+  border-color: var(--accent);
+}
+
+.map-status {
+  position: absolute;
+  left: 50%;
+  bottom: 44px;
+  z-index: 6;
+  transform: translateX(-50%);
+  padding: 5px 12px;
+  background: var(--bg-panel);
+  border: 1px solid var(--warn);
+  color: var(--warn);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.map-status.hidden {
+  display: none;
+}
+
+.map-zoom-badge {
+  position: absolute;
+  right: 10px;
+  bottom: 36px;
+  z-index: 5;
+  padding: 3px 8px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  color: var(--fg-dim);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  pointer-events: none;
+}
+
+.map-pin-card {
+  position: absolute;
+  left: 10px;
+  bottom: 42px;
+  z-index: 6;
+  min-width: 230px;
+  max-width: 300px;
+  padding: 8px 10px;
+  background: var(--bg-panel);
+  border: 1px solid var(--c, var(--accent));
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.72);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.map-pin-card.hidden {
+  display: none;
+}
+
+.map-pin-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 4px;
+}
+
+.map-pin-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--c, var(--accent));
+  font-size: 12px;
+}
+
+.map-pin-card-dev {
+  color: var(--fg-dim);
+  font-size: 11px;
+}
+
+.map-card-x {
+  padding: 0 5px;
+  font-size: 12px;
+}
+
+.map-pin-card-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: var(--fg-dim);
+}
+
+.map-pin-card-actions {
+  margin-top: 2px;
+}
+
+.map-ping-toast {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  z-index: 7;
+  transform: translateX(-50%);
+  padding: 6px 14px;
+  background: var(--bg-panel);
+  border: 1px solid var(--c, var(--accent));
+  color: var(--c, var(--accent));
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: 0 0 18px rgba(0, 0, 0, 0.75);
+  animation: map-ping-flash 0.8s steps(2) infinite;
+}
+
+.map-ping-toast.hidden {
+  display: none;
+}
+
+button.ping-alert {
+  border-color: var(--warn);
+  color: var(--warn);
+  font-weight: 700;
+  animation: map-ping-flash 0.75s steps(2) infinite;
+}
+
+/* People on the map */
+.map-pin {
+  position: relative;
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
+}
+
+.map-pin-dot {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--c);
+  border: 2px solid var(--bg);
+  box-shadow: 0 0 0 1px var(--c), 0 0 12px var(--c);
+}
+
+.map-pin.me .map-pin-dot {
+  box-shadow: 0 0 0 2px var(--c), 0 0 18px var(--c);
+}
+
+.map-pin.stale {
+  opacity: 0.45;
+}
+
+.map-pin-label {
+  position: absolute;
+  top: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 1px 6px;
+  background: var(--bg-panel);
+  border: 1px solid var(--c);
+  color: var(--c);
+  font-size: 11px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+/* Ping: flashing rings at the sender's position */
+.map-ping {
+  position: relative;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.map-ping .ring {
+  position: absolute;
+  left: -9px;
+  top: -9px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 3px solid var(--c);
+  box-shadow: 0 0 14px var(--c);
+  opacity: 0;
+  animation: map-ping-ring 1.6s ease-out infinite;
+}
+
+.map-ping .ring.r2 {
+  animation-delay: 0.5s;
+}
+
+.map-ping .ring.r3 {
+  animation-delay: 1s;
+}
+
+.map-ping .beacon {
+  position: absolute;
+  left: -8px;
+  top: -8px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--c);
+  box-shadow: 0 0 18px var(--c), 0 0 32px var(--c);
+  animation: map-ping-flash 0.45s steps(2) infinite;
+}
+
+.map-ping .tag {
+  position: absolute;
+  left: 0;
+  top: -38px;
+  transform: translateX(-50%);
+  padding: 1px 7px;
+  background: var(--c);
+  color: var(--bg);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  animation: map-ping-flash 0.7s steps(2) infinite;
+}
+
+@keyframes map-ping-ring {
+  0% {
+    transform: scale(0.4);
+    opacity: 0.95;
+  }
+  100% {
+    transform: scale(7);
+    opacity: 0;
+  }
+}
+
+@keyframes map-ping-flash {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.peer-swatch {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--c);
+  box-shadow: 0 0 6px var(--c);
+  flex: none;
+}
+
+/* Match MapLibre's built-in controls to the terminal theme */
+.maplibregl-ctrl-group {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.maplibregl-ctrl-group button {
+  background-color: transparent;
+  border-radius: 0;
+}
+
+.maplibregl-ctrl-group button + button {
+  border-top: 1px solid var(--border);
+}
+
+.maplibregl-ctrl-group button .maplibregl-ctrl-icon {
+  filter: invert(1) opacity(0.85);
+}
+
+.maplibregl-ctrl-scale {
+  background: var(--bg-panel);
+  border-color: var(--fg-dim);
+  color: var(--fg-dim);
+  font-family: var(--font-mono);
+}
+
+.maplibregl-ctrl-attrib,
+.maplibregl-ctrl.maplibregl-ctrl-attrib.maplibregl-compact {
+  background: var(--bg-panel);
+  color: var(--fg-dim);
+  font-family: var(--font-mono);
+}
+
+.maplibregl-ctrl-attrib a {
+  color: var(--accent);
+}
+
+.maplibregl-ctrl-attrib-button {
+  filter: invert(1);
+}
+
+@media (max-width: 900px) {
+  .workspace.map-mode {
+    grid-template-columns: 1fr;
+  }
+  .map-toolbar {
+    max-width: calc(100% - 56px);
+    padding: 5px;
+    gap: 4px;
+  }
+  .map-btn {
+    font-size: 11px;
+    padding: 3px 7px;
+  }
+  .map-color-hex {
+    width: 72px;
+  }
+}

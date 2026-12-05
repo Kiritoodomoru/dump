@@ -23,6 +23,8 @@ pub struct StoredProfile {
     pub group_messages: HashMap<Uuid, Vec<GroupChatPayload>>,
     #[serde(default)]
     pub chat_timers: HashMap<Uuid, u64>,
+    #[serde(default)]
+    pub my_color: Option<String>,
 }
 
 pub struct ProfileStore {

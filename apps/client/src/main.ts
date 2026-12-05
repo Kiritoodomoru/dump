@@ -1,10 +1,12 @@
 import "./style.css";
 import { dumpApi } from "./api";
+import { MapView, defaultColorFor, validHex, type MapPerson, type MapPingInput } from "./map";
 import type {
   ClientSnapshot,
   GroupSummary,
   LocationPrecision,
   PeerSummary,
+  PingEvent,
   SystemLogLine,
   UpdateAvailableInfo,
 } from "./types";
@@ -26,9 +28,13 @@ class DumpApp {
   private snapshot: ClientSnapshot | null = null;
   private selectedChannel: { kind: "peer" | "group"; id: string } | null = null;
   private showProfile = true;
+  private showMap = false;
+  private mapView: MapView | null = null;
+  private pendingPings: Array<MapPingInput & { expiresAt: number }> = [];
+  private mapPingAlertUntil = 0;
   private showChatDevices = false;
   private showGroupCreate = false;
-  private mobileTab: "peers" | "chat" | "info" = "chat";
+  private mobileTab: "peers" | "chat" | "info" | "map" = "chat";
   private gateMode: "onboarding" | "link" = "onboarding";
   private showCustomServer = false;
   private gateError = "";
@@ -70,10 +76,13 @@ class DumpApp {
   }
 
   public async init() {
-    const ver = await dumpApi.getAppVersion().catch(() => "1.4.1");
+    const ver = await dumpApi.getAppVersion().catch(() => "1.5.0");
     this.pushLog("info", `DUMP v${ver} initialized. Type /help for terminal commands.`);
     await dumpApi.onState((snap) => {
       this.applySnapshot(snap);
+    });
+    await dumpApi.onPing((ev) => {
+      this.handlePing(ev);
     });
     await dumpApi.onChat((msg) => {
       if (this.snapshot?.session && msg.sender_user_id !== this.snapshot.session.user_id) {
@@ -337,7 +346,7 @@ class DumpApp {
       this.stickToBottom = true;
       this.savedScrollTop = 0;
       this.lastChannelKey = channelKey;
-    } else if (prevStream) {
+    } else if (prevStream && prevStream.clientHeight > 0) {
       const distFromBottom =
         prevStream.scrollHeight - prevStream.scrollTop - prevStream.clientHeight;
       this.stickToBottom = distFromBottom <= 40;
@@ -361,8 +370,11 @@ class DumpApp {
                 ? "ONLINE"
                 : "OFFLINE";
               const ttl = timers[peer.user_id];
+              const swatchHtml = this.showMap
+                ? `<span class="peer-swatch" style="--c:${this.colorForPeer(peer)}"></span>`
+                : "";
               const timerHtml = ttl ? `<span class="timer-badge">⏱${formatTimerShort(ttl)}</span>` : "";
-              return `<div class="peer-row ${selected}" data-peer-id="${peer.user_id}" data-label="@${escapeHtml(peer.callsign)}"><div class="peer-name"><span class="dot ${anyOnline ? "online" : "offline"}">${anyOnline ? "●" : "○"}</span><span>@${escapeHtml(peer.callsign)}</span>${timerHtml}</div><div class="peer-meta">${escapeHtml(meta)}</div></div>`;
+              return `<div class="peer-row ${selected}" data-peer-id="${peer.user_id}" data-label="@${escapeHtml(peer.callsign)}"><div class="peer-name">${swatchHtml}<span class="dot ${anyOnline ? "online" : "offline"}">${anyOnline ? "●" : "○"}</span><span>@${escapeHtml(peer.callsign)}</span>${timerHtml}</div><div class="peer-meta">${escapeHtml(meta)}</div></div>`;
             })
             .join("");
 
@@ -447,6 +459,8 @@ class DumpApp {
     }
 
     const profilePanelHtml = this.buildProfilePanelHtml(selectedPeer, selectedGroup);
+    const mapPeopleCount = this.showMap ? this.buildMapPeople().length : 0;
+    const hasPingAlert = !this.showMap && Date.now() < this.mapPingAlertUntil;
     const promptPath = selectedPeer
       ? `~/chat/${selectedPeer.callsign}`
       : selectedGroup
@@ -459,7 +473,7 @@ class DumpApp {
       : "Type /invite, /pair, /group create <name>, /redeem <code>, or /help...";
 
     this.root.innerHTML = `
-      <div class="shell">
+      <div class="shell ${this.showMap ? "map-mode" : ""}">
         <header class="topbar">
           <div class="topbar-left">
             <span class="brand">DUMP</span>
@@ -473,16 +487,18 @@ class DumpApp {
               <button data-mtab="peers" class="${this.mobileTab === "peers" ? "active" : ""}">PEERS</button>
               <button data-mtab="chat" class="${this.mobileTab === "chat" ? "active" : ""}">CHAT</button>
               <button data-mtab="info" class="${this.mobileTab === "info" ? "active" : ""}">INFO</button>
+              <button data-mtab="map" class="${this.mobileTab === "map" ? "active" : ""} ${hasPingAlert ? "ping-alert" : ""}">MAP${hasPingAlert ? " ●" : ""}</button>
             </div>
             <button id="btn-gps" class="${this.gpsWatchId !== null ? "active" : ""}">GPS</button>
             <button id="btn-sim" class="${this.simTimerId !== null ? "active" : ""}">SIM</button>
+            <button id="btn-map" class="${this.showMap ? "active" : ""} ${hasPingAlert ? "ping-alert" : ""}">MAP${hasPingAlert ? " ●" : ""}</button>
             <button id="btn-info" class="${this.showProfile ? "active" : ""}">INFO</button>
             <button id="btn-theme">THEME</button>
           </div>
         </header>
         ${this.buildUpdateBannerHtml()}
 
-        <main class="workspace ${this.showProfile ? "" : "info-hidden"}">
+        <main class="workspace ${this.showProfile ? "" : "info-hidden"} ${this.showMap ? "map-mode" : ""}">
           <section class="pane" data-mobile-hidden="${this.mobileTab !== "peers"}">
             <div class="pane-header">
               <span><strong>PEERS</strong> (${snap.peers.length})</span>
@@ -499,7 +515,7 @@ class DumpApp {
             </div>
           </section>
 
-          <section class="pane" data-mobile-hidden="${this.mobileTab !== "chat"}">
+          <section class="pane ${this.showMap ? "collapsed" : ""}" data-mobile-hidden="${this.mobileTab !== "chat"}">
             <div class="pane-header">
               <span>
                 ${
@@ -549,7 +565,7 @@ class DumpApp {
           ${
             this.showProfile
               ? `
-            <section class="pane" data-mobile-hidden="${this.mobileTab !== "info"}">
+            <section class="pane ${this.showMap ? "collapsed" : ""}" data-mobile-hidden="${this.mobileTab !== "info"}">
               <div class="pane-header">
                 <span><strong>${
                   selectedPeer
@@ -571,6 +587,20 @@ class DumpApp {
               <div class="profile-panel">${profilePanelHtml}</div>
             </section>
           `
+              : ""
+          }
+          ${
+            this.showMap
+              ? `<section class="pane map-pane" data-mobile-hidden="${this.mobileTab !== "map"}">
+              <div class="pane-header">
+                <span><strong>LIVE MAP</strong> (${mapPeopleCount} ON MAP)</span>
+                <span style="display:flex;align-items:center;gap:8px;">
+                  <span>${snap.my_location ? "● SHARING" : "○ NO FIX — START GPS OR SIM"}</span>
+                  <button type="button" id="btn-map-close" title="Close map and restore chat + profile">← CHAT</button>
+                </span>
+              </div>
+              <div class="map-slot" id="map-slot"></div>
+            </section>`
               : ""
           }
         </main>
@@ -634,6 +664,8 @@ class DumpApp {
         streamEl.scrollTop = this.savedScrollTop;
       }
       const syncScrollBtn = () => {
+        // The chat is collapsed while the map is open; don't treat that as "scrolled up".
+        if (streamEl.clientHeight === 0) return;
         const dist = streamEl.scrollHeight - streamEl.scrollTop - streamEl.clientHeight;
         this.stickToBottom = dist <= 40;
         this.savedScrollTop = streamEl.scrollTop;
@@ -651,6 +683,173 @@ class DumpApp {
     // Bind events
     this.bindShellEvents(cmdInput);
     this.bindUpdateBannerEvents();
+
+    // Mount the persistent live map into its slot (the map itself survives re-renders)
+    if (this.showMap) {
+      const slot = this.root.querySelector("#map-slot") as HTMLElement | null;
+      if (slot) {
+        if (!this.mapView) {
+          this.mapView = new MapView();
+          this.mapView.onPing = () => void this.sendMapPing();
+          this.mapView.onColor = (hex) => {
+            void dumpApi.setMyColor(hex).catch((err) => {
+              this.pushLog("err", String(err));
+              this.mapView?.notify(String(err));
+            });
+          };
+          this.mapView.onOpenChat = (userId) => {
+            this.selectedChannel = { kind: "peer", id: userId };
+            this.showMap = false;
+            this.mobileTab = "chat";
+            this.render();
+          };
+        }
+        this.mapView.attach(slot);
+        this.mapView.update(
+          this.buildMapPeople(),
+          this.myMapColor(),
+          validHex(snap.my_color) !== null
+        );
+        if (this.pendingPings.length > 0) {
+          const now = Date.now();
+          const fresh = this.pendingPings.filter((p) => p.expiresAt > now);
+          this.pendingPings = [];
+          for (const p of fresh) {
+            this.mapView.showPing(p);
+          }
+        }
+      }
+    }
+  }
+
+  private myMapColor(): string {
+    const snap = this.snapshot!;
+    return validHex(snap.my_color) ?? defaultColorFor(snap.session!.user_id);
+  }
+
+  private colorForPeer(peer: PeerSummary): string {
+    const snap = this.snapshot!;
+    for (const d of peer.devices) {
+      const c = validHex(snap.locations[d.device_id]?.color);
+      if (c) return c;
+    }
+    return defaultColorFor(peer.user_id);
+  }
+
+  private buildMapPeople(): MapPerson[] {
+    const snap = this.snapshot;
+    const session = snap?.session;
+    if (!snap || !session) return [];
+
+    const telems = Object.values(snap.locations);
+    const perUser = new Map<string, number>();
+    for (const t of telems) perUser.set(t.user_id, (perUser.get(t.user_id) ?? 0) + 1);
+
+    const people: MapPerson[] = telems.map((t) => {
+      const own = t.user_id === session.user_id;
+      const multi = (perUser.get(t.user_id) ?? 0) > 1;
+      const detailParts = [t.precision.toUpperCase()];
+      if (t.distance_label) detailParts.push(`${t.distance_label} ${t.arrow ?? ""}`.trim());
+      if (t.speed_mps !== null && t.speed_mps > 0.3) {
+        detailParts.push(`${(t.speed_mps * 3.6).toFixed(1)} km/h`);
+      }
+      return {
+        key: t.device_id,
+        userId: t.user_id,
+        callsign: t.callsign,
+        deviceLabel: t.device_label,
+        label: own || multi ? `@${t.callsign} (${t.device_label})` : `@${t.callsign}`,
+        title: `${t.callsign} (${t.device_label}) · ${detailParts.join(" · ")}`,
+        detail: detailParts.join(" · "),
+        lat: t.lat,
+        lon: t.lon,
+        color: validHex(t.color) ?? defaultColorFor(t.user_id),
+        ts: t.ts_ms,
+        isMe: false,
+      };
+    });
+
+    if (snap.my_location) {
+      people.push({
+        key: "me",
+        userId: session.user_id,
+        callsign: session.callsign,
+        deviceLabel: session.device_label,
+        label: `@${session.callsign} (you)`,
+        title: `You · ${session.device_label}`,
+        detail: `${snap.precision.toUpperCase()} · ±${Math.round(snap.my_location.accuracy_m)}m`,
+        lat: snap.my_location.lat,
+        lon: snap.my_location.lon,
+        color: this.myMapColor(),
+        ts: snap.my_location.ts_ms,
+        isMe: true,
+      });
+    }
+    return people;
+  }
+
+  private toggleMap() {
+    this.showMap = !this.showMap;
+    if (this.showMap) {
+      this.mapPingAlertUntil = 0;
+    }
+    this.mobileTab = this.showMap ? "map" : "chat";
+    this.render();
+  }
+
+  private async sendMapPing() {
+    try {
+      const ev = await dumpApi.sendPing();
+      const pingPayload: MapPingInput = {
+        lat: ev.lat,
+        lon: ev.lon,
+        color: validHex(ev.color) ?? defaultColorFor(ev.user_id),
+        label: "YOU",
+        userId: ev.user_id,
+        isMe: true,
+      };
+      if (this.showMap && this.mapView) {
+        this.mapView.showPing(pingPayload);
+      }
+      const peerCount = this.snapshot?.peers.length ?? 0;
+      const msg =
+        peerCount > 0
+          ? "Ping sent — your position is flashing on your friends' maps."
+          : "Ping flashed on your map (link friends via /invite or /pair to ping them too).";
+      this.pushLog("ok", msg);
+    } catch (err) {
+      const msg = String(err);
+      this.pushLog("err", msg);
+      this.mapView?.notify(msg);
+    }
+    this.render();
+  }
+
+  private handlePing(ev: PingEvent) {
+    const mine = ev.user_id === this.snapshot?.session?.user_id;
+    const label = mine ? `@${ev.callsign} (${ev.device_label})` : `@${ev.callsign}`;
+    const pingInput: MapPingInput = {
+      lat: ev.lat,
+      lon: ev.lon,
+      color: validHex(ev.color) ?? defaultColorFor(ev.user_id),
+      label,
+      userId: ev.user_id,
+      isMe: mine,
+    };
+    this.pushLog("warn", `${label} pinged at ${ev.lat.toFixed(4)}, ${ev.lon.toFixed(4)}.`);
+    if (this.showMap && this.mapView) {
+      this.mapView.showPing(pingInput);
+    } else {
+      const expiresAt = Date.now() + 10000;
+      this.pendingPings.push({ ...pingInput, expiresAt });
+      this.mapPingAlertUntil = expiresAt;
+      window.setTimeout(() => {
+        if (!this.showMap && Date.now() >= this.mapPingAlertUntil) {
+          this.render();
+        }
+      }, 10100);
+    }
+    this.render();
   }
 
   private buildStreamHtml(
@@ -937,6 +1136,27 @@ class DumpApp {
         if (Date.now() < this.suppressRowClickUntil) return;
         this.selectedChannel = { kind, id };
         this.showChatDevices = false;
+        if (this.showMap) {
+          if (kind === "peer") {
+            this.mobileTab = "map";
+            this.render();
+            if (!this.mapView?.flyToUser(id)) {
+              this.mapView?.notify(`${label} HAS NO LIVE POSITION YET`);
+            }
+            return;
+          }
+          // Clicking a group exits map mode to open the group chat
+          this.showMap = false;
+        }
+        this.mobileTab = "chat";
+        this.render();
+      });
+
+      el.addEventListener("dblclick", () => {
+        if (!this.showMap) return;
+        this.selectedChannel = { kind, id };
+        this.showChatDevices = false;
+        this.showMap = false;
         this.mobileTab = "chat";
         this.render();
       });
@@ -1208,14 +1428,31 @@ class DumpApp {
       this.render();
     });
 
+    this.root.querySelector("#btn-map")?.addEventListener("click", () => {
+      this.toggleMap();
+    });
+
+    this.root.querySelector("#btn-map-close")?.addEventListener("click", () => {
+      this.showMap = false;
+      this.mobileTab = "chat";
+      this.render();
+    });
+
     this.root.querySelector("#btn-info")?.addEventListener("click", () => {
-      this.showProfile = !this.showProfile;
+      if (this.showMap) {
+        this.showMap = false;
+        this.showProfile = true;
+        this.mobileTab = "info";
+      } else {
+        this.showProfile = !this.showProfile;
+      }
       this.render();
     });
 
     this.root.querySelector("#btn-theme")?.addEventListener("click", () => {
       this.themeIdx = (this.themeIdx + 1) % THEMES.length;
       document.documentElement.setAttribute("data-theme", THEMES[this.themeIdx]);
+      this.mapView?.applyTheme();
       this.pushLog("info", `Switched terminal theme to "${THEMES[this.themeIdx]}".`);
       this.render();
     });
@@ -1230,7 +1467,13 @@ class DumpApp {
 
     this.root.querySelectorAll<HTMLElement>("[data-mtab]").forEach((el) => {
       el.addEventListener("click", () => {
-        const t = el.dataset.mtab as "peers" | "chat" | "info";
+        const t = el.dataset.mtab as "peers" | "chat" | "info" | "map";
+        if (t === "map") {
+          this.showMap = true;
+          this.mapPingAlertUntil = 0;
+        } else if (t === "chat" || t === "info") {
+          this.showMap = false;
+        }
         this.mobileTab = t;
         this.render();
       });
@@ -1326,6 +1569,9 @@ class DumpApp {
               "  /whois [@callsign]      Inspect peer devices, E2EE fingerprints & telemetry",
               "  /loc <live|fuzzy|ghost> Set location precision",
               "  /simloc [lat lon]       Send/toggle simulated live GPS movement for testing",
+              "  /map                    Toggle live interactive Bump-style map",
+              "  /ping                   Flash your live position on your friends' maps",
+              "  /color <#hex|auto>      Set your map marker hex colour (e.g. /color #ff00aa)",
               "  /info                   Toggle profile info panel",
               "  /update                 Check for & install Dump updates",
               "  /theme <name>           Switch theme (phosphor, amber, cyan, mono)",
@@ -1499,8 +1745,35 @@ class DumpApp {
           }
           break;
         }
+        case "map": {
+          this.toggleMap();
+          return;
+        }
+        case "ping": {
+          await this.sendMapPing();
+          return;
+        }
+        case "color": {
+          const rawColor = (args[0] ?? "").trim();
+          if (!rawColor) {
+            this.pushLog("info", `Your map colour is ${this.myMapColor()}. Usage: /color #ff00aa | auto`);
+          } else if (rawColor.toLowerCase() === "auto") {
+            await dumpApi.setMyColor("");
+            this.pushLog("ok", "Map colour reset to automatic.");
+          } else {
+            const hex = validHex(rawColor);
+            if (!hex) {
+              this.pushLog("warn", "Usage: /color #rrggbb (e.g. /color #39ff88) or /color auto");
+            } else {
+              await dumpApi.setMyColor(hex);
+              this.pushLog("ok", `Map colour set to ${hex}.`);
+            }
+          }
+          break;
+        }
         case "info":
         case "radar": {
+          this.showMap = false;
           this.showProfile = !this.showProfile;
           break;
         }
@@ -1510,6 +1783,7 @@ class DumpApp {
           if (idx >= 0) {
             this.themeIdx = idx;
             document.documentElement.setAttribute("data-theme", THEMES[idx]);
+            this.mapView?.applyTheme();
             this.pushLog("info", `Theme set to ${THEMES[idx]}.`);
           } else {
             this.pushLog("warn", `Themes: ${THEMES.join(", ")}`);

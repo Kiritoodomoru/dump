@@ -96,6 +96,17 @@ export interface LiveDeviceTelemetry {
   bearing_deg: number | null;
   cardinal: string | null;
   arrow: string | null;
+  color?: string | null;
+}
+
+export interface PingEvent {
+  user_id: string;
+  callsign: string;
+  device_label: string;
+  lat: number;
+  lon: number;
+  color: string | null;
+  ts_ms: number;
 }
 
 export interface SessionSummary {
@@ -121,6 +132,7 @@ export interface ClientSnapshot {
   messages: Record<string, ChatPayload[]>;
   group_messages: Record<string, GroupChatPayload[]>;
   chat_timers?: Record<string, number>;
+  my_color?: string | null;
   locations: Record<string, LiveDeviceTelemetry>;
   my_location: MyLocation | null;
 }

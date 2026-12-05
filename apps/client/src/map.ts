@@ -1,0 +1,914 @@
+import maplibregl from "maplibre-gl";
+import "maplibre-gl/dist/maplibre-gl.css";
+
+export interface MapPerson {
+  key: string;
+  userId: string;
+  label: string;
+  callsign: string;
+  deviceLabel: string;
+  title: string;
+  detail: string;
+  lat: number;
+  lon: number;
+  color: string;
+  ts: number;
+  isMe: boolean;
+}
+
+export interface MapPingInput {
+  lat: number;
+  lon: number;
+  color: string;
+  label: string;
+  userId?: string;
+  isMe?: boolean;
+}
+
+// ---------- colour helpers ----------
+
+const HEX6_RE = /^#?[0-9a-fA-F]{6}$/;
+const HEX3_RE = /^#?[0-9a-fA-F]{3}$/;
+
+/** Normalizes `#rrggbb`, `rrggbb`, `#rgb`, or `rgb` to lowercase `#rrggbb`. */
+export function validHex(c?: string | null): string | null {
+  if (!c) return null;
+  const trimmed = c.trim();
+  if (HEX6_RE.test(trimmed)) {
+    const body = trimmed.startsWith("#") ? trimmed.slice(1) : trimmed;
+    return `#${body.toLowerCase()}`;
+  }
+  if (HEX3_RE.test(trimmed)) {
+    const body = (trimmed.startsWith("#") ? trimmed.slice(1) : trimmed).toLowerCase();
+    return `#${body[0]}${body[0]}${body[1]}${body[1]}${body[2]}${body[2]}`;
+  }
+  return null;
+}
+
+function hslToHex(h: number, s: number, l: number): string {
+  const a = s * Math.min(l, 1 - l);
+  const f = (n: number) => {
+    const k = (n + h / 30) % 12;
+    const c = l - a * Math.max(Math.min(k - 3, 9 - k, 1), -1);
+    return Math.round(255 * c)
+      .toString(16)
+      .padStart(2, "0");
+  };
+  return `#${f(0)}${f(8)}${f(4)}`;
+}
+
+/** Stable, vivid per-person colour used until someone picks their own hex. */
+export function defaultColorFor(id: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < id.length; i++) {
+    h ^= id.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return hslToHex(Math.abs(h) % 360, 0.85, 0.6);
+}
+
+function hexToRgb(hex: string): [number, number, number] {
+  let h = hex.trim().replace("#", "");
+  if (h.length === 3) h = h.split("").map((c) => c + c).join("");
+  const n = parseInt(h.slice(0, 6), 16);
+  if (Number.isNaN(n)) return [128, 128, 128];
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function mix(a: string, b: string, t: number): string {
+  const ra = hexToRgb(a);
+  const rb = hexToRgb(b);
+  const out = ra.map((v, i) => Math.round(v + (rb[i] - v) * t));
+  return `#${out.map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+}
+
+// ---------- theme-matched vector style ----------
+
+interface Theme {
+  bg: string;
+  land: string;
+  water: string;
+  coast: string;
+  green: string;
+  ice: string;
+  building: string;
+  roadMinor: string;
+  roadTertiary: string;
+  roadSecondary: string;
+  roadPrimary: string;
+  roadHighway: string;
+  boundary: string;
+  label: string;
+  labelDim: string;
+}
+
+function readTheme(): Theme {
+  const cs = getComputedStyle(document.documentElement);
+  const v = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
+  const bg = v("--bg", "#050806");
+  const elev = v("--bg-elev", "#0d1711");
+  const fg = v("--fg", "#d7f5e1");
+  const dim = v("--fg-dim", "#6e997e");
+  const accent = v("--accent", "#39ff88");
+  const accentDim = v("--accent-dim", "#1b5e37");
+
+  const land = mix(elev, accentDim, 0.25);
+  const boundary = mix(accentDim, accent, 0.55);
+  return {
+    bg,
+    land,
+    water: bg,
+    coast: mix(land, boundary, 0.35),
+    green: mix(land, accent, 0.1),
+    ice: mix(land, fg, 0.16),
+    building: mix(land, dim, 0.22),
+    roadMinor: mix(land, dim, 0.48),
+    roadTertiary: mix(land, dim, 0.78),
+    roadSecondary: mix(dim, accent, 0.38),
+    roadPrimary: mix(dim, accent, 0.72),
+    roadHighway: accent,
+    boundary,
+    label: mix(dim, fg, 0.5),
+    labelDim: dim,
+  };
+}
+
+type Stop = [number, number];
+const zoomExpr = (...stops: Stop[]): any => [
+  "interpolate",
+  ["exponential", 1.4],
+  ["zoom"],
+  ...stops.flat(),
+];
+
+const linearZoomExpr = (...stops: Stop[]): any => [
+  "interpolate",
+  ["linear"],
+  ["zoom"],
+  ...stops.flat(),
+];
+
+function buildStyle(t: Theme): any {
+  const road = (
+    id: string,
+    classes: string[],
+    minzoom: number,
+    color: string,
+    stops: Stop[],
+    extraPaint: Record<string, any> = {}
+  ): any => ({
+    id,
+    type: "line",
+    source: "omt",
+    "source-layer": "transportation",
+    minzoom,
+    filter: ["in", ["get", "class"], ["literal", classes]],
+    layout: { "line-cap": "round", "line-join": "round" },
+    paint: {
+      "line-color": color,
+      "line-width": zoomExpr(...stops),
+      ...extraPaint,
+    },
+  });
+
+  const casing = (id: string, classes: string[], minzoom: number, stops: Stop[]): any => ({
+    ...road(id, classes, minzoom, t.bg, stops),
+  });
+
+  const place = (
+    id: string,
+    classes: string[],
+    minzoom: number,
+    maxzoom: number,
+    color: string,
+    stops: Stop[],
+    upper = false
+  ): any => ({
+    id,
+    type: "symbol",
+    source: "omt",
+    "source-layer": "place",
+    minzoom,
+    maxzoom,
+    filter: ["in", ["get", "class"], ["literal", classes]],
+    layout: {
+      "text-field": ["coalesce", ["get", "name:latin"], ["get", "name"]],
+      "text-font": ["Noto Sans Regular"],
+      "text-size": zoomExpr(...stops),
+      "text-max-width": 8,
+      "text-transform": upper ? "uppercase" : "none",
+      "text-letter-spacing": upper ? 0.1 : 0,
+      "symbol-sort-key": ["coalesce", ["get", "rank"], 99],
+    },
+    paint: {
+      "text-color": color,
+      "text-halo-color": t.bg,
+      "text-halo-width": 1.5,
+    },
+  });
+
+  const roadLabel = (
+    id: string,
+    classes: string[],
+    minzoom: number,
+    color: string,
+    stops: Stop[]
+  ): any => ({
+    id,
+    type: "symbol",
+    source: "omt",
+    "source-layer": "transportation_name",
+    minzoom,
+    filter: ["in", ["get", "class"], ["literal", classes]],
+    layout: {
+      "symbol-placement": "line",
+      "text-field": ["coalesce", ["get", "name:latin"], ["get", "name"]],
+      "text-font": ["Noto Sans Regular"],
+      "text-size": linearZoomExpr(...stops),
+      "text-max-angle": 30,
+      "symbol-spacing": 320,
+    },
+    paint: {
+      "text-color": color,
+      "text-halo-color": t.bg,
+      "text-halo-width": 1.4,
+    },
+  });
+
+  const layers: any[] = [
+    { id: "bg", type: "background", paint: { "background-color": t.land } },
+    {
+      id: "landcover-ice",
+      type: "fill",
+      source: "omt",
+      "source-layer": "landcover",
+      filter: ["==", ["get", "class"], "ice"],
+      paint: { "fill-color": t.ice, "fill-opacity": 0.9 },
+    },
+    {
+      id: "landcover-green",
+      type: "fill",
+      source: "omt",
+      "source-layer": "landcover",
+      filter: ["in", ["get", "class"], ["literal", ["grass", "wood", "wetland", "farmland"]]],
+      paint: { "fill-color": t.green, "fill-opacity": 0.55 },
+    },
+    {
+      id: "park",
+      type: "fill",
+      source: "omt",
+      "source-layer": "park",
+      minzoom: 5,
+      paint: { "fill-color": t.green, "fill-opacity": 0.7 },
+    },
+    {
+      id: "landuse-urban",
+      type: "fill",
+      source: "omt",
+      "source-layer": "landuse",
+      minzoom: 8,
+      filter: ["in", ["get", "class"], ["literal", ["residential", "suburb", "neighbourhood"]]],
+      paint: { "fill-color": mix(t.land, t.labelDim, 0.1), "fill-opacity": 0.55 },
+    },
+    {
+      id: "water",
+      type: "fill",
+      source: "omt",
+      "source-layer": "water",
+      paint: {
+        "fill-color": t.water,
+        "fill-outline-color": t.coast,
+      },
+    },
+    {
+      id: "waterway",
+      type: "line",
+      source: "omt",
+      "source-layer": "waterway",
+      minzoom: 9,
+      paint: { "line-color": t.water, "line-width": zoomExpr([9, 0.5], [14, 2], [18, 6]) },
+    },
+    {
+      id: "building",
+      type: "fill",
+      source: "omt",
+      "source-layer": "building",
+      minzoom: 15,
+      paint: { "fill-color": t.building, "fill-opacity": 0.72 },
+    },
+
+    // --- SMALL ROADS: only visible when zoomed in; disappear when zoomed out ---
+    road(
+      "road-path",
+      ["path", "track", "pedestrian"],
+      15.2,
+      t.roadMinor,
+      [
+        [15.2, 0.5],
+        [18, 1.8],
+      ],
+      {
+        "line-dasharray": [2, 2],
+        "line-opacity": linearZoomExpr([15.2, 0], [16, 0.75]),
+      }
+    ),
+    road(
+      "road-service",
+      ["service"],
+      14.5,
+      t.roadMinor,
+      [
+        [14.5, 0.5],
+        [18, 3.2],
+      ],
+      {
+        "line-opacity": linearZoomExpr([14.5, 0], [15.2, 0.85]),
+      }
+    ),
+    road(
+      "road-minor",
+      ["minor"],
+      13,
+      t.roadMinor,
+      [
+        [13, 0.5],
+        [15, 1.6],
+        [18, 7.5],
+      ],
+      {
+        "line-opacity": linearZoomExpr([13, 0], [13.7, 0.9]),
+      }
+    ),
+    road(
+      "road-tertiary",
+      ["tertiary"],
+      11.2,
+      t.roadTertiary,
+      [
+        [11.2, 0.6],
+        [14, 2.2],
+        [18, 11],
+      ],
+      {
+        "line-opacity": linearZoomExpr([11.2, 0], [12, 0.95]),
+      }
+    ),
+
+    // --- BIG ROADS: stay visible much further out, clearly thicker & brighter with casing ---
+    casing("road-secondary-casing", ["secondary"], 8, [
+      [8, 1.4],
+      [14, 5],
+      [18, 18],
+    ]),
+    road("road-secondary", ["secondary"], 8, t.roadSecondary, [
+      [8, 0.7],
+      [14, 3.3],
+      [18, 15.5],
+    ]),
+    casing("road-primary-casing", ["primary"], 6, [
+      [6, 1.7],
+      [14, 6.8],
+      [18, 22],
+    ]),
+    road("road-primary", ["primary"], 6, t.roadPrimary, [
+      [6, 0.9],
+      [14, 4.6],
+      [18, 19.5],
+    ]),
+    casing("road-highway-casing", ["motorway", "trunk"], 4, [
+      [4, 1.9],
+      [14, 8],
+      [18, 26],
+    ]),
+    road("road-highway", ["motorway", "trunk"], 4, t.roadHighway, [
+      [4, 1.0],
+      [14, 5.6],
+      [18, 23.5],
+    ]),
+
+    {
+      id: "boundary-state",
+      type: "line",
+      source: "omt",
+      "source-layer": "boundary",
+      minzoom: 4,
+      filter: ["==", ["get", "admin_level"], 4],
+      paint: {
+        "line-color": mix(t.boundary, t.land, 0.5),
+        "line-width": 0.7,
+        "line-dasharray": [1, 2],
+      },
+    },
+    {
+      id: "boundary-country",
+      type: "line",
+      source: "omt",
+      "source-layer": "boundary",
+      filter: [
+        "all",
+        ["==", ["get", "admin_level"], 2],
+        ["!=", ["get", "maritime"], 1],
+      ],
+      paint: {
+        "line-color": t.boundary,
+        "line-width": zoomExpr([0, 0.65], [6, 1.4], [12, 2]),
+        "line-dasharray": [3, 2],
+      },
+    },
+
+    // Road name labels
+    roadLabel("road-label-big", ["motorway", "trunk", "primary", "secondary"], 11, t.label, [
+      [11, 9.5],
+      [16, 12],
+    ]),
+    roadLabel("road-label-small", ["tertiary", "minor"], 14.5, t.labelDim, [
+      [14.5, 9],
+      [17, 11],
+    ]),
+
+    // Place labels
+    place("place-country", ["country"], 0, 7, t.label, [[1, 10], [6, 16]], true),
+    place("place-state", ["state"], 4, 8, t.labelDim, [[4, 9], [8, 12]], true),
+    place("place-city", ["city"], 3.5, 15, t.label, [[3, 10], [10, 16]]),
+    place("place-town", ["town"], 8, 15, t.label, [[8, 10], [14, 14]]),
+    place("place-village", ["village"], 11, 16, t.labelDim, [[11, 10], [15, 13]]),
+    place(
+      "place-suburb",
+      ["suburb", "neighbourhood", "quarter"],
+      12.5,
+      17,
+      t.labelDim,
+      [[12, 9], [16, 12]]
+    ),
+  ];
+
+  return {
+    version: 8,
+    glyphs: "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
+    sources: {
+      omt: { type: "vector", url: "https://tiles.openfreemap.org/planet" },
+    },
+    layers,
+  };
+}
+
+// ---------- map view ----------
+
+interface Pin {
+  marker: maplibregl.Marker;
+  el: HTMLElement;
+  label: HTMLElement;
+}
+
+const WORLD_CENTER: [number, number] = [12, 20];
+const DEFAULT_WORLD_ZOOM = 1.2;
+
+export class MapView {
+  readonly el: HTMLDivElement;
+  onPing: (() => void) | null = null;
+  onColor: ((hex: string) => void) | null = null;
+  onOpenChat: ((userId: string) => void) | null = null;
+
+  private canvasEl: HTMLDivElement;
+  private statusEl: HTMLDivElement;
+  private zoomBadgeEl: HTMLDivElement;
+  private pinCardEl: HTMLDivElement;
+  private pingToastEl: HTMLDivElement;
+  private picker: HTMLInputElement;
+  private hexInput: HTMLInputElement;
+  private autoBtn: HTMLButtonElement;
+  private pingBtn: HTMLButtonElement;
+
+  private map: maplibregl.Map | null = null;
+  private markers = new Map<string, Pin>();
+  private people: MapPerson[] = [];
+  private focusedKey: string | null = null;
+  private fitted = false;
+  private lastW = 0;
+  private lastH = 0;
+  private pingCooldownUntil = 0;
+  private colorTimer: number | null = null;
+  private statusTimer: number | null = null;
+  private pingToastTimer: number | null = null;
+  private lastErrorAt = 0;
+  private lastPingTarget: { lat: number; lon: number } | null = null;
+
+  constructor() {
+    this.el = document.createElement("div");
+    this.el.className = "map-view";
+    this.el.innerHTML = `
+      <div class="map-canvas"></div>
+      <div class="map-toolbar">
+        <button type="button" class="map-btn primary" data-act="ping" title="Flash your position on every friend's map">◉ PING</button>
+        <button type="button" class="map-btn" data-act="fit" title="Zoom to show everyone">FIT ALL</button>
+        <button type="button" class="map-btn" data-act="me" title="Centre on me">ME</button>
+        <button type="button" class="map-btn" data-act="world" title="Zoom out to flat Earth map">EARTH</button>
+        <span class="map-color">
+          <input type="color" class="map-color-picker" value="#39ff88" title="Pick your map colour" />
+          <input type="text" class="map-color-hex" maxlength="7" spellcheck="false" value="#39ff88" placeholder="#39ff88" title="Set your map colour via hexcode" />
+          <button type="button" class="map-btn" data-act="auto" title="Reset to automatic colour">AUTO</button>
+        </span>
+      </div>
+      <div class="map-zoom-badge">Z 1.2 · EARTH</div>
+      <div class="map-pin-card hidden"></div>
+      <div class="map-ping-toast hidden"></div>
+      <div class="map-status hidden"></div>
+    `;
+
+    this.canvasEl = this.el.querySelector(".map-canvas") as HTMLDivElement;
+    this.statusEl = this.el.querySelector(".map-status") as HTMLDivElement;
+    this.zoomBadgeEl = this.el.querySelector(".map-zoom-badge") as HTMLDivElement;
+    this.pinCardEl = this.el.querySelector(".map-pin-card") as HTMLDivElement;
+    this.pingToastEl = this.el.querySelector(".map-ping-toast") as HTMLDivElement;
+    this.picker = this.el.querySelector(".map-color-picker") as HTMLInputElement;
+    this.hexInput = this.el.querySelector(".map-color-hex") as HTMLInputElement;
+    this.autoBtn = this.el.querySelector('[data-act="auto"]') as HTMLButtonElement;
+    this.pingBtn = this.el.querySelector('[data-act="ping"]') as HTMLButtonElement;
+
+    this.el.querySelector(".map-toolbar")!.addEventListener("click", (ev) => {
+      const btn = (ev.target as HTMLElement).closest("[data-act]") as HTMLElement | null;
+      if (!btn) return;
+      switch (btn.dataset.act) {
+        case "ping":
+          this.triggerPing();
+          break;
+        case "fit":
+          this.fitAll(true);
+          break;
+        case "me": {
+          const me = this.people.find((p) => p.isMe);
+          if (me) {
+            this.flyToKey(me.key);
+          } else {
+            this.showStatus("NO OWN FIX YET — CLICK GPS OR SIM IN TOP BAR");
+          }
+          break;
+        }
+        case "world":
+          this.fitWorld(true);
+          break;
+        case "auto":
+          this.onColor?.("");
+          break;
+      }
+    });
+
+    this.pingToastEl.addEventListener("click", () => {
+      if (!this.lastPingTarget || !this.map) return;
+      this.map.flyTo({
+        center: [this.lastPingTarget.lon, this.lastPingTarget.lat],
+        zoom: Math.max(this.map.getZoom(), 14.5),
+        speed: 1.5,
+      });
+    });
+
+    this.pinCardEl.addEventListener("click", (ev) => {
+      const closeBtn = (ev.target as HTMLElement).closest("[data-card-close]");
+      if (closeBtn) {
+        this.focusedKey = null;
+        this.pinCardEl.classList.add("hidden");
+        return;
+      }
+      const chatBtn = (ev.target as HTMLElement).closest("[data-card-chat]") as HTMLElement | null;
+      if (chatBtn?.dataset.cardChat) {
+        this.onOpenChat?.(chatBtn.dataset.cardChat);
+      }
+    });
+
+    this.picker.addEventListener("input", () => {
+      this.hexInput.value = this.picker.value;
+      if (this.colorTimer !== null) window.clearTimeout(this.colorTimer);
+      this.colorTimer = window.setTimeout(() => {
+        this.colorTimer = null;
+        this.onColor?.(this.picker.value);
+      }, 280);
+    });
+
+    const commitHex = () => {
+      const hex = validHex(this.hexInput.value);
+      if (hex) {
+        this.picker.value = hex;
+        this.hexInput.value = hex;
+        this.onColor?.(hex);
+      } else {
+        this.showStatus("INVALID HEXCODE — USE FORMAT LIKE #39FF88");
+        this.hexInput.value = this.picker.value;
+      }
+    };
+    this.hexInput.addEventListener("change", commitHex);
+    this.hexInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        commitHex();
+        this.hexInput.blur();
+      }
+    });
+  }
+
+  /** Mounts the (persistent) map into the freshly rendered slot. */
+  attach(container: HTMLElement) {
+    if (this.el.parentElement !== container) {
+      container.appendChild(this.el);
+    }
+    if (!this.map) this.initMap();
+    requestAnimationFrame(() => {
+      if (!this.map) return;
+      const w = this.canvasEl.clientWidth;
+      const h = this.canvasEl.clientHeight;
+      if (w !== this.lastW || h !== this.lastH) {
+        this.lastW = w;
+        this.lastH = h;
+        this.map.resize();
+      }
+      this.map.triggerRepaint();
+      this.updateZoomBadge();
+    });
+  }
+
+  private initMap() {
+    const map = new maplibregl.Map({
+      container: this.canvasEl,
+      style: buildStyle(readTheme()),
+      center: WORLD_CENTER,
+      zoom: this.computeWorldZoom(),
+      minZoom: 0,
+      maxZoom: 19,
+      maxPitch: 0,
+      renderWorldCopies: true,
+      dragRotate: false,
+      pitchWithRotate: false,
+      attributionControl: false,
+      fadeDuration: 150,
+    });
+    map.touchZoomRotate.disableRotation();
+    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
+    map.addControl(new maplibregl.ScaleControl({ unit: "metric" }), "bottom-left");
+    map.addControl(
+      new maplibregl.AttributionControl({
+        compact: true,
+        customAttribution: "OpenFreeMap © OpenMapTiles · Data © OpenStreetMap",
+      }),
+      "bottom-right"
+    );
+    map.on("zoom", () => this.updateZoomBadge());
+    map.on("click", () => {
+      this.focusedKey = null;
+      this.pinCardEl.classList.add("hidden");
+    });
+    map.on("error", () => {
+      const now = Date.now();
+      if (now - this.lastErrorAt < 15000) return;
+      this.lastErrorAt = now;
+      this.showStatus("MAP TILES UNREACHABLE — CHECK YOUR CONNECTION");
+    });
+    this.map = map;
+    this.updateZoomBadge();
+    this.syncMarkers();
+    this.maybeFit();
+  }
+
+  private computeWorldZoom(): number {
+    const w = this.canvasEl.clientWidth || window.innerWidth - 230;
+    if (w <= 0) return DEFAULT_WORLD_ZOOM;
+    // Frame one complete flat Earth horizontally across the canvas
+    return Math.max(0.15, Math.min(2.0, Math.log2(w / 512)));
+  }
+
+  private updateZoomBadge() {
+    if (!this.map) return;
+    const z = this.map.getZoom();
+    let tier = "EARTH";
+    if (z >= 13) tier = "SMALL + BIG ROADS";
+    else if (z >= 11.2) tier = "LOCAL + BIG ROADS";
+    else if (z >= 4) tier = "BIG ROADS";
+    this.zoomBadgeEl.textContent = `Z ${z.toFixed(1)} · ${tier}`;
+  }
+
+  private showStatus(text: string) {
+    this.statusEl.textContent = text;
+    this.statusEl.classList.remove("hidden");
+    if (this.statusTimer !== null) window.clearTimeout(this.statusTimer);
+    this.statusTimer = window.setTimeout(() => {
+      this.statusEl.classList.add("hidden");
+      this.statusTimer = null;
+    }, 4500);
+  }
+
+  /** Shows a short message over the map (used for errors like "no GPS fix"). */
+  notify(text: string) {
+    this.showStatus(text);
+  }
+
+  /** Re-skins the map after the terminal theme changes. */
+  applyTheme() {
+    this.map?.setStyle(buildStyle(readTheme()));
+  }
+
+  setMyColor(hex: string, custom: boolean) {
+    this.picker.value = hex;
+    if (document.activeElement !== this.hexInput) this.hexInput.value = hex;
+    this.autoBtn.classList.toggle("active", !custom);
+  }
+
+  update(people: MapPerson[], myColor: string, customColor: boolean) {
+    this.people = people;
+    this.setMyColor(myColor, customColor);
+    this.syncMarkers();
+    this.refreshPinCard();
+    this.maybeFit();
+  }
+
+  private syncMarkers() {
+    const map = this.map;
+    if (!map) return;
+    const now = Date.now();
+    const seen = new Set<string>();
+
+    for (const p of this.people) {
+      seen.add(p.key);
+      let pin = this.markers.get(p.key);
+      if (!pin) {
+        const el = document.createElement("div");
+        el.className = "map-pin";
+        el.innerHTML = '<div class="map-pin-dot"></div><div class="map-pin-label"></div>';
+        const label = el.querySelector(".map-pin-label") as HTMLElement;
+        const marker = new maplibregl.Marker({ element: el, anchor: "center" })
+          .setLngLat([p.lon, p.lat])
+          .addTo(map);
+        const key = p.key;
+        el.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          this.focusPerson(key);
+        });
+        pin = { marker, el, label };
+        this.markers.set(p.key, pin);
+      }
+      pin.marker.setLngLat([p.lon, p.lat]);
+      pin.el.style.setProperty("--c", p.color);
+      pin.label.textContent = p.label;
+      pin.el.title = p.title;
+      pin.el.classList.toggle("me", p.isMe);
+      pin.el.classList.toggle("stale", !p.isMe && now - p.ts > 120000);
+    }
+
+    for (const [key, pin] of this.markers) {
+      if (!seen.has(key)) {
+        pin.marker.remove();
+        this.markers.delete(key);
+      }
+    }
+  }
+
+  private focusPerson(key: string) {
+    this.focusedKey = key;
+    this.flyToKey(key, 15);
+    this.refreshPinCard();
+  }
+
+  private refreshPinCard() {
+    if (!this.focusedKey) {
+      this.pinCardEl.classList.add("hidden");
+      return;
+    }
+    const p = this.people.find((x) => x.key === this.focusedKey);
+    if (!p) {
+      this.focusedKey = null;
+      this.pinCardEl.classList.add("hidden");
+      return;
+    }
+    const ageSec = Math.max(0, Math.floor((Date.now() - p.ts) / 1000));
+    const ageTxt =
+      ageSec < 60
+        ? `${ageSec}s ago`
+        : ageSec < 3600
+        ? `${Math.floor(ageSec / 60)}m ago`
+        : `${Math.floor(ageSec / 3600)}h ago`;
+
+    this.pinCardEl.style.setProperty("--c", p.color);
+    this.pinCardEl.innerHTML = `
+      <div class="map-pin-card-head">
+        <span class="map-pin-card-title">
+          <span class="peer-swatch" style="--c:${p.color}"></span>
+          <strong>@${escapeMapHtml(p.callsign)}</strong>
+          <span class="map-pin-card-dev">(${escapeMapHtml(p.deviceLabel)})</span>
+        </span>
+        <button type="button" data-card-close="1" class="map-card-x">×</button>
+      </div>
+      <div class="map-pin-card-meta">
+        <span>POS ${p.lat.toFixed(5)}, ${p.lon.toFixed(5)}</span>
+        <span>${escapeMapHtml(p.detail)} · ${ageTxt}</span>
+        <span>HEX ${p.color.toUpperCase()}</span>
+      </div>
+      ${
+        !p.isMe
+          ? `<div class="map-pin-card-actions"><button type="button" class="map-btn primary" data-card-chat="${escapeMapHtml(p.userId)}">OPEN CHAT</button></div>`
+          : ""
+      }
+    `;
+    this.pinCardEl.classList.remove("hidden");
+  }
+
+  private maybeFit() {
+    if (this.fitted || !this.map || this.people.length === 0) return;
+    this.fitted = true;
+    this.fitAll(false);
+  }
+
+  fitWorld(animate: boolean) {
+    if (!this.map) return;
+    this.focusedKey = null;
+    this.pinCardEl.classList.add("hidden");
+    this.map.easeTo({
+      center: WORLD_CENTER,
+      zoom: this.computeWorldZoom(),
+      duration: animate ? 700 : 0,
+    });
+  }
+
+  fitAll(animate: boolean) {
+    const map = this.map;
+    if (!map) return;
+    const duration = animate ? 800 : 0;
+    const pts = this.people;
+    if (pts.length === 0) {
+      this.fitWorld(animate);
+      return;
+    }
+    if (pts.length === 1) {
+      map.easeTo({
+        center: [pts[0].lon, pts[0].lat],
+        zoom: Math.max(map.getZoom(), 14),
+        duration,
+      });
+      return;
+    }
+    const b = new maplibregl.LngLatBounds();
+    pts.forEach((p) => b.extend([p.lon, p.lat]));
+    map.fitBounds(b, { padding: 90, maxZoom: 15, duration });
+  }
+
+  private flyToKey(key: string, minZoom = 14.5) {
+    const p = this.people.find((x) => x.key === key);
+    if (!p || !this.map) return false;
+    this.map.flyTo({
+      center: [p.lon, p.lat],
+      zoom: Math.max(this.map.getZoom(), minZoom),
+      speed: 1.4,
+    });
+    return true;
+  }
+
+  /** Fly to the first live device of a user. Returns false when they have no position. */
+  flyToUser(userId: string): boolean {
+    const p = this.people.find((x) => x.userId === userId);
+    if (!p) return false;
+    this.focusedKey = p.key;
+    this.refreshPinCard();
+    return this.flyToKey(p.key, 15);
+  }
+
+  private triggerPing() {
+    const now = Date.now();
+    if (now < this.pingCooldownUntil) return;
+    this.pingCooldownUntil = now + 3000;
+    this.pingBtn.classList.add("cooling");
+    window.setTimeout(() => this.pingBtn.classList.remove("cooling"), 3000);
+    this.onPing?.();
+  }
+
+  /** Flashes pulsing rings + core beacon at a position, in the sender's colour. */
+  showPing(p: MapPingInput) {
+    const map = this.map;
+    if (!map) return;
+    const el = document.createElement("div");
+    el.className = "map-ping";
+    el.style.setProperty("--c", p.color);
+    el.innerHTML =
+      '<span class="ring"></span><span class="ring r2"></span><span class="ring r3"></span><span class="beacon"></span><span class="tag"></span>';
+    (el.querySelector(".tag") as HTMLElement).textContent = `PING ${p.label}`;
+    const marker = new maplibregl.Marker({ element: el, anchor: "center" })
+      .setLngLat([p.lon, p.lat])
+      .addTo(map);
+    window.setTimeout(() => marker.remove(), 9000);
+
+    if (!p.isMe) {
+      this.lastPingTarget = { lat: p.lat, lon: p.lon };
+      this.pingToastEl.style.setProperty("--c", p.color);
+      this.pingToastEl.textContent = `◉ ${p.label} PINGED — CLICK TO LOCATE`;
+      this.pingToastEl.classList.remove("hidden");
+      if (this.pingToastTimer !== null) window.clearTimeout(this.pingToastTimer);
+      this.pingToastTimer = window.setTimeout(() => {
+        this.pingToastEl.classList.add("hidden");
+        this.pingToastTimer = null;
+      }, 9000);
+    }
+  }
+}
+
+function escapeMapHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
