@@ -378,26 +378,29 @@ impl ClientEngine {
     }
 
     pub async fn logout(&self) -> Result<(), String> {
-        let mut guard = self.inner.write().await;
-        if let Some(task) = guard.ws_task.take() {
-            task.abort();
-        }
-        guard.profile = None;
-        guard.peers.clear();
-        guard.groups.clear();
-        guard.own_devices.clear();
-        guard.locations.clear();
-        guard.my_location = None;
-        guard.my_ping_active = false;
-        guard.invited_by_callsign = None;
-        guard.invited_count = 0;
-        guard.joined_at_ms = 0;
-        guard.connected = false;
-        guard.ws_tx = None;
-        drop(guard);
+        let ws_task = {
+            let mut guard = self.inner.write().await;
+            let task = guard.ws_task.take();
+            guard.profile = None;
+            guard.peers.clear();
+            guard.groups.clear();
+            guard.own_devices.clear();
+            guard.locations.clear();
+            guard.my_location = None;
+            guard.my_ping_active = false;
+            guard.invited_by_callsign = None;
+            guard.invited_count = 0;
+            guard.joined_at_ms = 0;
+            guard.connected = false;
+            guard.ws_tx = None;
+            task
+        };
 
         self.store.clear()?;
         self.emit_snapshot().await;
+        if let Some(task) = ws_task {
+            task.abort();
+        }
         Ok(())
     }
 
@@ -1066,6 +1069,21 @@ impl ClientEngine {
     }
 
     pub async fn revoke_device(&self, device_id: Uuid) -> Result<(), String> {
+        {
+            let guard = self.inner.read().await;
+            let profile = guard
+                .profile
+                .as_ref()
+                .ok_or_else(|| "Not logged in".to_string())?;
+            let primary_id = guard.own_devices.first().map(|d| d.device_id);
+            if primary_id != Some(profile.device_id) {
+                return Err("Only the first logged device can delete devices".into());
+            }
+            if device_id == profile.device_id {
+                return Err("Cannot delete the first logged device".into());
+            }
+        }
+
         let (base, token) = self.require_auth().await?;
         let resp = self
             .http
@@ -1080,6 +1098,7 @@ impl ClientEngine {
         {
             let mut guard = self.inner.write().await;
             guard.own_devices.retain(|d| d.device_id != device_id);
+            guard.locations.remove(&device_id);
         }
         self.emit_snapshot().await;
         Ok(())
@@ -1501,7 +1520,19 @@ impl ClientEngine {
                         warn!("WebSocket connect error: {}", e);
                         // Attempt Ed25519 challenge-response re-auth if token was rejected
                         if e.to_string().contains("401") {
-                            let _ = eng.refresh_token_via_ed25519().await;
+                            if let Err(refresh_err) = eng.refresh_token_via_ed25519().await {
+                                if refresh_err.contains("ERR_DEVICE_NOT_FOUND") {
+                                    let _ = eng.app.emit(
+                                        "dump://error",
+                                        serde_json::json!({
+                                            "code": "ERR_DEVICE_REVOKED",
+                                            "message": "This device was deleted by your first logged device.",
+                                        }),
+                                    );
+                                    let _ = eng.logout().await;
+                                    break;
+                                }
+                            }
                         }
                         {
                             let mut g = eng.inner.write().await;
@@ -1973,9 +2004,13 @@ impl ClientEngine {
                 self.emit_snapshot().await;
             }
             ServerWsMessage::Error { code, message } => {
+                let is_revoked = code == "ERR_DEVICE_REVOKED";
                 let _ = self
                     .app
                     .emit("dump://error", serde_json::json!({ "code": code, "message": message }));
+                if is_revoked {
+                    let _ = self.logout().await;
+                }
             }
             ServerWsMessage::Pong { .. } => {}
         }

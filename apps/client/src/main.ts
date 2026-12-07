@@ -36,6 +36,7 @@ class DumpApp {
   private mapPingAlertUntil = 0;
   private showChatDevices = false;
   private showGroupCreate = false;
+  private pendingDeleteDeviceId: string | null = null;
   private mobileTab: "peers" | "chat" | "info" | "map" = "chat";
   private gateMode: "onboarding" | "link" = "onboarding";
   private showCustomServer = false;
@@ -115,6 +116,12 @@ class DumpApp {
       }
     });
     await dumpApi.onError((err) => {
+      if (err.code === "ERR_DEVICE_REVOKED") {
+        this.stopAllLocationLoops();
+        this.selectedChannel = null;
+        this.pendingDeleteDeviceId = null;
+        this.gateError = err.message;
+      }
       this.pushLog("err", `[RELAY ${err.code}] ${err.message}`);
       this.render();
     });
@@ -622,7 +629,7 @@ class DumpApp {
         <header class="topbar">
           <div class="topbar-left">
             <span class="brand">DUMP</span>
-            <span class="pill">@${escapeHtml(session.callsign)} (${escapeHtml(session.device_label)})</span>
+            <span class="pill" id="btn-own-profile" style="cursor:pointer;" title="View your profile & linked devices">@${escapeHtml(session.callsign)} (${escapeHtml(session.device_label)})</span>
             <span class="pill ${snap.connected ? "ok" : "err"}">${snap.connected ? "WS: ONLINE" : "WS: RECONNECTING"}</span>
             <span class="pill ${locPillClass}">LOC: ${snap.precision.toUpperCase()}${locSourceTag}</span>
             <span class="pill ok">E2EE: X25519</span>
@@ -1304,6 +1311,43 @@ class DumpApp {
     const myAddr = snap.my_location
       ? this.getAddressFor(snap.my_location.lat, snap.my_location.lon)
       : null;
+    const primaryDevice = snap.own_devices[0] ?? null;
+    const isPrimaryDevice =
+      primaryDevice !== null && primaryDevice.device_id === session.device_id;
+
+    const ownDeviceCards = snap.own_devices
+      .map((d) => {
+        const isFirst = primaryDevice !== null && d.device_id === primaryDevice.device_id;
+        const isThis = d.device_id === session.device_id;
+        const canDelete = isPrimaryDevice && !isThis;
+        const isConfirming = canDelete && this.pendingDeleteDeviceId === d.device_id;
+        const actionHtml = !canDelete
+          ? ""
+          : isConfirming
+          ? `<div style="display:flex;gap:6px;margin-top:6px;">
+               <button type="button" data-confirm-del-device="${d.device_id}" style="border-color:var(--err);color:var(--err);font-size:11px;padding:2px 8px;">CONFIRM DELETE</button>
+               <button type="button" data-cancel-del-device="1" style="font-size:11px;padding:2px 8px;">CANCEL</button>
+             </div>`
+          : `<div style="margin-top:6px;">
+               <button type="button" data-del-device="${d.device_id}" style="border-color:var(--err);color:var(--err);font-size:11px;padding:2px 8px;">DELETE DEVICE</button>
+             </div>`;
+        const tags = [
+          isFirst ? "[FIRST]" : "",
+          isThis ? "[THIS DEVICE]" : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+        return `
+          <div class="device-card">
+            <div class="device-card-head">
+              <span><span class="dot ${d.online ? "online" : ""}"></span> <strong>${escapeHtml(d.label)}</strong> <span style="color:var(--fg-dim);font-size:11px;">[${escapeHtml(d.platform)}]</span></span>
+              <span style="color:var(--fg-dim);font-size:10px;">${escapeHtml(tags || (d.online ? "ONLINE" : "OFFLINE"))}</span>
+            </div>
+            ${actionHtml}
+          </div>
+        `;
+      })
+      .join("");
 
     return `
       <div class="profile-card">
@@ -1343,6 +1387,13 @@ class DumpApp {
               }</div>`
         }
       </div>
+      <div class="profile-section-title">YOUR LINKED DEVICES (${snap.own_devices.length})</div>
+      ${ownDeviceCards}
+      ${
+        !isPrimaryDevice && snap.own_devices.length > 1 && primaryDevice
+          ? `<div style="color:var(--fg-dim);font-size:11px;margin-top:4px;">Only your first logged device (<strong>${escapeHtml(primaryDevice.label)}</strong>) can delete devices.</div>`
+          : ""
+      }
     `;
   }
 
@@ -1665,6 +1716,50 @@ class DumpApp {
       this.render();
     });
 
+    this.root.querySelector("#btn-own-profile")?.addEventListener("click", () => {
+      this.selectedChannel = null;
+      this.showMap = false;
+      this.showProfile = true;
+      this.mobileTab = "info";
+      this.pendingDeleteDeviceId = null;
+      this.render();
+    });
+
+    this.root.querySelectorAll<HTMLElement>("[data-del-device]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const id = el.dataset.delDevice;
+        if (!id) return;
+        this.pendingDeleteDeviceId = id;
+        this.render();
+      });
+    });
+
+    this.root.querySelectorAll<HTMLElement>("[data-cancel-del-device]").forEach((el) => {
+      el.addEventListener("click", () => {
+        this.pendingDeleteDeviceId = null;
+        this.render();
+      });
+    });
+
+    this.root.querySelectorAll<HTMLElement>("[data-confirm-del-device]").forEach((el) => {
+      el.addEventListener("click", async () => {
+        const id = el.dataset.confirmDelDevice;
+        if (!id) return;
+        const dev = this.snapshot?.own_devices.find((d) => d.device_id === id);
+        this.pendingDeleteDeviceId = null;
+        try {
+          await dumpApi.revokeDevice(id);
+          this.pushLog(
+            "warn",
+            `Deleted device ${dev ? `@${this.snapshot?.session?.callsign} (${dev.label})` : id}.`
+          );
+        } catch (err) {
+          this.pushLog("err", String(err));
+        }
+        this.render();
+      });
+    });
+
     this.root.querySelector("#btn-chat-devs")?.addEventListener("click", () => {
       this.showChatDevices = !this.showChatDevices;
       this.render();
@@ -1808,6 +1903,7 @@ class DumpApp {
               "  /timer <off|5m|1h|5h|24h> Set disappearing message timer for active chat",
               "  /delchat                Delete active chat completely (for both sides)",
               "  /devices                List your own linked devices (e.g. mac, iphone)",
+              "  /deldevice <label>      Delete a linked device (first logged device only)",
               "  /whois [@callsign]      Inspect peer devices, E2EE fingerprints & telemetry",
               "  /loc <live|fuzzy|ghost> Set location precision",
               "  /simloc [lat lon]       Send/toggle simulated live GPS movement for testing",
@@ -1928,13 +2024,57 @@ class DumpApp {
         case "devices": {
           const devs = this.snapshot?.own_devices ?? [];
           const myId = this.snapshot?.session?.device_id;
-          const lines = devs.map(
+          const primaryId = devs[0]?.device_id;
+          const lines = devs.map((d) => {
+            const tags = [
+              d.device_id === primaryId ? "<FIRST>" : "",
+              d.device_id === myId ? "<THIS DEVICE>" : "",
+            ]
+              .filter(Boolean)
+              .join(" ");
+            return `  ${d.online ? "●" : "○"} ${this.snapshot?.session?.callsign} (${d.label}) [${d.platform}] ${tags}`.trimEnd();
+          });
+          const hint =
+            primaryId && primaryId === myId && devs.length > 1
+              ? "\nUse /deldevice <label> to delete a linked device."
+              : "";
+          this.pushLog("info", `YOUR LINKED DEVICES (${devs.length}):\n${lines.join("\n")}${hint}`);
+          break;
+        }
+        case "deldevice":
+        case "rmdevice": {
+          const devs = this.snapshot?.own_devices ?? [];
+          const myId = this.snapshot?.session?.device_id;
+          const primary = devs[0];
+          if (!primary || primary.device_id !== myId) {
+            this.pushLog(
+              "warn",
+              `Only your first logged device${primary ? ` (${primary.label})` : ""} can delete devices.`
+            );
+            break;
+          }
+          const query = args.join(" ").trim().toLowerCase();
+          if (!query) {
+            this.pushLog("warn", "Usage: /deldevice <device_label>");
+            break;
+          }
+          const target = devs.find(
             (d) =>
-              `  ${d.online ? "●" : "○"} ${this.snapshot?.session?.callsign} (${d.label}) [${d.platform}] ${
-                d.device_id === myId ? "<THIS DEVICE>" : ""
-              }`
+              d.label.toLowerCase() === query || d.device_id.toLowerCase().startsWith(query)
           );
-          this.pushLog("info", `YOUR LINKED DEVICES (${devs.length}):\n${lines.join("\n")}`);
+          if (!target) {
+            this.pushLog("warn", `No linked device matching "${args.join(" ")}". Run /devices to list.`);
+            break;
+          }
+          if (target.device_id === primary.device_id) {
+            this.pushLog("warn", "Cannot delete your first logged device.");
+            break;
+          }
+          await dumpApi.revokeDevice(target.device_id);
+          this.pushLog(
+            "warn",
+            `Deleted device @${this.snapshot?.session?.callsign} (${target.label}).`
+          );
           break;
         }
         case "whois": {

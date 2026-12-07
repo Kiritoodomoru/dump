@@ -50,6 +50,16 @@ fn map_db_err(e: DbError) -> (StatusCode, Json<ApiError>) {
         DbError::DeviceNotFound => err_resp(StatusCode::NOT_FOUND, "ERR_DEVICE_NOT_FOUND", "Device not found"),
         DbError::GroupNotFound => err_resp(StatusCode::NOT_FOUND, "ERR_GROUP_NOT_FOUND", "Group not found"),
         DbError::Forbidden => err_resp(StatusCode::FORBIDDEN, "ERR_FORBIDDEN", "Forbidden"),
+        DbError::PrimaryDeviceRequired => err_resp(
+            StatusCode::FORBIDDEN,
+            "ERR_PRIMARY_DEVICE_REQUIRED",
+            "Only the first logged device can delete devices",
+        ),
+        DbError::CannotRevokePrimaryDevice => err_resp(
+            StatusCode::BAD_REQUEST,
+            "ERR_CANNOT_DELETE_PRIMARY",
+            "Cannot delete the first logged device",
+        ),
         DbError::Unauthorized => err_resp(StatusCode::UNAUTHORIZED, "ERR_UNAUTHORIZED", "Unauthorized"),
         DbError::NameTaken => err_resp(
             StatusCode::CONFLICT,
@@ -496,10 +506,17 @@ pub async fn revoke_device(
     let auth = extract_auth(&headers, &state)?;
     state
         .db
-        .revoke_device(auth.user_id, req.device_id)
+        .revoke_device(auth.user_id, auth.device_id, req.device_id)
         .map_err(map_db_err)?;
 
-    // Drop active connection and clear ephemeral locations for the revoked device
+    // Notify and drop active connection, then clear ephemeral locations for the revoked device
+    state.send_to_device(
+        req.device_id,
+        ServerWsMessage::Error {
+            code: "ERR_DEVICE_REVOKED".into(),
+            message: "This device was deleted by your first logged device.".into(),
+        },
+    );
     state.connections.remove(&req.device_id);
     let affected = state.clear_sender_device_locations(req.device_id);
     for r_dev in affected {

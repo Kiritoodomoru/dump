@@ -701,4 +701,124 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn only_first_logged_device_can_delete_linked_devices() {
+        let db = Database::open_in_memory().unwrap();
+        let root_code = generate_redeem_code(CodeType::Root);
+        db.insert_redeem_code(&root_code, CodeType::Root, None, 3600)
+            .unwrap();
+        let state = AppState::new(db);
+        let app = build_router(state.clone());
+
+        // First logged device (mac)
+        let mac_keys = DeviceKeyBundle::generate();
+        let (st, mac_opt) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/onboarding",
+            None,
+            &RedeemOnboardingRequest {
+                code: root_code,
+                callsign: "kirito".into(),
+                device_label: "mac".into(),
+                platform: Platform::Macos,
+                ed25519_pubkey: mac_keys.ed25519_pubkey_b64,
+                x25519_pubkey: mac_keys.x25519_pubkey_b64,
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let mac = mac_opt.unwrap();
+
+        // Second logged device (iphone) via LINK code
+        let (_, link_opt) = json_post::<_, CreateCodeResponse>(
+            &app,
+            "/v1/codes",
+            Some(&mac.auth_token),
+            &CreateCodeRequest {
+                code_type: CodeType::Link,
+                ttl_secs: Some(300),
+                group_id: None,
+            },
+        )
+        .await;
+        let phone_keys = DeviceKeyBundle::generate();
+        let (st, phone_opt) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/link",
+            None,
+            &RedeemLinkRequest {
+                code: link_opt.unwrap().code,
+                device_label: "iphone".into(),
+                platform: Platform::Ios,
+                ed25519_pubkey: phone_keys.ed25519_pubkey_b64,
+                x25519_pubkey: phone_keys.x25519_pubkey_b64,
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let phone = phone_opt.unwrap();
+
+        // Secondary device cannot delete the first device or itself
+        let (st_phone_del_mac, _) = json_post::<_, serde_json::Value>(
+            &app,
+            "/v1/devices/revoke",
+            Some(&phone.auth_token),
+            &dump_protocol::RevokeDeviceRequest {
+                device_id: mac.device_id,
+            },
+        )
+        .await;
+        assert_eq!(st_phone_del_mac, StatusCode::FORBIDDEN);
+
+        let (st_phone_del_self, _) = json_post::<_, serde_json::Value>(
+            &app,
+            "/v1/devices/revoke",
+            Some(&phone.auth_token),
+            &dump_protocol::RevokeDeviceRequest {
+                device_id: phone.device_id,
+            },
+        )
+        .await;
+        assert_eq!(st_phone_del_self, StatusCode::FORBIDDEN);
+
+        // First logged device cannot delete itself
+        let (st_mac_del_self, _) = json_post::<_, serde_json::Value>(
+            &app,
+            "/v1/devices/revoke",
+            Some(&mac.auth_token),
+            &dump_protocol::RevokeDeviceRequest {
+                device_id: mac.device_id,
+            },
+        )
+        .await;
+        assert_eq!(st_mac_del_self, StatusCode::BAD_REQUEST);
+
+        // First logged device CAN delete the linked secondary device, and notifies it over WS
+        let (tx_phone, mut rx_phone) = tokio::sync::mpsc::unbounded_channel();
+        state.connections.insert(phone.device_id, tx_phone);
+
+        let (st_mac_del_phone, _) = json_post::<_, serde_json::Value>(
+            &app,
+            "/v1/devices/revoke",
+            Some(&mac.auth_token),
+            &dump_protocol::RevokeDeviceRequest {
+                device_id: phone.device_id,
+            },
+        )
+        .await;
+        assert_eq!(st_mac_del_phone, StatusCode::OK);
+        assert!(matches!(
+            rx_phone.try_recv(),
+            Ok(ServerWsMessage::Error { code, .. }) if code == "ERR_DEVICE_REVOKED"
+        ));
+        assert!(!state.connections.contains_key(&phone.device_id));
+        assert!(state.db.authenticate_token(&phone.auth_token).is_err());
+        let remaining = state
+            .db
+            .get_user_devices(mac.user_id, &state.online_device_set())
+            .unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].device_id, mac.device_id);
+    }
 }

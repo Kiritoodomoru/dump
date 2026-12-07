@@ -26,6 +26,10 @@ pub enum DbError {
     GroupNotFound,
     #[error("forbidden")]
     Forbidden,
+    #[error("only the first logged device can delete devices")]
+    PrimaryDeviceRequired,
+    #[error("cannot delete the first logged device")]
+    CannotRevokePrimaryDevice,
     #[error("unauthorized")]
     Unauthorized,
     #[error("callsign already taken")]
@@ -601,7 +605,7 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, user_id, label, platform, ed25519_pubkey, x25519_pubkey, last_seen_ms
-             FROM devices WHERE user_id = ?1 ORDER BY created_at_ms ASC",
+             FROM devices WHERE user_id = ?1 ORDER BY created_at_ms ASC, id ASC",
         )?;
         let rows = stmt.query_map(params![user_id.to_string()], |r| {
             let id_str: String = r.get(0)?;
@@ -848,8 +852,32 @@ impl Database {
         Ok(())
     }
 
-    pub fn revoke_device(&self, user_id: Uuid, target_device_id: Uuid) -> Result<(), DbError> {
+    pub fn revoke_device(
+        &self,
+        user_id: Uuid,
+        requester_device_id: Uuid,
+        target_device_id: Uuid,
+    ) -> Result<(), DbError> {
         let conn = self.conn.lock().unwrap();
+        let primary_id_str: Option<String> = conn
+            .query_row(
+                "SELECT id FROM devices WHERE user_id = ?1 ORDER BY created_at_ms ASC, id ASC LIMIT 1",
+                params![user_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let primary_id = primary_id_str
+            .as_deref()
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or(DbError::DeviceNotFound)?;
+
+        if requester_device_id != primary_id {
+            return Err(DbError::PrimaryDeviceRequired);
+        }
+        if target_device_id == primary_id {
+            return Err(DbError::CannotRevokePrimaryDevice);
+        }
+
         let changed = conn.execute(
             "DELETE FROM devices WHERE id = ?1 AND user_id = ?2",
             params![target_device_id.to_string(), user_id.to_string()],
