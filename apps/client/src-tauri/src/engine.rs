@@ -1584,7 +1584,11 @@ impl ClientEngine {
                     );
                 }
             }
-            ServerWsMessage::ChatEnvelope { envelope, .. } => {
+            ServerWsMessage::ChatEnvelope {
+                envelope,
+                server_ts_ms,
+                ..
+            } => {
                 let mut notice: Option<(&'static str, String)> = None;
                 let mut changed = false;
                 let mut should_notify = false;
@@ -1597,7 +1601,10 @@ impl ClientEngine {
                     let now_ms = Utc::now().timestamp_millis();
                     match keys.decrypt(&envelope, CONTEXT_CHAT) {
                         Ok(bytes) => match serde_json::from_slice::<ChatPayload>(&bytes) {
-                            Ok(payload) => {
+                            Ok(mut payload) => {
+                                if server_ts_ms > 0 {
+                                    payload.sent_at_ms = server_ts_ms;
+                                }
                                 let thread_peer_id = if payload.sender_user_id == my_user_id {
                                     payload.conversation_peer_id
                                 } else {
@@ -1727,7 +1734,10 @@ impl ClientEngine {
                 }
             }
             ServerWsMessage::GroupChatEnvelope {
-                group_id, envelope, ..
+                group_id,
+                envelope,
+                server_ts_ms,
+                ..
             } => {
                 let mut notice: Option<(&'static str, String)> = None;
                 let mut changed = false;
@@ -1745,7 +1755,11 @@ impl ClientEngine {
                     let now_ms = Utc::now().timestamp_millis();
                     match keys.decrypt(&envelope, CONTEXT_CHAT) {
                         Ok(bytes) => match serde_json::from_slice::<GroupChatPayload>(&bytes) {
-                            Ok(payload) => match payload.control.clone() {
+                            Ok(mut payload) => {
+                                if server_ts_ms > 0 {
+                                    payload.sent_at_ms = server_ts_ms;
+                                }
+                                match payload.control.clone() {
                                 Some(ChatControl::DeleteAll) => {
                                     if let Some(p_mut) = g.profile.as_mut() {
                                         p_mut.group_messages.remove(&group_id);
@@ -1806,7 +1820,8 @@ impl ClientEngine {
                                         None
                                     }
                                 }
-                            },
+                                }
+                            }
                             Err(_) => None,
                         },
                         Err(e) => {

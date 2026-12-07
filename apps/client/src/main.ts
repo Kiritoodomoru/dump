@@ -1080,10 +1080,32 @@ class DumpApp {
       | { ts: number; kind: "sys"; log: SystemLogLine };
 
     const activeMessages = selectedGroup ? groupMessages : chatMessages;
-    const entries: Entry[] = [
-      ...activeMessages.map((msg) => ({ ts: msg.sent_at_ms, kind: "chat" as const, msg })),
-      ...this.systemLogs.map((log) => ({ ts: log.ts_ms, kind: "sys" as const, log })),
-    ].sort((a, b) => a.ts - b.ts);
+    const sortedLogs = [...this.systemLogs].sort((a, b) => a.ts_ms - b.ts_ms);
+    const entries: Entry[] = [];
+    let mi = 0;
+    let li = 0;
+    let lastChatTs = -Infinity;
+    while (mi < activeMessages.length && li < sortedLogs.length) {
+      // Preserve stored send/receive order for chat messages (immune to device clock skew)
+      // while interleaving system logs monotonically by timestamp.
+      const msgTs = Math.max(activeMessages[mi].sent_at_ms, lastChatTs);
+      if (msgTs <= sortedLogs[li].ts_ms) {
+        lastChatTs = msgTs;
+        entries.push({ ts: activeMessages[mi].sent_at_ms, kind: "chat", msg: activeMessages[mi] });
+        mi++;
+      } else {
+        entries.push({ ts: sortedLogs[li].ts_ms, kind: "sys", log: sortedLogs[li] });
+        li++;
+      }
+    }
+    while (mi < activeMessages.length) {
+      entries.push({ ts: activeMessages[mi].sent_at_ms, kind: "chat", msg: activeMessages[mi] });
+      mi++;
+    }
+    while (li < sortedLogs.length) {
+      entries.push({ ts: sortedLogs[li].ts_ms, kind: "sys", log: sortedLogs[li] });
+      li++;
+    }
 
     if (entries.length === 0 && selectedPeer) {
       return `<div class="line line-sys">Encrypted channel with @${escapeHtml(selectedPeer.callsign)} ready. Say hello!</div>`;
