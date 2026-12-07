@@ -2789,16 +2789,86 @@ class DumpApp {
       void dumpApi.triggerAccountUpdate(this.availableUpdate.version).catch(() => {});
     }
 
+    const androidBridge = (
+      window as unknown as {
+        DumpAndroidUpdater?: {
+          installApk(path: string): void;
+          downloadAndInstallDelta?: () => void;
+        };
+      }
+    ).DumpAndroidUpdater;
+
+    // On Android, prefer the native differential delta updater so only changed bytes are downloaded.
+    if (this.isAndroidPlatform() && androidBridge?.downloadAndInstallDelta) {
+      const w = window as unknown as {
+        __dumpAndroidUpdateProgress?: (p: {
+          stage: string;
+          downloaded: number;
+          total: number | null;
+          percent: number | null;
+          detail: string;
+        }) => void;
+        __dumpAndroidUpdateDone?: (r: {
+          ok: boolean;
+          mode: string;
+          downloadedBytes: number;
+          error: string | null;
+        }) => void;
+      };
+
+      w.__dumpAndroidUpdateProgress = (p) => {
+        if (p.stage === "patching") {
+          this.updateStatusText = "Applying delta patch...";
+        } else if (p.stage === "installing") {
+          this.updateStatusText = "Installing update...";
+        } else if (p.stage === "downloading_patch") {
+          const mb = (p.downloaded / (1024 * 1024)).toFixed(2);
+          this.updateStatusText =
+            p.percent !== null
+              ? `Downloading delta patch ${p.percent}% (${mb} MB)...`
+              : `Downloading delta patch (${mb} MB)...`;
+        } else if (p.percent !== null) {
+          this.updateStatusText = `Downloading update ${p.percent}%...`;
+        } else {
+          this.updateStatusText = p.detail || "Downloading update...";
+        }
+        this.render();
+      };
+
+      w.__dumpAndroidUpdateDone = (r) => {
+        delete w.__dumpAndroidUpdateProgress;
+        delete w.__dumpAndroidUpdateDone;
+        this.updateInProgress = false;
+        this.updateStatusText = "";
+        if (r.ok) {
+          if (r.mode === "patch") {
+            const mb = (r.downloadedBytes / (1024 * 1024)).toFixed(2);
+            this.pushLog(
+              "ok",
+              `Delta patch applied (${mb} MB downloaded instead of full APK). Opening Android installer...`
+            );
+          } else if (r.mode === "cached") {
+            this.pushLog("ok", "Verified update already cached. Opening Android installer...");
+          } else if (r.mode === "up_to_date") {
+            this.pushLog("info", "App is already up to date.");
+          } else {
+            this.pushLog("ok", "Downloaded update APK. Opening Android installer...");
+          }
+        } else {
+          this.pushLog("err", `Update failed: ${r.error ?? "unknown error"}`);
+        }
+        this.render();
+      };
+
+      androidBridge.downloadAndInstallDelta();
+      return;
+    }
+
     try {
       const androidApkPath = await dumpApi.installUpdate();
       if (androidApkPath) {
-        const bridge = (
-          window as unknown as {
-            DumpAndroidUpdater?: { installApk(path: string): void };
-          }
-        ).DumpAndroidUpdater;
-        if (bridge) {
-          bridge.installApk(androidApkPath);
+        if (androidBridge) {
+          androidBridge.installApk(androidApkPath);
           this.pushLog("ok", "Downloaded update APK. Opening Android installer...");
         } else {
           this.pushLog("warn", `APK downloaded to ${androidApkPath}`);

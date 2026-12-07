@@ -37,9 +37,13 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import app.dump.terminal.updater.ApkInstaller
 import app.dump.terminal.updater.ApkUpdateNotifier
+import app.dump.terminal.updater.DeltaUpdateProgress
+import app.dump.terminal.updater.DeltaUpdater
 import app.dump.terminal.updater.ReadyApkUpdate
 import app.dump.terminal.updater.UpdateRepository
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 
@@ -401,6 +405,76 @@ class MainActivity : TauriActivity() {
   fun launchApkInstaller(apkPath: String) {
     ApkInstaller.install(this, File(apkPath))
   }
+
+  fun startForegroundDeltaUpdate() {
+    lifecycleScope.launch {
+      try {
+        val prepared = withContext(Dispatchers.IO) {
+          DeltaUpdater.downloadAndPrepare(this@MainActivity) { prog ->
+            dispatchUpdateProgressToWebView(prog)
+          }
+        }
+        if (prepared == null) {
+          dispatchUpdateDoneToWebView(ok = true, mode = "up_to_date", downloadedBytes = 0L, error = null)
+          return@launch
+        }
+        UpdateRepository.emitReady(prepared.update)
+        launchApkInstaller(prepared.update.apkPath)
+        val mode = when {
+          prepared.downloadedBytes == 0L -> "cached"
+          prepared.usedPatch -> "patch"
+          else -> "full"
+        }
+        dispatchUpdateDoneToWebView(
+          ok = true,
+          mode = mode,
+          downloadedBytes = prepared.downloadedBytes,
+          error = null,
+        )
+      } catch (e: Exception) {
+        dispatchUpdateDoneToWebView(
+          ok = false,
+          mode = "error",
+          downloadedBytes = 0L,
+          error = e.message ?: "Delta update failed",
+        )
+      }
+    }
+  }
+
+  private fun dispatchUpdateProgressToWebView(prog: DeltaUpdateProgress) {
+    val webView = appWebView ?: return
+    val obj = JSONObject().apply {
+      put("stage", prog.stage)
+      put("downloaded", prog.downloaded)
+      put("total", prog.total ?: JSONObject.NULL)
+      put("percent", prog.percent ?: JSONObject.NULL)
+      put("detail", prog.detail)
+    }
+    val js = "window.__dumpAndroidUpdateProgress && window.__dumpAndroidUpdateProgress($obj);"
+    webView.post {
+      webView.evaluateJavascript(js, null)
+    }
+  }
+
+  private fun dispatchUpdateDoneToWebView(
+    ok: Boolean,
+    mode: String,
+    downloadedBytes: Long,
+    error: String?,
+  ) {
+    val webView = appWebView ?: return
+    val obj = JSONObject().apply {
+      put("ok", ok)
+      put("mode", mode)
+      put("downloadedBytes", downloadedBytes)
+      put("error", error ?: JSONObject.NULL)
+    }
+    val js = "window.__dumpAndroidUpdateDone && window.__dumpAndroidUpdateDone($obj);"
+    webView.post {
+      webView.evaluateJavascript(js, null)
+    }
+  }
 }
 
 class AndroidUpdaterBridge(private val activity: MainActivity) {
@@ -408,6 +482,13 @@ class AndroidUpdaterBridge(private val activity: MainActivity) {
   fun installApk(apkPath: String) {
     activity.runOnUiThread {
       activity.launchApkInstaller(apkPath)
+    }
+  }
+
+  @JavascriptInterface
+  fun downloadAndInstallDelta() {
+    activity.runOnUiThread {
+      activity.startForegroundDeltaUpdate()
     }
   }
 }
@@ -436,14 +517,21 @@ class AndroidHapticsBridge(
   fun trigger(kind: String) {
     activity.runOnUiThread {
       val constant = when (kind) {
+        "tick" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+          HapticFeedbackConstants.SEGMENT_FREQUENT_TICK
+        } else {
+          HapticFeedbackConstants.CLOCK_TICK
+        }
         "limit" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
           HapticFeedbackConstants.REJECT
         } else {
           HapticFeedbackConstants.LONG_PRESS
         }
-        else -> HapticFeedbackConstants.CLOCK_TICK
+        else -> HapticFeedbackConstants.CONTEXT_CLICK
       }
-      webView.performHapticFeedback(constant)
+      if (!webView.performHapticFeedback(constant)) {
+        webView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+      }
     }
   }
 }

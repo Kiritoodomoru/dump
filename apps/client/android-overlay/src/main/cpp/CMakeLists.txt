@@ -30,6 +30,7 @@ target_compile_definitions(
     _IS_NEED_DIR_DIFF_PATCH=0
     _IS_NEED_SFX=0
     _IS_NEED_DEFAULT_CompressPlugin=0
+    _CompressPlugin_zlib
     _IS_NEED_BSDIFF=0
     _IS_NEED_VCDIFF=0
     _IS_USED_MULTITHREAD=0
@@ -49,4 +50,5 @@ find_library(log-lib log)
 target_link_libraries(
     hpatchz
     ${log-lib}
+    z
 )
