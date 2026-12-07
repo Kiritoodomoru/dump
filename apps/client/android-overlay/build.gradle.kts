@@ -15,14 +15,14 @@ val tauriProperties = Properties().apply {
 }
 
 android {
-    compileSdk = 37
+    compileSdk = 36
     ndkVersion = "27.2.12479018"
     namespace = "app.dump.terminal"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "true"
         applicationId = "app.dump.terminal"
         minSdk = 24
-        targetSdk = 37
+        targetSdk = 36
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
         buildConfigField("String", "UPDATE_BASE_URL", "\"https://lil-mac.tail9795d9.ts.net/v1/updates\"")

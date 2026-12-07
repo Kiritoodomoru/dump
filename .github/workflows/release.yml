@@ -114,7 +114,7 @@ jobs:
         run: |
           SDKMANAGER="$(ls -d "${ANDROID_HOME}"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n1)"
           yes | "${SDKMANAGER}" --licenses >/dev/null || true
-          "${SDKMANAGER}" "platforms;android-37" "ndk;27.2.12479018" "cmake;3.22.1"
+          "${SDKMANAGER}" "platforms;android-36" "ndk;27.2.12479018" "cmake;3.22.1"
 
       - name: Install Rust stable with Android target
         uses: dtolnay/rust-toolchain@stable
