@@ -174,6 +174,41 @@ pub async fn install_update(app: &AppHandle) -> Result<Option<String>, String> {
         return Ok(None);
     }
 
+    let cache_dir = app.path().cache_dir().map_err(|e| e.to_string())?;
+
+    // If the periodic background worker already downloaded & verified this exact APK,
+    // install it immediately with zero extra network traffic.
+    if let (Some((maj, min, pat)), Some(expected)) = (
+        parse_semver_tuple(&manifest.version),
+        manifest
+            .sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        let code = maj * 1_000_000 + min * 1_000 + pat;
+        let bg_apk = cache_dir
+            .join("updates")
+            .join(format!("dump-v{}.apk", code));
+        if let Ok(bytes) = tokio::fs::read(&bg_apk).await {
+            let mut h = Sha256::new();
+            h.update(&bytes);
+            let actual: String = h.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+            if actual == expected.to_ascii_lowercase() {
+                let _ = app.emit(
+                    "dump://update-progress",
+                    UpdateProgressEvent {
+                        downloaded: bytes.len() as u64,
+                        total: Some(bytes.len() as u64),
+                        percent: Some(100),
+                        stage: "installing".to_string(),
+                    },
+                );
+                return Ok(Some(bg_apk.to_string_lossy().to_string()));
+            }
+        }
+    }
+
     let dl = client
         .get(&manifest.url)
         .send()
@@ -184,7 +219,6 @@ pub async fn install_update(app: &AppHandle) -> Result<Option<String>, String> {
     }
 
     let total = dl.content_length();
-    let cache_dir = app.path().cache_dir().map_err(|e| e.to_string())?;
     let _ = tokio::fs::create_dir_all(&cache_dir).await;
     let apk_path = cache_dir.join("dump-update.apk");
     let mut file = tokio::fs::File::create(&apk_path)

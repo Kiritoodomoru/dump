@@ -35,6 +35,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/groups/leave", post(routes::leave_group))
         .route("/v1/updates/latest.json", get(routes::get_latest_manifest))
         .route("/v1/updates/android.json", get(routes::get_android_manifest))
+        .route("/v1/updates/version.json", get(routes::get_android_version_manifest))
         .route("/v1/updates/notify", post(routes::notify_updates))
         .route("/v1/updates/files/:filename", get(routes::get_update_file))
         .route("/v1/ws", get(ws::ws_handler))

@@ -27,57 +27,47 @@ class ApkUpdateWorker(
         .followRedirects(true)
         .build()
 
+    private data class ResolvedManifest(
+        val latestVersionCode: Int,
+        val latestVersionName: String,
+        val fullApkUrl: String,
+        val fullApkSha256: String,
+        val patches: JSONObject?,
+    )
+
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val baseUrl = BuildConfig.UPDATE_BASE_URL.trimEnd('/')
-        val manifestUrl = "$baseUrl/version.json"
-
-        val manifestJson = try {
-            fetchString(manifestUrl)
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to fetch update manifest: ${e.message}")
-            return@withContext Result.retry()
-        }
-
-        val manifest = try {
-            JSONObject(manifestJson)
-        } catch (e: Exception) {
-            Log.e(TAG, "Invalid version.json manifest: ${e.message}")
-            return@withContext Result.failure()
-        }
-
-        val latestVersionCode = manifest.optInt("latestVersionCode", -1)
-        val latestVersionName = manifest.optString("latestVersionName", "")
-        val fullApkUrl = resolveUrl(baseUrl, manifest.optString("fullApkUrl", ""))
-        val fullApkSha256 = manifest.optString("fullApkSha256", "").lowercase()
-
-        if (latestVersionCode <= 0 || latestVersionName.isBlank() || fullApkUrl.isBlank() || fullApkSha256.isBlank()) {
-            Log.e(TAG, "Incomplete version.json fields")
-            return@withContext Result.failure()
-        }
+        val resolved = fetchManifest(baseUrl) ?: return@withContext Result.retry()
 
         val currentVersionCode = BuildConfig.VERSION_CODE
-        if (latestVersionCode <= currentVersionCode) {
-            Log.i(TAG, "Already up to date (current=$currentVersionCode, latest=$latestVersionCode)")
+        val currentVersionName = BuildConfig.VERSION_NAME
+        val isNewer = resolved.latestVersionCode > currentVersionCode ||
+            isNewerSemver(currentVersionName, resolved.latestVersionName)
+
+        if (!isNewer) {
+            Log.i(TAG, "Already up to date (current=$currentVersionName/$currentVersionCode, latest=${resolved.latestVersionName}/${resolved.latestVersionCode})")
             cleanupUpdatesDir(File(applicationContext.cacheDir, "updates"), keepFileName = null)
             return@withContext Result.success()
         }
 
         val updatesDir = File(applicationContext.cacheDir, "updates").apply { mkdirs() }
-        val targetApkName = "dump-v$latestVersionCode.apk"
+        val targetApkName = "dump-v${resolved.latestVersionCode}.apk"
         val targetApkFile = File(updatesDir, targetApkName)
 
         cleanupUpdatesDir(updatesDir, keepFileName = targetApkName)
 
-        if (targetApkFile.exists() && verifySha256(targetApkFile, fullApkSha256)) {
+        if (targetApkFile.exists() && verifySha256(targetApkFile, resolved.fullApkSha256)) {
             Log.i(TAG, "Verified update APK already cached: ${targetApkFile.absolutePath}")
-            notifyReady(latestVersionCode, latestVersionName, targetApkFile)
+            notifyReady(resolved.latestVersionCode, resolved.latestVersionName, targetApkFile)
             return@withContext Result.success()
         } else if (targetApkFile.exists()) {
             targetApkFile.delete()
         }
 
-        val patchesObj = manifest.optJSONObject("patches")
-        val patchEntry = patchesObj?.optJSONObject(currentVersionCode.toString())
+        // Direct version jump: if a direct differential patch exists from currentVersionCode -> latestVersionCode
+        // (e.g., 1.7 -> 1.9), apply it in one step; otherwise jump directly by downloading the latest APK
+        // without ever downloading intermediate versions.
+        val patchEntry = resolved.patches?.optJSONObject(currentVersionCode.toString())
         var patchedOk = false
 
         if (patchEntry != null) {
@@ -87,7 +77,7 @@ class ApkUpdateWorker(
                 patchedOk = tryDifferentialPatch(
                     updatesDir = updatesDir,
                     currentVersionCode = currentVersionCode,
-                    latestVersionCode = latestVersionCode,
+                    latestVersionCode = resolved.latestVersionCode,
                     patchUrl = patchUrl,
                     patchSha256 = patchSha256,
                     targetApkFile = targetApkFile,
@@ -96,11 +86,11 @@ class ApkUpdateWorker(
         }
 
         if (!patchedOk) {
-            Log.i(TAG, "Downloading full APK from $fullApkUrl")
+            Log.i(TAG, "Direct jump download of latest APK v${resolved.latestVersionName} from ${resolved.fullApkUrl}")
             val tempApk = File(updatesDir, "$targetApkName.part")
             tempApk.delete()
             val downloaded = try {
-                downloadFile(fullApkUrl, tempApk)
+                downloadFile(resolved.fullApkUrl, tempApk)
             } catch (e: Exception) {
                 Log.w(TAG, "Full APK download failed: ${e.message}")
                 tempApk.delete()
@@ -116,15 +106,68 @@ class ApkUpdateWorker(
             }
         }
 
-        if (!targetApkFile.exists() || !verifySha256(targetApkFile, fullApkSha256)) {
+        if (!targetApkFile.exists() || !verifySha256(targetApkFile, resolved.fullApkSha256)) {
             Log.e(TAG, "SHA-256 verification failed for $targetApkName; deleting")
             targetApkFile.delete()
             return@withContext Result.failure()
         }
 
-        Log.i(TAG, "Verified update APK ready: ${targetApkFile.absolutePath}")
-        notifyReady(latestVersionCode, latestVersionName, targetApkFile)
+        Log.i(TAG, "Verified update APK ready in background: ${targetApkFile.absolutePath}")
+        notifyReady(resolved.latestVersionCode, resolved.latestVersionName, targetApkFile)
         Result.success()
+    }
+
+    private fun fetchManifest(baseUrl: String): ResolvedManifest? {
+        // Primary: version.json (supports direct differential patches + full APK)
+        try {
+            val raw = fetchString("$baseUrl/version.json")
+            if (raw.isNotBlank()) {
+                val obj = JSONObject(raw)
+                val code = obj.optInt("latestVersionCode", -1)
+                val name = obj.optString("latestVersionName", "").trim()
+                val url = resolveUrl(baseUrl, obj.optString("fullApkUrl", ""))
+                val sha = obj.optString("fullApkSha256", "").trim().lowercase()
+                if (code > 0 && name.isNotBlank() && url.isNotBlank() && sha.isNotBlank()) {
+                    return ResolvedManifest(code, name, url, sha, obj.optJSONObject("patches"))
+                }
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "version.json unavailable (${e.message}), falling back to android.json")
+        }
+
+        // Fallback: android.json (direct jump to latest APK)
+        return try {
+            val raw = fetchString("$baseUrl/android.json")
+            if (raw.isBlank()) return null
+            val obj = JSONObject(raw)
+            val name = obj.optString("version", "").trim()
+            val url = resolveUrl(baseUrl, obj.optString("url", ""))
+            val sha = obj.optString("sha256", "").trim().lowercase()
+            val code = semverToVersionCode(name)
+            if (code > 0 && name.isNotBlank() && url.isNotBlank() && sha.isNotBlank()) {
+                ResolvedManifest(code, name, url, sha, null)
+            } else {
+                null
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to fetch android.json manifest: ${e.message}")
+            null
+        }
+    }
+
+    private fun semverToVersionCode(raw: String): Int {
+        val parts = raw.trim().removePrefix("v").substringBefore("-").split(".")
+        if (parts.size < 3) return -1
+        val major = parts[0].toIntOrNull() ?: return -1
+        val minor = parts[1].toIntOrNull() ?: return -1
+        val patch = parts[2].toIntOrNull() ?: return -1
+        return major * 1_000_000 + minor * 1_000 + patch
+    }
+
+    private fun isNewerSemver(current: String, candidate: String): Boolean {
+        val cCode = semverToVersionCode(current)
+        val nCode = semverToVersionCode(candidate)
+        return cCode > 0 && nCode > cCode
     }
 
     private fun tryDifferentialPatch(
@@ -186,7 +229,13 @@ class ApkUpdateWorker(
             apkPath = apkFile.absolutePath,
         )
         UpdateRepository.emitReady(update)
-        ApkUpdateNotifier.showUpdateReady(applicationContext, update)
+
+        val prefs = applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val lastNotified = prefs.getInt(KEY_LAST_NOTIFIED_CODE, -1)
+        if (lastNotified != versionCode) {
+            ApkUpdateNotifier.showUpdateReady(applicationContext, update)
+            prefs.edit().putInt(KEY_LAST_NOTIFIED_CODE, versionCode).apply()
+        }
     }
 
     private fun cleanupUpdatesDir(updatesDir: File, keepFileName: String?) {
@@ -209,10 +258,13 @@ class ApkUpdateWorker(
     private fun fetchString(url: String): String {
         val request = Request.Builder().url(url).build()
         httpClient.newCall(request).execute().use { response ->
+            if (response.code == 204 || response.code == 404) {
+                return ""
+            }
             if (!response.isSuccessful) {
                 error("HTTP ${response.code} for $url")
             }
-            return response.body?.string() ?: error("Empty response body for $url")
+            return response.body?.string() ?: ""
         }
     }
 
@@ -256,5 +308,7 @@ class ApkUpdateWorker(
 
     companion object {
         private const val TAG = "ApkUpdateWorker"
+        private const val PREFS_NAME = "dump_updater_prefs"
+        private const val KEY_LAST_NOTIFIED_CODE = "last_notified_version_code"
     }
 }

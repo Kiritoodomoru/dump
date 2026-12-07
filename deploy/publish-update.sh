@@ -81,13 +81,14 @@ WIN_OUT_NAME="Dump-v${VERSION}-windows-setup.exe"
 cp "${WIN_EXE}" "${STAGE_DIR}/${WIN_OUT_NAME}"
 WIN_SIG_STR="$(tr -d '\n' < "${WIN_SIG}")"
 
-# 3. Build Android APK & compute SHA-256
-echo "[3/4] Building Android APK..."
+# 3. Build stripped release Android APK & compute SHA-256
+echo "[3/4] Building stripped release Android APK..."
 (
   cd "${CLIENT_DIR}"
-  npx tauri android build --debug --apk --target aarch64
+  cp -r android-overlay/* src-tauri/gen/android/app/
+  npx tauri android build --apk --target aarch64
 )
-APK_SRC="${CLIENT_DIR}/src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk"
+APK_SRC="${CLIENT_DIR}/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk"
 APK_OUT_NAME="Dump-v${VERSION}-android.apk"
 cp "${APK_SRC}" "${STAGE_DIR}/${APK_OUT_NAME}"
 APK_SHA256="$(shasum -a 256 "${STAGE_DIR}/${APK_OUT_NAME}" | awk '{print $1}')"
@@ -123,6 +124,19 @@ android = {
 }
 with open("${STAGE_DIR}/android.json", "w") as f:
     json.dump(android, f, indent=2)
+
+ver_parts = [int(p) for p in "${VERSION}".split("-")[0].split(".")]
+version_code = ver_parts[0] * 1_000_000 + ver_parts[1] * 1_000 + ver_parts[2]
+version_manifest = {
+    "latestVersionCode": version_code,
+    "latestVersionName": "${VERSION}",
+    "notes": """${NOTES}""",
+    "fullApkUrl": "${BASE_URL}/v1/updates/files/${APK_OUT_NAME}",
+    "fullApkSha256": "${APK_SHA256}",
+    "patches": {},
+}
+with open("${STAGE_DIR}/version.json", "w") as f:
+    json.dump(version_manifest, f, indent=2)
 PYEOF
 
 echo "[4/4] Uploading update artifacts to ${D330_HOST}:/tmp/dump-updates/..."

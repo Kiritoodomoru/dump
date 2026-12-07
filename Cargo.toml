@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.8.1"
+version = "1.8.2"
 edition = "2021"
 license = "MIT"
 
@@ -33,3 +33,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dump-protocol = { path = "crates/protocol" }
 dump-crypto = { path = "crates/crypto" }
 dump-geo = { path = "crates/geo" }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true

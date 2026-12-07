@@ -46,9 +46,9 @@ android {
             }
         }
         getByName("release") {
-            optimization {
-               enable = true
-            }
+            signingConfig = signingConfigs.getByName("debug")
+            isMinifyEnabled = false
+            isShrinkResources = false
             proguardFiles(
                 *fileTree(".") {
                   include("**/*.pro")

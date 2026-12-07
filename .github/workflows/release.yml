@@ -146,10 +146,10 @@ jobs:
           ANDROID_HOME: ${{ env.ANDROID_HOME }}
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
         run: |
-          npx tauri android build --debug --apk --target aarch64
+          npx tauri android build --apk --target aarch64
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           mkdir -p dist-apk
-          cp src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk "dist-apk/Dump-v${VERSION}-android.apk"
+          cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk "dist-apk/Dump-v${VERSION}-android.apk"
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
