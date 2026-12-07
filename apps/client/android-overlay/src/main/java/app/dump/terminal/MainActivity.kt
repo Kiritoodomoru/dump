@@ -1,0 +1,414 @@
+package app.dump.terminal
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Looper
+import android.provider.Settings
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import app.dump.terminal.updater.ApkInstaller
+import app.dump.terminal.updater.ApkUpdateNotifier
+import app.dump.terminal.updater.ReadyApkUpdate
+import app.dump.terminal.updater.UpdateRepository
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+import java.io.File
+
+class MainActivity : TauriActivity() {
+  var pendingApkPath: String? = null
+  private var appWebView: WebView? = null
+  private var locationManager: LocationManager? = null
+  private var locationListener: LocationListener? = null
+  private var pendingStartLocation: Boolean = false
+  private var updateBannerView: View? = null
+  private var dismissedUpdateVersionCode: Int? = null
+
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)
+
+    WindowCompat.setDecorFitsSystemWindows(window, true)
+    @Suppress("DEPRECATION")
+    window.statusBarColor = Color.parseColor("#080d0a")
+    @Suppress("DEPRECATION")
+    window.navigationBarColor = Color.parseColor("#080d0a")
+
+    val contentView = findViewById<android.view.View>(android.R.id.content)
+    ViewCompat.setOnApplyWindowInsetsListener(contentView) { view, insets ->
+      val bars = insets.getInsets(
+        WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+      )
+      view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+      insets
+    }
+
+    val permsToRequest = mutableListOf<String>()
+    val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
+    if (fine != PackageManager.PERMISSION_GRANTED) {
+      permsToRequest.add(Manifest.permission.ACCESS_FINE_LOCATION)
+      permsToRequest.add(Manifest.permission.ACCESS_COARSE_LOCATION)
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      val notif = ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+      if (notif != PackageManager.PERMISSION_GRANTED) {
+        permsToRequest.add(Manifest.permission.POST_NOTIFICATIONS)
+      }
+    }
+    if (permsToRequest.isNotEmpty()) {
+      ActivityCompat.requestPermissions(
+        this,
+        permsToRequest.toTypedArray(),
+        1001,
+      )
+    }
+
+    ApkUpdateNotifier.ensureChannel(this)
+    UpdateRepository.enqueueBackgroundUpdate(this)
+    observeReadyUpdates()
+    handleInstallIntent(intent)
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    handleInstallIntent(intent)
+  }
+
+  override fun onResume() {
+    super.onResume()
+    val pending = UpdateRepository.pendingInstallApkPath ?: pendingApkPath
+    if (pending != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {
+      UpdateRepository.pendingInstallApkPath = null
+      pendingApkPath = null
+      launchApkInstaller(pending)
+    }
+  }
+
+  override fun onDestroy() {
+    stopLocationUpdatesInternal()
+    super.onDestroy()
+  }
+
+  override fun onWebViewCreate(webView: WebView) {
+    super.onWebViewCreate(webView)
+    appWebView = webView
+    webView.addJavascriptInterface(AndroidUpdaterBridge(this), "DumpAndroidUpdater")
+    webView.addJavascriptInterface(AndroidLocationBridge(this), "DumpAndroidLocation")
+  }
+
+  override fun onRequestPermissionsResult(
+    requestCode: Int,
+    permissions: Array<out String>,
+    grantResults: IntArray,
+  ) {
+    super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    if (requestCode == 1001 && pendingStartLocation) {
+      pendingStartLocation = false
+      if (hasLocationPermission()) {
+        startLocationUpdates()
+      } else {
+        dispatchLocationErrorToWebView(
+          "Location permission denied. Allow Location access for Dump in Android Settings."
+        )
+      }
+    }
+  }
+
+  private fun hasLocationPermission(): Boolean {
+    val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    val coarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    return fine || coarse
+  }
+
+  @SuppressLint("MissingPermission")
+  fun startLocationUpdates() {
+    if (!hasLocationPermission()) {
+      pendingStartLocation = true
+      ActivityCompat.requestPermissions(
+        this,
+        arrayOf(
+          Manifest.permission.ACCESS_FINE_LOCATION,
+          Manifest.permission.ACCESS_COARSE_LOCATION,
+        ),
+        1001,
+      )
+      return
+    }
+
+    stopLocationUpdatesInternal()
+
+    val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+    if (lm == null) {
+      dispatchLocationErrorToWebView("Android LocationManager is unavailable on this device.")
+      return
+    }
+    locationManager = lm
+
+    val listener = object : LocationListener {
+      override fun onLocationChanged(location: Location) {
+        dispatchLocationToWebView(location)
+      }
+
+      override fun onProviderDisabled(provider: String) {
+        val anyEnabled = try {
+          lm.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
+            lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+        } catch (_: Exception) {
+          false
+        }
+        if (!anyEnabled) {
+          dispatchLocationErrorToWebView("Location (GPS) was turned off in Android settings.")
+        }
+      }
+    }
+    locationListener = listener
+
+    val providersToTry = mutableListOf<String>()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && lm.allProviders.contains(LocationManager.FUSED_PROVIDER)) {
+      providersToTry.add(LocationManager.FUSED_PROVIDER)
+    }
+    if (lm.allProviders.contains(LocationManager.GPS_PROVIDER) && lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+      providersToTry.add(LocationManager.GPS_PROVIDER)
+    }
+    if (lm.allProviders.contains(LocationManager.NETWORK_PROVIDER) && lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+      providersToTry.add(LocationManager.NETWORK_PROVIDER)
+    }
+
+    var registered = 0
+    for (p in providersToTry) {
+      try {
+        lm.requestLocationUpdates(p, 3000L, 1f, listener, Looper.getMainLooper())
+        registered++
+      } catch (_: Exception) {
+      }
+    }
+
+    if (registered == 0) {
+      stopLocationUpdatesInternal()
+      dispatchLocationErrorToWebView("Turn on Location (GPS) in Android Quick Settings.")
+      return
+    }
+
+    // Immediately emit the freshest cached fix so the user gets an instant lock
+    val lastKnownProviders = buildList {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
+      add(LocationManager.GPS_PROVIDER)
+      add(LocationManager.NETWORK_PROVIDER)
+      add(LocationManager.PASSIVE_PROVIDER)
+    }
+    var bestLast: Location? = null
+    for (p in lastKnownProviders) {
+      try {
+        val loc = lm.getLastKnownLocation(p)
+        if (loc != null && (bestLast == null || loc.time > bestLast!!.time)) {
+          bestLast = loc
+        }
+      } catch (_: Exception) {
+      }
+    }
+    if (bestLast != null) {
+      dispatchLocationToWebView(bestLast!!)
+    }
+  }
+
+  fun stopLocationUpdates() {
+    pendingStartLocation = false
+    stopLocationUpdatesInternal()
+  }
+
+  private fun stopLocationUpdatesInternal() {
+    val lm = locationManager
+    val listener = locationListener
+    if (lm != null && listener != null) {
+      try {
+        lm.removeUpdates(listener)
+      } catch (_: Exception) {
+      }
+    }
+    locationListener = null
+  }
+
+  private fun dispatchLocationToWebView(location: Location) {
+    val webView = appWebView ?: return
+    val obj = JSONObject().apply {
+      put("lat", location.latitude)
+      put("lon", location.longitude)
+      put("accuracy", if (location.hasAccuracy()) location.accuracy.toDouble() else 25.0)
+      put("heading", if (location.hasBearing()) location.bearing.toDouble() else JSONObject.NULL)
+      put("speed", if (location.hasSpeed()) location.speed.toDouble() else JSONObject.NULL)
+      put("provider", location.provider ?: "android")
+    }
+    val js = "window.__dumpAndroidLocation && window.__dumpAndroidLocation(${obj});"
+    webView.post {
+      webView.evaluateJavascript(js, null)
+    }
+  }
+
+  private fun dispatchLocationErrorToWebView(message: String) {
+    val webView = appWebView ?: return
+    val quoted = JSONObject.quote(message)
+    val js = "window.__dumpAndroidLocationError && window.__dumpAndroidLocationError($quoted);"
+    webView.post {
+      webView.evaluateJavascript(js, null)
+    }
+  }
+
+  private fun handleInstallIntent(intent: Intent?) {
+    val apkPath = intent?.getStringExtra(ApkUpdateNotifier.EXTRA_INSTALL_APK_PATH) ?: return
+    intent.removeExtra(ApkUpdateNotifier.EXTRA_INSTALL_APK_PATH)
+    launchApkInstaller(apkPath)
+  }
+
+  private fun observeReadyUpdates() {
+    lifecycleScope.launch {
+      repeatOnLifecycle(Lifecycle.State.STARTED) {
+        UpdateRepository.readyUpdate.collect { update ->
+          if (update != null && dismissedUpdateVersionCode != update.versionCode) {
+            showUpdateBanner(update)
+          } else {
+            hideUpdateBanner()
+          }
+        }
+      }
+    }
+  }
+
+  private fun dp(value: Int): Int =
+    TypedValue.applyDimension(
+      TypedValue.COMPLEX_UNIT_DIP,
+      value.toFloat(),
+      resources.displayMetrics,
+    ).toInt()
+
+  private fun showUpdateBanner(update: ReadyApkUpdate) {
+    val contentRoot = findViewById<ViewGroup>(android.R.id.content) ?: return
+    hideUpdateBanner()
+
+    val container = LinearLayout(this).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.CENTER_VERTICAL
+      setPadding(dp(12), dp(10), dp(10), dp(10))
+      background = GradientDrawable().apply {
+        setColor(Color.parseColor("#111b15"))
+        setStroke(dp(1), Color.parseColor("#38ff9c"))
+        cornerRadius = dp(8).toFloat()
+      }
+      elevation = dp(6).toFloat()
+    }
+
+    val title = TextView(this).apply {
+      text = "Update v${update.versionName} ready — Install"
+      setTextColor(Color.parseColor("#d8f5e3"))
+      textSize = 13f
+      typeface = Typeface.MONOSPACE
+      layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+      setOnClickListener {
+        launchApkInstaller(update.apkPath)
+      }
+    }
+
+    val installBtn = TextView(this).apply {
+      text = "INSTALL"
+      setTextColor(Color.parseColor("#080d0a"))
+      textSize = 12f
+      typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+      setPadding(dp(10), dp(6), dp(10), dp(6))
+      background = GradientDrawable().apply {
+        setColor(Color.parseColor("#38ff9c"))
+        cornerRadius = dp(5).toFloat()
+      }
+      setOnClickListener {
+        launchApkInstaller(update.apkPath)
+      }
+    }
+
+    val dismissBtn = TextView(this).apply {
+      text = "✕"
+      setTextColor(Color.parseColor("#7ea38e"))
+      textSize = 14f
+      typeface = Typeface.MONOSPACE
+      setPadding(dp(10), dp(4), dp(4), dp(4))
+      setOnClickListener {
+        dismissedUpdateVersionCode = update.versionCode
+        hideUpdateBanner()
+      }
+    }
+
+    container.addView(title)
+    container.addView(installBtn)
+    container.addView(dismissBtn)
+
+    val lp = FrameLayout.LayoutParams(
+      ViewGroup.LayoutParams.MATCH_PARENT,
+      ViewGroup.LayoutParams.WRAP_CONTENT,
+      Gravity.TOP,
+    ).apply {
+      setMargins(dp(12), dp(12), dp(12), 0)
+    }
+
+    contentRoot.addView(container, lp)
+    updateBannerView = container
+  }
+
+  private fun hideUpdateBanner() {
+    val existing = updateBannerView ?: return
+    (existing.parent as? ViewGroup)?.removeView(existing)
+    updateBannerView = null
+  }
+
+  fun launchApkInstaller(apkPath: String) {
+    ApkInstaller.install(this, File(apkPath))
+  }
+}
+
+class AndroidUpdaterBridge(private val activity: MainActivity) {
+  @JavascriptInterface
+  fun installApk(apkPath: String) {
+    activity.runOnUiThread {
+      activity.launchApkInstaller(apkPath)
+    }
+  }
+}
+
+class AndroidLocationBridge(private val activity: MainActivity) {
+  @JavascriptInterface
+  fun startLocationUpdates() {
+    activity.runOnUiThread {
+      activity.startLocationUpdates()
+    }
+  }
+
+  @JavascriptInterface
+  fun stopLocationUpdates() {
+    activity.runOnUiThread {
+      activity.stopLocationUpdates()
+    }
+  }
+}
