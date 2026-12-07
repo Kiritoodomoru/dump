@@ -24,6 +24,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/auth/challenge", post(routes::auth_challenge))
         .route("/v1/auth/verify", post(routes::auth_verify))
         .route("/v1/me", get(routes::get_me))
+        .route("/v1/me/theme", post(routes::update_theme))
         .route("/v1/codes", post(routes::create_code))
         .route("/v1/peers/redeem", post(routes::redeem_pair))
         .route("/v1/peers/share-mode", post(routes::update_share_mode))
@@ -821,5 +822,92 @@ mod tests {
             .unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].device_id, mac.device_id);
+    }
+
+    #[tokio::test]
+    async fn account_theme_persists_and_syncs_across_devices() {
+        let db = Database::open_in_memory().unwrap();
+        let root_code = generate_redeem_code(CodeType::Root);
+        db.insert_redeem_code(&root_code, CodeType::Root, None, 3600)
+            .unwrap();
+        let state = AppState::new(db);
+        let app = build_router(state.clone());
+
+        let k1 = DeviceKeyBundle::generate();
+        let (_, d1_opt) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/onboarding",
+            None,
+            &RedeemOnboardingRequest {
+                code: root_code,
+                callsign: "kirito".into(),
+                device_label: "mac".into(),
+                platform: Platform::Macos,
+                ed25519_pubkey: k1.ed25519_pubkey_b64,
+                x25519_pubkey: k1.x25519_pubkey_b64,
+            },
+        )
+        .await;
+        let d1 = d1_opt.unwrap();
+        assert_eq!(d1.theme.as_deref(), Some("phosphor"));
+
+        // Change theme to amber on device 1
+        let (st, _) = json_post::<_, serde_json::Value>(
+            &app,
+            "/v1/me/theme",
+            Some(&d1.auth_token),
+            &dump_protocol::UpdateThemeRequest {
+                theme: "amber".into(),
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Linking a second device inherits the account's locked theme ("amber")
+        let (_, link_opt) = json_post::<_, CreateCodeResponse>(
+            &app,
+            "/v1/codes",
+            Some(&d1.auth_token),
+            &CreateCodeRequest {
+                code_type: CodeType::Link,
+                ttl_secs: Some(300),
+                group_id: None,
+            },
+        )
+        .await;
+        let k2 = DeviceKeyBundle::generate();
+        let (_, d2_opt) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/link",
+            None,
+            &RedeemLinkRequest {
+                code: link_opt.unwrap().code,
+                device_label: "android".into(),
+                platform: Platform::Android,
+                ed25519_pubkey: k2.ed25519_pubkey_b64,
+                x25519_pubkey: k2.x25519_pubkey_b64,
+            },
+        )
+        .await;
+        let d2 = d2_opt.unwrap();
+        assert_eq!(d2.theme.as_deref(), Some("amber"));
+
+        // Changing theme on device 2 broadcasts ThemeUpdated to device 1
+        let (tx1, mut rx1) = tokio::sync::mpsc::unbounded_channel();
+        state.connections.insert(d1.device_id, tx1);
+        let (st, _) = json_post::<_, serde_json::Value>(
+            &app,
+            "/v1/me/theme",
+            Some(&d2.auth_token),
+            &dump_protocol::UpdateThemeRequest {
+                theme: "cyan".into(),
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(matches!(
+            rx1.try_recv(),
+            Ok(ServerWsMessage::ThemeUpdated { theme }) if theme == "cyan"
+        ));
     }
 }

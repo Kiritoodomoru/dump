@@ -245,6 +245,11 @@ async fn set_my_color(engine: State<'_, Arc<ClientEngine>>, color: String) -> Re
     engine.set_my_color(color).await
 }
 
+#[tauri::command]
+async fn set_theme(engine: State<'_, Arc<ClientEngine>>, theme: String) -> Result<String, String> {
+    engine.set_theme(theme).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
@@ -300,6 +305,7 @@ pub fn run() {
             send_ping,
             get_device_location,
             set_my_color,
+            set_theme,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Dump application");

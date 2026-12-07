@@ -146,6 +146,7 @@ export interface ClientSnapshot {
   group_messages: Record<string, GroupChatPayload[]>;
   chat_timers?: Record<string, number>;
   my_color?: string | null;
+  theme?: string | null;
   my_ping_active?: boolean;
   locations: Record<string, LiveDeviceTelemetry>;
   my_location: MyLocation | null;

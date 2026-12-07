@@ -159,6 +159,8 @@ export const dumpApi = {
 
   setMyColor: (color: string) => invoke<void>("set_my_color", { color }),
 
+  setTheme: (theme: string) => invoke<string>("set_theme", { theme }),
+
   onPing: (cb: (ev: PingEvent) => void): Promise<UnlistenFn> =>
     listen<PingEvent>("dump://ping", (ev) => cb(ev.payload)),
 

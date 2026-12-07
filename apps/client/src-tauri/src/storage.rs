@@ -38,6 +38,8 @@ pub struct StoredProfile {
     #[serde(default)]
     pub my_color: Option<String>,
     #[serde(default)]
+    pub theme: Option<String>,
+    #[serde(default)]
     pub last_location: Option<MyLocation>,
 }
 

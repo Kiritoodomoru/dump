@@ -190,6 +190,8 @@ pub struct AuthSessionResponse {
     pub invited_count: u64,
     #[serde(default)]
     pub joined_at_ms: i64,
+    #[serde(default)]
+    pub theme: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -250,6 +252,11 @@ pub struct RevokePeerRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RevokeDeviceRequest {
     pub device_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateThemeRequest {
+    pub theme: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -442,6 +449,8 @@ pub enum ServerWsMessage {
         invited_count: u64,
         #[serde(default)]
         joined_at_ms: i64,
+        #[serde(default)]
+        theme: Option<String>,
     },
     UpdateAvailable {
         update: UpdateAnnouncement,
@@ -490,6 +499,9 @@ pub enum ServerWsMessage {
     },
     OwnDevicesUpdated {
         devices: Vec<DeviceInfo>,
+    },
+    ThemeUpdated {
+        theme: String,
     },
     Pong {
         ts_ms: i64,

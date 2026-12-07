@@ -66,6 +66,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, auth: AuthContex
         .db
         .get_user_invite_meta(auth.user_id)
         .unwrap_or((None, 0, 0));
+    let theme = state.db.get_user_theme(auth.user_id).ok();
 
     let _ = tx.send(ServerWsMessage::Ready {
         user_id: auth.user_id,
@@ -79,6 +80,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, auth: AuthContex
         invited_by_callsign,
         invited_count,
         joined_at_ms,
+        theme,
     });
 
     if let Some(pending) = state.pending_account_update_for(auth.user_id, auth.device_id) {

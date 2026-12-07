@@ -97,6 +97,24 @@ class DumpApp {
     }
   }
 
+  private applyAccountTheme(themeName: string) {
+    const idx = THEMES.indexOf(themeName.toLowerCase() as (typeof THEMES)[number]);
+    if (idx < 0) return;
+    const theme = THEMES[idx];
+    const changed =
+      this.themeIdx !== idx || document.documentElement.getAttribute("data-theme") !== theme;
+    this.themeIdx = idx;
+    document.documentElement.setAttribute("data-theme", theme);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage errors.
+    }
+    if (changed) {
+      this.mapView?.applyTheme();
+    }
+  }
+
   private setTheme(idx: number) {
     const normalized = ((idx % THEMES.length) + THEMES.length) % THEMES.length;
     this.themeIdx = normalized;
@@ -108,6 +126,11 @@ class DumpApp {
       // Ignore storage errors.
     }
     this.mapView?.applyTheme();
+    if (this.snapshot?.session) {
+      void dumpApi.setTheme(theme).catch((err) => {
+        this.pushLog("err", `Failed to sync theme to account: ${String(err)}`);
+      });
+    }
   }
 
   private async ensureNotificationPermission() {
@@ -219,6 +242,9 @@ class DumpApp {
   private applySnapshot(snap: ClientSnapshot) {
     const prevLoggedIn = Boolean(this.snapshot?.session);
     this.snapshot = snap;
+    if (snap.theme) {
+      this.applyAccountTheme(snap.theme);
+    }
     const groups = snap.groups ?? [];
     if (this.selectedChannel) {
       const stillValid =

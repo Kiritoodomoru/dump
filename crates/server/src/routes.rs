@@ -16,7 +16,8 @@ use dump_protocol::{
     CodeType, CreateCodeRequest, CreateCodeResponse, CreateGroupRequest, CreateGroupResponse,
     LeaveGroupRequest, RedeemGroupRequest, RedeemGroupResponse, RedeemLinkRequest,
     RedeemOnboardingRequest, RedeemPairRequest, RedeemPairResponse, RevokeDeviceRequest,
-    RevokePeerRequest, ServerWsMessage, UpdateShareModeRequest, VerifyChallengeRequest,
+    RevokePeerRequest, ServerWsMessage, UpdateShareModeRequest, UpdateThemeRequest,
+    VerifyChallengeRequest,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -183,6 +184,7 @@ pub async fn redeem_onboarding(
         .db
         .get_user_invite_meta(auth.user_id)
         .map_err(map_db_err)?;
+    let theme = state.db.get_user_theme(auth.user_id).ok();
 
     Ok(Json(AuthSessionResponse {
         user_id: auth.user_id,
@@ -196,6 +198,7 @@ pub async fn redeem_onboarding(
         invited_by_callsign,
         invited_count,
         joined_at_ms,
+        theme,
     }))
 }
 
@@ -254,6 +257,7 @@ pub async fn redeem_link(
         .db
         .get_user_invite_meta(auth.user_id)
         .map_err(map_db_err)?;
+    let theme = state.db.get_user_theme(auth.user_id).ok();
 
     Ok(Json(AuthSessionResponse {
         user_id: auth.user_id,
@@ -267,6 +271,7 @@ pub async fn redeem_link(
         invited_by_callsign,
         invited_count,
         joined_at_ms,
+        theme,
     }))
 }
 
@@ -348,6 +353,7 @@ pub async fn auth_verify(
         .db
         .get_user_invite_meta(auth.user_id)
         .map_err(map_db_err)?;
+    let theme = state.db.get_user_theme(auth.user_id).ok();
 
     Ok(Json(AuthSessionResponse {
         user_id: auth.user_id,
@@ -361,6 +367,7 @@ pub async fn auth_verify(
         invited_by_callsign,
         invited_count,
         joined_at_ms,
+        theme,
     }))
 }
 
@@ -555,6 +562,7 @@ pub async fn get_me(
         .db
         .get_user_invite_meta(auth.user_id)
         .map_err(map_db_err)?;
+    let theme = state.db.get_user_theme(auth.user_id).ok();
 
     Ok(Json(json!({
         "user_id": auth.user_id,
@@ -567,7 +575,35 @@ pub async fn get_me(
         "invited_by_callsign": invited_by_callsign,
         "invited_count": invited_count,
         "joined_at_ms": joined_at_ms,
+        "theme": theme,
     })))
+}
+
+pub async fn update_theme(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateThemeRequest>,
+) -> ApiResult<Value> {
+    let auth = extract_auth(&headers, &state)?;
+    let theme = req.theme.trim().to_ascii_lowercase();
+    if !matches!(theme.as_str(), "phosphor" | "amber" | "cyan" | "mono") {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "ERR_INVALID_THEME",
+            "Theme must be one of: phosphor, amber, cyan, mono",
+        ));
+    }
+
+    state
+        .db
+        .set_user_theme(auth.user_id, &theme)
+        .map_err(map_db_err)?;
+
+    state.broadcast_to_user_devices(auth.user_id, || ServerWsMessage::ThemeUpdated {
+        theme: theme.clone(),
+    });
+
+    Ok(Json(json!({ "ok": true, "theme": theme })))
 }
 
 pub async fn create_group(

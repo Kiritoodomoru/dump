@@ -165,6 +165,7 @@ impl Database {
         // Additive migrations for existing databases
         let _ = conn.execute("ALTER TABLE redeem_codes ADD COLUMN target_group_id TEXT", []);
         let _ = conn.execute("ALTER TABLE offline_queue ADD COLUMN group_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE users ADD COLUMN theme TEXT NOT NULL DEFAULT 'phosphor'", []);
         let _ = conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_callsign_ci ON users(LOWER(callsign))",
             [],
@@ -656,6 +657,27 @@ impl Database {
             Some((inviter, count, joined_at_ms)) => (inviter, count.max(0) as u64, joined_at_ms),
             None => (None, 0, 0),
         })
+    }
+
+    pub fn get_user_theme(&self, user_id: Uuid) -> Result<String, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let theme: Option<String> = conn
+            .query_row(
+                "SELECT theme FROM users WHERE id = ?1",
+                params![user_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(theme.unwrap_or_else(|| "phosphor".to_string()))
+    }
+
+    pub fn set_user_theme(&self, user_id: Uuid, theme: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE users SET theme = ?1 WHERE id = ?2",
+            params![theme, user_id.to_string()],
+        )?;
+        Ok(())
     }
 
     pub fn get_peers_for_user(

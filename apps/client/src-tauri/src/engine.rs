@@ -13,7 +13,8 @@ use dump_protocol::{
     GroupSummary, LeaveGroupRequest, LocationPayload, LocationPrecision, PeerSummary, Platform,
     RedeemGroupRequest, RedeemGroupResponse, RedeemLinkRequest, RedeemOnboardingRequest,
     RedeemPairRequest, RedeemPairResponse, RevokeDeviceRequest, RevokePeerRequest,
-    ServerWsMessage, UpdateAnnouncement, UpdateShareModeRequest, VerifyChallengeRequest,
+    ServerWsMessage, UpdateAnnouncement, UpdateShareModeRequest, UpdateThemeRequest,
+    VerifyChallengeRequest,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -100,6 +101,8 @@ pub struct ClientSnapshot {
     pub chat_timers: HashMap<Uuid, u64>,
     #[serde(default)]
     pub my_color: Option<String>,
+    #[serde(default)]
+    pub theme: Option<String>,
     #[serde(default)]
     pub my_ping_active: bool,
     pub locations: HashMap<Uuid, LiveDeviceTelemetry>,
@@ -261,6 +264,7 @@ impl ClientEngine {
             group_messages,
             chat_timers,
             my_color: guard.profile.as_ref().and_then(|p| p.my_color.clone()),
+            theme: guard.profile.as_ref().and_then(|p| p.theme.clone()),
             my_ping_active: guard.my_ping_active,
             locations: guard.locations.clone(),
             my_location: guard.my_location.clone(),
@@ -351,6 +355,7 @@ impl ClientEngine {
             group_messages: HashMap::new(),
             chat_timers: HashMap::new(),
             my_color: None,
+            theme: sanitize_theme(auth.theme),
             last_location: None,
         };
         self.store.save(&profile)?;
@@ -1104,6 +1109,39 @@ impl ClientEngine {
         Ok(())
     }
 
+    pub async fn set_theme(&self, theme: String) -> Result<String, String> {
+        let clean = sanitize_theme(Some(theme))
+            .ok_or_else(|| "Theme must be one of: phosphor, amber, cyan, mono".to_string())?;
+
+        // Persist immediately on local disk so it survives restarts even if offline
+        {
+            let mut guard = self.inner.write().await;
+            let p = guard
+                .profile
+                .as_mut()
+                .ok_or_else(|| "Not logged in".to_string())?;
+            p.theme = Some(clean.clone());
+            let _ = self.store.save(p);
+        }
+        self.emit_snapshot().await;
+
+        // Sync to relay server so every device logged into this account locks to this theme
+        let (base, token) = self.require_auth().await?;
+        let resp = self
+            .http
+            .post(format!("{}/v1/me/theme", base))
+            .bearer_auth(token)
+            .json(&UpdateThemeRequest {
+                theme: clean.clone(),
+            })
+            .send()
+            .await
+            .map_err(|e| format!("Failed to sync theme to server: {}", e))?;
+        let _: serde_json::Value = parse_api_response(resp).await?;
+
+        Ok(clean)
+    }
+
     pub async fn set_my_color(&self, color: String) -> Result<(), String> {
         let trimmed = color.trim();
         let new_color = if trimmed.is_empty() {
@@ -1449,6 +1487,9 @@ impl ClientEngine {
         let mut guard = self.inner.write().await;
         if let Some(p) = guard.profile.as_mut() {
             p.auth_token = auth.auth_token.clone();
+            if let Some(t) = sanitize_theme(auth.theme) {
+                p.theme = Some(t);
+            }
             let _ = self.store.save(p);
         }
         guard.peers = auth.peers;
@@ -1563,6 +1604,7 @@ impl ClientEngine {
                 invited_by_callsign,
                 invited_count,
                 joined_at_ms,
+                theme,
                 ..
             } => {
                 let saved_loc = {
@@ -1573,6 +1615,14 @@ impl ClientEngine {
                     g.invited_by_callsign = invited_by_callsign;
                     g.invited_count = invited_count;
                     g.joined_at_ms = joined_at_ms;
+                    if let Some(t) = sanitize_theme(theme) {
+                        if let Some(p) = g.profile.as_mut() {
+                            if p.theme.as_deref() != Some(t.as_str()) {
+                                p.theme = Some(t);
+                                let _ = self.store.save(p);
+                            }
+                        }
+                    }
                     g.connected = true;
                     g.my_location.clone()
                 };
@@ -2003,6 +2053,18 @@ impl ClientEngine {
                 }
                 self.emit_snapshot().await;
             }
+            ServerWsMessage::ThemeUpdated { theme } => {
+                if let Some(t) = sanitize_theme(Some(theme)) {
+                    {
+                        let mut g = self.inner.write().await;
+                        if let Some(p) = g.profile.as_mut() {
+                            p.theme = Some(t);
+                            let _ = self.store.save(p);
+                        }
+                    }
+                    self.emit_snapshot().await;
+                }
+            }
             ServerWsMessage::Error { code, message } => {
                 let is_revoked = code == "ERR_DEVICE_REVOKED";
                 let _ = self
@@ -2071,6 +2133,15 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         format!("{}…", collected)
     } else {
         collected
+    }
+}
+
+fn sanitize_theme(opt: Option<String>) -> Option<String> {
+    let raw = opt?;
+    let s = raw.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "phosphor" | "amber" | "cyan" | "mono" => Some(s),
+        _ => None,
     }
 }
 
