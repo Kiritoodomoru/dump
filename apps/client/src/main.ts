@@ -23,6 +23,7 @@ const BANNER = String.raw`
 `;
 
 const THEMES = ["phosphor", "amber", "cyan", "mono"] as const;
+const THEME_STORAGE_KEY = "dump_theme";
 const DEFAULT_RELAY_URL = "https://lil-mac.tail9795d9.ts.net";
 
 class DumpApp {
@@ -80,6 +81,33 @@ class DumpApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
+    this.restoreTheme();
+  }
+
+  private restoreTheme() {
+    try {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY);
+      const idx = saved ? THEMES.indexOf(saved as (typeof THEMES)[number]) : -1;
+      if (idx >= 0) {
+        this.themeIdx = idx;
+        document.documentElement.setAttribute("data-theme", THEMES[idx]);
+      }
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  private setTheme(idx: number) {
+    const normalized = ((idx % THEMES.length) + THEMES.length) % THEMES.length;
+    this.themeIdx = normalized;
+    const theme = THEMES[normalized];
+    document.documentElement.setAttribute("data-theme", theme);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage errors.
+    }
+    this.mapView?.applyTheme();
   }
 
   private async ensureNotificationPermission() {
@@ -1787,9 +1815,7 @@ class DumpApp {
     });
 
     this.root.querySelector("#btn-theme")?.addEventListener("click", () => {
-      this.themeIdx = (this.themeIdx + 1) % THEMES.length;
-      document.documentElement.setAttribute("data-theme", THEMES[this.themeIdx]);
-      this.mapView?.applyTheme();
+      this.setTheme(this.themeIdx + 1);
       this.pushLog("info", `Switched terminal theme to "${THEMES[this.themeIdx]}".`);
       this.render();
     });
@@ -2175,9 +2201,7 @@ class DumpApp {
           const name = (args[0] ?? "").toLowerCase();
           const idx = THEMES.indexOf(name as (typeof THEMES)[number]);
           if (idx >= 0) {
-            this.themeIdx = idx;
-            document.documentElement.setAttribute("data-theme", THEMES[idx]);
-            this.mapView?.applyTheme();
+            this.setTheme(idx);
             this.pushLog("info", `Theme set to ${THEMES[idx]}.`);
           } else {
             this.pushLog("warn", `Themes: ${THEMES.join(", ")}`);
