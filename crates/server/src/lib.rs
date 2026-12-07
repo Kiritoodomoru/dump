@@ -541,7 +541,7 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let inv_code = inv_opt.unwrap().code;
 
-        // Attempt onboarding with case-insensitive duplicate name "KiRiTo" -> 409 Conflict
+        // Attempt onboarding with duplicate name "kirito" -> 409 Conflict
         let a_keys = DeviceKeyBundle::generate();
         let (st_dup, _) = json_post::<_, AuthSessionResponse>(
             &app,
@@ -549,7 +549,7 @@ mod tests {
             None,
             &RedeemOnboardingRequest {
                 code: inv_code.clone(),
-                callsign: "KiRiTo".into(),
+                callsign: "kirito".into(),
                 device_label: "iphone".into(),
                 platform: Platform::Ios,
                 ed25519_pubkey: a_keys.ed25519_pubkey_b64.clone(),
@@ -909,5 +909,50 @@ mod tests {
             rx1.try_recv(),
             Ok(ServerWsMessage::ThemeUpdated { theme }) if theme == "cyan"
         ));
+    }
+
+    #[tokio::test]
+    async fn uppercase_callsign_rejected_without_burning_code() {
+        let db = Database::open_in_memory().unwrap();
+        let root_code = generate_redeem_code(CodeType::Root);
+        db.insert_redeem_code(&root_code, CodeType::Root, None, 3600)
+            .unwrap();
+        let state = AppState::new(db);
+        let app = build_router(state);
+
+        let keys = DeviceKeyBundle::generate();
+        let (st_upper, _) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/onboarding",
+            None,
+            &RedeemOnboardingRequest {
+                code: root_code.clone(),
+                callsign: "Kirito".into(),
+                device_label: "mac".into(),
+                platform: Platform::Macos,
+                ed25519_pubkey: keys.ed25519_pubkey_b64.clone(),
+                x25519_pubkey: keys.x25519_pubkey_b64.clone(),
+            },
+        )
+        .await;
+        assert_eq!(st_upper, StatusCode::BAD_REQUEST);
+
+        // Same code still works once username is lowercase
+        let (st_lower, resp_opt) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/onboarding",
+            None,
+            &RedeemOnboardingRequest {
+                code: root_code,
+                callsign: "kirito".into(),
+                device_label: "mac".into(),
+                platform: Platform::Macos,
+                ed25519_pubkey: keys.ed25519_pubkey_b64,
+                x25519_pubkey: keys.x25519_pubkey_b64,
+            },
+        )
+        .await;
+        assert_eq!(st_lower, StatusCode::OK);
+        assert_eq!(resp_opt.unwrap().callsign, "kirito");
     }
 }

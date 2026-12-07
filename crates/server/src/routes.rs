@@ -89,6 +89,20 @@ fn sanitize_name(raw: &str, max_len: usize) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+fn sanitize_callsign(raw: &str, max_len: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len {
+        return None;
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.' | ' '))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 fn extract_auth(headers: &HeaderMap, state: &AppState) -> Result<AuthContext, (StatusCode, Json<ApiError>)> {
     let header_val = headers
         .get(axum::http::header::AUTHORIZATION)
@@ -122,11 +136,11 @@ pub async fn redeem_onboarding(
         ));
     }
 
-    let callsign = sanitize_name(&req.callsign, 24).ok_or_else(|| {
+    let callsign = sanitize_callsign(&req.callsign, 24).ok_or_else(|| {
         err_resp(
             StatusCode::BAD_REQUEST,
             "ERR_INVALID_CALLSIGN",
-            "Callsign must be 1-24 ASCII alphanumeric/._- characters",
+            "Username cannot contain capital letters (use lowercase a-z, 0-9, ._-)",
         )
     })?;
     let device_label = sanitize_name(&req.device_label, 24).ok_or_else(|| {

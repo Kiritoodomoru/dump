@@ -352,8 +352,8 @@ class DumpApp {
             ${
               this.gateMode === "onboarding"
                 ? `<div class="field">
-                    <label>Name (visible only to linked peers)</label>
-                    <input id="f-callsign" type="text" placeholder="name" maxlength="24" required autocomplete="off" />
+                    <label>Name (lowercase only, visible only to linked peers)</label>
+                    <input id="f-callsign" type="text" placeholder="lowercase name" maxlength="24" autocapitalize="none" required autocomplete="off" />
                   </div>`
                 : ""
             }
@@ -400,6 +400,12 @@ class DumpApp {
       const code = (this.root.querySelector("#f-code") as HTMLInputElement).value.trim();
       const label = (this.root.querySelector("#f-label") as HTMLInputElement).value.trim();
       const callsignInput = this.root.querySelector("#f-callsign") as HTMLInputElement | null;
+      const callsignVal = callsignInput?.value.trim() ?? "";
+      if (this.gateMode === "onboarding" && /[A-Z]/.test(callsignVal)) {
+        this.gateError = "Username cannot contain capital letters.";
+        this.renderGate();
+        return;
+      }
       if (server !== DEFAULT_RELAY_URL) {
         localStorage.setItem("dump_last_server_url", server);
       } else {
@@ -413,7 +419,7 @@ class DumpApp {
       try {
         const snap =
           this.gateMode === "onboarding"
-            ? await dumpApi.redeemOnboarding(server, code, callsignInput?.value.trim() ?? "", label)
+            ? await dumpApi.redeemOnboarding(server, code, callsignVal, label)
             : await dumpApi.redeemLink(server, code, label);
         this.gateBusy = false;
         this.applySnapshot(snap);
