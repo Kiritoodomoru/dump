@@ -50,6 +50,7 @@ class MainActivity : TauriActivity() {
   private var pendingStartLocation: Boolean = false
   private var updateBannerView: View? = null
   private var dismissedUpdateVersionCode: Int? = null
+  private var imeWasVisible: Boolean = false
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -66,6 +67,18 @@ class MainActivity : TauriActivity() {
         WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
       )
       view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+      val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+      if (imeWasVisible && !imeVisible) {
+        // User dismissed the Android soft keyboard: blur active input so background UI
+        // re-renders never re-focus it and pop the keyboard back up unexpectedly.
+        appWebView?.post {
+          appWebView?.evaluateJavascript(
+            "if (document.activeElement && document.activeElement.blur) { document.activeElement.blur(); }",
+            null,
+          )
+        }
+      }
+      imeWasVisible = imeVisible
       insets
     }
 

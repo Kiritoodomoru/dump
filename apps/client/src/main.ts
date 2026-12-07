@@ -862,10 +862,19 @@ class DumpApp {
       ${this.buildLightboxHtml()}
     `;
 
-    // Restore prompt text & focus
+    // Restore prompt text & focus (on Android, never re-focus unless the soft keyboard is already open,
+    // otherwise background GPS/WS re-renders force the keyboard to pop up unexpectedly)
     const cmdInput = this.root.querySelector("#cmd-input") as HTMLInputElement;
     cmdInput.value = prevValue;
-    if (hadFocus) cmdInput.focus();
+    const isAndroid =
+      /Android/i.test(navigator.userAgent) || this.snapshot?.session?.platform === "android";
+    const androidKeyboardOpen =
+      typeof window.visualViewport !== "undefined" &&
+      window.visualViewport !== null &&
+      window.visualViewport.height < window.innerHeight * 0.85;
+    if (hadFocus && (!isAndroid || (androidKeyboardOpen && prevValue.length > 0))) {
+      cmdInput.focus();
+    }
 
     // Restore scroll position or stick to latest message
     const streamEl = this.root.querySelector("#terminal-stream") as HTMLElement | null;
@@ -2751,7 +2760,11 @@ class DumpApp {
       this.pushLog("err", `Image error: ${String(err)}`);
     }
     this.render();
-    (this.root.querySelector("#cmd-input") as HTMLInputElement | null)?.focus();
+    const isAndroid =
+      /Android/i.test(navigator.userAgent) || this.snapshot?.session?.platform === "android";
+    if (!isAndroid) {
+      (this.root.querySelector("#cmd-input") as HTMLInputElement | null)?.focus();
+    }
   }
 
   private async triggerInstallUpdate(fromRemote = false) {
