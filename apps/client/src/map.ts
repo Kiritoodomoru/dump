@@ -1,6 +1,7 @@
 import maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import workerUrl from "maplibre-gl/dist/maplibre-gl-csp-worker.js?url";
+import { EdgeZoomController } from "./edgeZoom";
 
 // Use a static same-origin worker asset instead of a blob: worker (required for Tauri WKWebView).
 maplibregl.setWorkerUrl(workerUrl);
@@ -490,6 +491,8 @@ export class MapView {
   private pickSimBtn: HTMLButtonElement;
 
   private map: maplibregl.Map | null = null;
+  private edgeZoom: EdgeZoomController | null = null;
+  private edgeZoomEnabled = false;
   private resizeObs: ResizeObserver | null = null;
   private markers = new Map<string, Pin>();
   private activePings = new Map<
@@ -710,6 +713,8 @@ export class MapView {
       );
     });
     this.map = map;
+    this.edgeZoom = new EdgeZoomController(this.el, map);
+    this.edgeZoom.setEnabled(this.edgeZoomEnabled);
     if (typeof ResizeObserver !== "undefined" && !this.resizeObs) {
       this.resizeObs = new ResizeObserver(() => {
         if (!this.map) return;
@@ -766,6 +771,12 @@ export class MapView {
     if (!allowed && this.pickingSim) {
       this.setPickSimMode(false);
     }
+  }
+
+  /** Enables or disables Android-only one-handed Edge Zoom interaction. */
+  setEdgeZoomEnabled(enabled: boolean) {
+    this.edgeZoomEnabled = enabled;
+    this.edgeZoom?.setEnabled(enabled);
   }
 
   setPickSimMode(active: boolean) {

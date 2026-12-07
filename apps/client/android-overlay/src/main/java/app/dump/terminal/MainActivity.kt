@@ -18,6 +18,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
@@ -134,6 +135,7 @@ class MainActivity : TauriActivity() {
     appWebView = webView
     webView.addJavascriptInterface(AndroidUpdaterBridge(this), "DumpAndroidUpdater")
     webView.addJavascriptInterface(AndroidLocationBridge(this), "DumpAndroidLocation")
+    webView.addJavascriptInterface(AndroidHapticsBridge(this, webView), "DumpAndroidHaptics")
   }
 
   override fun onRequestPermissionsResult(
@@ -422,6 +424,26 @@ class AndroidLocationBridge(private val activity: MainActivity) {
   fun stopLocationUpdates() {
     activity.runOnUiThread {
       activity.stopLocationUpdates()
+    }
+  }
+}
+
+class AndroidHapticsBridge(
+  private val activity: MainActivity,
+  private val webView: WebView,
+) {
+  @JavascriptInterface
+  fun trigger(kind: String) {
+    activity.runOnUiThread {
+      val constant = when (kind) {
+        "limit" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+          HapticFeedbackConstants.REJECT
+        } else {
+          HapticFeedbackConstants.LONG_PRESS
+        }
+        else -> HapticFeedbackConstants.CLOCK_TICK
+      }
+      webView.performHapticFeedback(constant)
     }
   }
 }

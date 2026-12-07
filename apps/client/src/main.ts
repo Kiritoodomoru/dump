@@ -930,6 +930,7 @@ class DumpApp {
           };
         }
         this.mapView.setSimAllowed(simAllowed);
+        this.mapView.setEdgeZoomEnabled(this.isAndroidPlatform());
         this.mapView.attach(slot);
         this.mapView.update(
           this.buildMapPeople(),
@@ -965,6 +966,15 @@ class DumpApp {
   private isDesktopPlatform(): boolean {
     const plat = this.snapshot?.session?.platform;
     return plat === "macos" || plat === "windows";
+  }
+
+  private isAndroidPlatform(): boolean {
+    const plat = this.snapshot?.session?.platform;
+    if (plat === "android") return true;
+    if (plat === "macos" || plat === "windows" || plat === "linux" || plat === "ios") {
+      return false;
+    }
+    return Boolean(this.getAndroidLocationBridge()) || /Android/i.test(navigator.userAgent);
   }
 
   private isSimAllowed(): boolean {
