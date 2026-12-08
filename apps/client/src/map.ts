@@ -480,13 +480,11 @@ export class MapView {
 
   private canvasEl: HTMLDivElement;
   private statusEl: HTMLDivElement;
-  private zoomBadgeEl: HTMLDivElement;
   private pinCardEl: HTMLDivElement;
   private pingToastEl: HTMLDivElement;
   private pickBannerEl: HTMLDivElement;
   private picker: HTMLInputElement;
   private hexInput: HTMLInputElement;
-  private autoBtn: HTMLButtonElement;
   private pingBtn: HTMLButtonElement;
   private pickSimBtn: HTMLButtonElement;
 
@@ -527,11 +525,9 @@ export class MapView {
         <span class="map-color">
           <input type="color" class="map-color-picker" value="#39ff88" title="Pick your map colour" />
           <input type="text" class="map-color-hex" maxlength="7" spellcheck="false" value="#39ff88" placeholder="#39ff88" title="Set your map colour via hexcode" />
-          <button type="button" class="map-btn" data-act="auto" title="Reset to automatic colour">AUTO</button>
         </span>
       </div>
       <div class="map-pick-banner hidden">◎ SIM PICK MODE — CLICK ANYWHERE ON THE MAP TO SET YOUR SIMULATED POSITION (ESC TO CANCEL)</div>
-      <div class="map-zoom-badge">Z 1.2 · EARTH</div>
       <div class="map-pin-card hidden"></div>
       <div class="map-ping-toast hidden"></div>
       <div class="map-status hidden"></div>
@@ -539,13 +535,11 @@ export class MapView {
 
     this.canvasEl = this.el.querySelector(".map-canvas") as HTMLDivElement;
     this.statusEl = this.el.querySelector(".map-status") as HTMLDivElement;
-    this.zoomBadgeEl = this.el.querySelector(".map-zoom-badge") as HTMLDivElement;
     this.pinCardEl = this.el.querySelector(".map-pin-card") as HTMLDivElement;
     this.pingToastEl = this.el.querySelector(".map-ping-toast") as HTMLDivElement;
     this.pickBannerEl = this.el.querySelector(".map-pick-banner") as HTMLDivElement;
     this.picker = this.el.querySelector(".map-color-picker") as HTMLInputElement;
     this.hexInput = this.el.querySelector(".map-color-hex") as HTMLInputElement;
-    this.autoBtn = this.el.querySelector('[data-act="auto"]') as HTMLButtonElement;
     this.pingBtn = this.el.querySelector('[data-act="ping"]') as HTMLButtonElement;
     this.pickSimBtn = this.el.querySelector('[data-act="pick-sim"]') as HTMLButtonElement;
 
@@ -585,9 +579,6 @@ export class MapView {
           if (this.simAllowed) {
             this.setPickSimMode(!this.pickingSim);
           }
-          break;
-        case "auto":
-          this.onColor?.("");
           break;
       }
     });
@@ -664,7 +655,6 @@ export class MapView {
         this.map.resize();
       }
       this.map.triggerRepaint();
-      this.updateZoomBadge();
     });
   }
 
@@ -684,7 +674,6 @@ export class MapView {
       fadeDuration: 150,
     });
     map.touchZoomRotate.disableRotation();
-    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-right");
     map.addControl(new maplibregl.ScaleControl({ unit: "metric" }), "bottom-left");
     map.addControl(
       new maplibregl.AttributionControl({
@@ -692,7 +681,6 @@ export class MapView {
       }),
       "bottom-right"
     );
-    map.on("zoom", () => this.updateZoomBadge());
     map.on("click", (ev) => {
       if (this.pickingSim && this.simAllowed) {
         this.setPickSimMode(false);
@@ -728,7 +716,6 @@ export class MapView {
       });
       this.resizeObs.observe(this.canvasEl);
     }
-    this.updateZoomBadge();
     this.syncMarkers();
     this.maybeFit();
   }
@@ -738,16 +725,6 @@ export class MapView {
     if (w <= 0) return DEFAULT_WORLD_ZOOM;
     // Frame one complete flat Earth horizontally across the canvas
     return Math.max(0.15, Math.min(2.0, Math.log2(w / 512)));
-  }
-
-  private updateZoomBadge() {
-    if (!this.map) return;
-    const z = this.map.getZoom();
-    let tier = "EARTH";
-    if (z >= 13) tier = "SMALL + BIG ROADS";
-    else if (z >= 11.2) tier = "LOCAL + BIG ROADS";
-    else if (z >= 4) tier = "BIG ROADS";
-    this.zoomBadgeEl.textContent = `Z ${z.toFixed(1)} · ${tier}`;
   }
 
   private showStatus(text: string) {
@@ -791,10 +768,9 @@ export class MapView {
     this.map?.setStyle(buildStyle(readTheme()));
   }
 
-  setMyColor(hex: string, custom: boolean) {
+  setMyColor(hex: string, _custom: boolean) {
     this.picker.value = hex;
     if (document.activeElement !== this.hexInput) this.hexInput.value = hex;
-    this.autoBtn.classList.toggle("active", !custom);
     this.applyLiveColor("me", hex);
   }
 
