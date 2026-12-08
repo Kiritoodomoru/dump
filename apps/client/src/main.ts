@@ -49,6 +49,7 @@ class DumpApp {
   private stickToBottom = true;
   private savedScrollTop = 0;
   private lastChannelKey = "";
+  private lastLayoutSig = "";
 
   private systemLogs: SystemLogLine[] = [];
   private commandHistory: string[] = [];
@@ -698,6 +699,103 @@ class DumpApp {
       return;
     }
 
+    const updateBannerHtml = this.buildUpdateBannerHtml();
+    const layoutSig = JSON.stringify([
+      channelKey,
+      this.showMap,
+      this.showProfile,
+      this.showChatDevices,
+      this.showGroupCreate,
+      this.mobileTab,
+      Boolean(this.contextMenu),
+      Boolean(this.lightboxSrc),
+      this.friendModal
+        ? `${this.friendModal.kind}:${
+            this.friendModal.kind === "request"
+              ? this.friendModal.copied
+              : `${this.friendModal.busy}:${this.friendModal.error}`
+          }`
+        : "",
+      Boolean(this.pendingImageDataUrl),
+      Boolean(updateBannerHtml),
+      this.pendingDeleteDeviceId ?? "",
+    ]);
+
+    // When the user is actively typing in any input (e.g. #cmd-input or #friend-code-input),
+    // patch live data in place instead of replacing this.root.innerHTML. Destroying a focused
+    // <input> on Android WebView disconnects the IME InputConnection and closes the keyboard.
+    const activeEl = document.activeElement;
+    const typingInShell =
+      activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement;
+    const existingAnyShell = this.root.querySelector(".shell");
+    if (
+      typingInShell &&
+      existingAnyShell &&
+      this.root.contains(activeEl) &&
+      this.lastLayoutSig === layoutSig
+    ) {
+      const wsPill = this.root.querySelector(".topbar-left .pill:nth-child(3)");
+      if (wsPill) {
+        wsPill.className = `pill ${snap.connected ? "ok" : "err"}`;
+        wsPill.textContent = snap.connected ? "WS: ONLINE" : "WS: RECONNECTING";
+      }
+      const locPill = this.root.querySelector(".topbar-left .pill:nth-child(4)");
+      if (locPill) {
+        locPill.className = `pill ${locPillClass}`;
+        locPill.textContent = `LOC: ${snap.precision.toUpperCase()}${locSourceTag}`;
+      }
+      this.root.querySelector("#btn-gps")?.classList.toggle("active", this.isGpsActive());
+      this.root.querySelector("#btn-sim")?.classList.toggle("active", this.simTimerId !== null);
+
+      const streamEl = this.root.querySelector("#terminal-stream") as HTMLElement | null;
+      if (streamEl) {
+        streamEl.innerHTML = combinedStreamHtml;
+        if (this.stickToBottom) {
+          streamEl.scrollTop = streamEl.scrollHeight;
+        } else {
+          streamEl.scrollTop = this.savedScrollTop;
+        }
+        streamEl.querySelectorAll<HTMLElement>("[data-lightbox-src]").forEach((el) => {
+          el.addEventListener("click", () => {
+            this.lightboxSrc = el.dataset.lightboxSrc ?? null;
+            this.render();
+          });
+        });
+      }
+
+      const peersList = this.root.querySelector(".peers-list");
+      if (peersList && !peersList.contains(activeEl)) {
+        const peersHead = this.root.querySelector(
+          ".workspace > section.pane:first-child .pane-header > span:first-child"
+        );
+        if (peersHead) {
+          peersHead.innerHTML = `<strong>PEERS</strong> (${snap.peers.length})`;
+        }
+        peersList.innerHTML = `
+          ${peerRowsHtml}
+          <div class="sidebar-section-head">
+            <span><strong>GROUPS</strong> (${groups.length})</span>
+            <button id="btn-group-toggle">${this.showGroupCreate ? "CLOSE" : "+ NEW"}</button>
+          </div>
+          ${groupCreateHtml}
+          ${groupRowsHtml}
+        `;
+        this.bindSidebarRows();
+        this.root.querySelector("#btn-group-toggle")?.addEventListener("click", () => {
+          this.showGroupCreate = !this.showGroupCreate;
+          this.render();
+        });
+      }
+
+      const profilePanel = this.root.querySelector(".profile-panel");
+      if (profilePanel && !profilePanel.contains(activeEl)) {
+        profilePanel.innerHTML = profilePanelHtml;
+      }
+
+      return;
+    }
+
+    this.lastLayoutSig = layoutSig;
     this.root.innerHTML = `
       <div class="shell ${this.showMap ? "map-mode" : ""}">
         <header class="topbar">
@@ -879,23 +977,17 @@ class DumpApp {
       ${this.buildFriendModalHtml()}
     `;
 
-    // Restore prompt text & focus (on Android, never re-focus unless the soft keyboard is already open,
-    // otherwise background GPS/WS re-renders force the keyboard to pop up unexpectedly)
+    // Restore prompt text & focus (MainActivity blurs activeElement when Android IME is
+    // dismissed, so hadFocus is only true when the user actually has the input focused).
     const cmdInput = this.root.querySelector("#cmd-input") as HTMLInputElement;
     cmdInput.value = prevValue;
-    const isAndroid =
-      /Android/i.test(navigator.userAgent) || this.snapshot?.session?.platform === "android";
-    const androidKeyboardOpen =
-      typeof window.visualViewport !== "undefined" &&
-      window.visualViewport !== null &&
-      window.visualViewport.height < window.innerHeight * 0.85;
     if (this.friendModal?.kind === "add") {
       const friendInput = this.root.querySelector("#friend-code-input") as HTMLInputElement | null;
       if (friendInput && (!prevFriendInput || friendInputHadFocus)) {
         friendInput.focus();
         friendInput.setSelectionRange(friendInput.value.length, friendInput.value.length);
       }
-    } else if (hadFocus && (!isAndroid || (androidKeyboardOpen && prevValue.length > 0))) {
+    } else if (hadFocus) {
       cmdInput.focus();
     }
 
