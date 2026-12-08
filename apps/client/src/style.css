@@ -209,15 +209,16 @@ button.active {
   border-bottom: 1px solid var(--border);
   background: var(--bg-panel);
   gap: 8px;
-  overflow-x: auto;
+  overflow: hidden;
 }
 
 .topbar-left,
 .topbar-right {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   white-space: nowrap;
+  min-width: 0;
 }
 
 .brand {
@@ -675,14 +676,35 @@ button.active {
   caret-color: var(--accent);
 }
 
-.mobile-tabs {
+.mobile-peers-btn {
   display: none;
-  gap: 6px;
+  padding: 1px 6px;
+  font-size: 12px;
+  line-height: 1.2;
 }
 
 @media (max-width: 900px) {
-  .mobile-tabs {
-    display: flex;
+  .mobile-peers-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .topbar {
+    padding: 0 8px;
+    gap: 6px;
+    overflow: hidden;
+  }
+  .topbar-left,
+  .topbar-right {
+    gap: 5px;
+  }
+  .topbar .pill {
+    font-size: 10px;
+    padding: 1px 5px;
+  }
+  .topbar button {
+    font-size: 11px;
+    padding: 3px 7px;
   }
   .workspace,
   .workspace.info-hidden {

@@ -593,13 +593,6 @@ class DumpApp {
     const profilePanelHtml = this.buildProfilePanelHtml(selectedPeer, selectedGroup);
     const mapPeopleCount = this.showMap ? this.buildMapPeople().length : 0;
     const simAllowed = this.isSimAllowed();
-    const locSourceTag = snap.my_location
-      ? snap.my_location.simulated
-        ? " [SIM]"
-        : " [REAL]"
-      : "";
-    const locPillClass =
-      snap.precision === "ghost" || snap.my_location?.simulated ? "warn" : "ok";
     const mapShareText = snap.my_location
       ? snap.my_location.simulated
         ? "● SHARING [SIMULATED]"
@@ -619,6 +612,24 @@ class DumpApp {
       ? `Message #${selectedGroup.name} or type /command...`
       : "Type /invite, /pair, /group create <name>, /redeem <code>, or /help...";
 
+    const wsText = snap.connected ? "ONLINE" : "OFFLINE";
+    const gpsActive = this.isGpsActive();
+    const simActive = simAllowed && this.simTimerId !== null;
+    const locModeLabel = simAllowed ? (gpsActive ? "SIM" : "GPS") : "GPS";
+    const locModeActive = gpsActive || simActive;
+    const locModeTitle = simAllowed
+      ? gpsActive
+        ? "GPS active — click to switch to SIM mode"
+        : simActive
+        ? "SIM active — click to switch to GPS mode"
+        : "Start real GPS"
+      : gpsActive
+      ? "GPS active — click to stop"
+      : "Start real GPS";
+    const mapBtnLabel = this.showMap ? "CHAT" : `MAP${hasPingAlert ? " ●" : ""}`;
+    const isNarrowViewport = typeof window !== "undefined" && window.innerWidth <= 900;
+    const infoActive = !this.showMap && (isNarrowViewport ? this.mobileTab === "info" : this.showProfile);
+
     // Keep the live WebGL canvas mounted across background state ticks while in map mode
     const existingShell = this.root.querySelector(".shell.map-mode");
     const existingSlot = this.root.querySelector("#map-slot") as HTMLElement | null;
@@ -635,18 +646,17 @@ class DumpApp {
       !this.buildUpdateBannerHtml() &&
       !this.root.querySelector(".update-banner")
     ) {
-      const wsPill = this.root.querySelector(".topbar-left .pill:nth-child(3)");
+      const wsPill = this.root.querySelector("#ws-status-pill");
       if (wsPill) {
         wsPill.className = `pill ${snap.connected ? "ok" : "err"}`;
-        wsPill.textContent = snap.connected ? "WS: ONLINE" : "WS: RECONNECTING";
+        wsPill.textContent = wsText;
       }
-      const locPill = this.root.querySelector(".topbar-left .pill:nth-child(4)");
-      if (locPill) {
-        locPill.className = `pill ${locPillClass}`;
-        locPill.textContent = `LOC: ${snap.precision.toUpperCase()}${locSourceTag}`;
+      const locBtn = this.root.querySelector("#btn-loc-mode") as HTMLButtonElement | null;
+      if (locBtn) {
+        locBtn.textContent = locModeLabel;
+        locBtn.title = locModeTitle;
+        locBtn.classList.toggle("active", locModeActive);
       }
-      this.root.querySelector("#btn-gps")?.classList.toggle("active", this.isGpsActive());
-      this.root.querySelector("#btn-sim")?.classList.toggle("active", this.simTimerId !== null);
 
       const peersHead = this.root.querySelector(".workspace > section.pane:first-child .pane-header strong");
       if (peersHead && peersHead.parentElement) {
@@ -734,18 +744,17 @@ class DumpApp {
       this.root.contains(activeEl) &&
       this.lastLayoutSig === layoutSig
     ) {
-      const wsPill = this.root.querySelector(".topbar-left .pill:nth-child(3)");
+      const wsPill = this.root.querySelector("#ws-status-pill");
       if (wsPill) {
         wsPill.className = `pill ${snap.connected ? "ok" : "err"}`;
-        wsPill.textContent = snap.connected ? "WS: ONLINE" : "WS: RECONNECTING";
+        wsPill.textContent = wsText;
       }
-      const locPill = this.root.querySelector(".topbar-left .pill:nth-child(4)");
-      if (locPill) {
-        locPill.className = `pill ${locPillClass}`;
-        locPill.textContent = `LOC: ${snap.precision.toUpperCase()}${locSourceTag}`;
+      const locBtn = this.root.querySelector("#btn-loc-mode") as HTMLButtonElement | null;
+      if (locBtn) {
+        locBtn.textContent = locModeLabel;
+        locBtn.title = locModeTitle;
+        locBtn.classList.toggle("active", locModeActive);
       }
-      this.root.querySelector("#btn-gps")?.classList.toggle("active", this.isGpsActive());
-      this.root.querySelector("#btn-sim")?.classList.toggle("active", this.simTimerId !== null);
 
       const streamEl = this.root.querySelector("#terminal-stream") as HTMLElement | null;
       if (streamEl) {
@@ -800,23 +809,13 @@ class DumpApp {
       <div class="shell ${this.showMap ? "map-mode" : ""}">
         <header class="topbar">
           <div class="topbar-left">
-            <span class="brand">DUMP</span>
-            <span class="pill" id="btn-own-profile" style="cursor:pointer;" title="View your profile & linked devices">@${escapeHtml(session.callsign)} (${escapeHtml(session.device_label)})</span>
-            <span class="pill ${snap.connected ? "ok" : "err"}">${snap.connected ? "WS: ONLINE" : "WS: RECONNECTING"}</span>
-            <span class="pill ${locPillClass}">LOC: ${snap.precision.toUpperCase()}${locSourceTag}</span>
-            <span class="pill ok">E2EE: X25519</span>
+            <span class="brand" id="btn-own-profile" style="cursor:pointer;" title="View your profile & linked devices">DUMP</span>
+            <span id="ws-status-pill" class="pill ${snap.connected ? "ok" : "err"}">${wsText}</span>
           </div>
           <div class="topbar-right">
-            <div class="mobile-tabs">
-              <button data-mtab="peers" class="${this.mobileTab === "peers" ? "active" : ""}">PEERS</button>
-              <button data-mtab="chat" class="${this.mobileTab === "chat" ? "active" : ""}">CHAT</button>
-              <button data-mtab="info" class="${this.mobileTab === "info" ? "active" : ""}">INFO</button>
-              <button data-mtab="map" class="${this.mobileTab === "map" ? "active" : ""} ${hasPingAlert ? "ping-alert" : ""}">MAP${hasPingAlert ? " ●" : ""}</button>
-            </div>
-            <button id="btn-gps" class="${this.isGpsActive() ? "active" : ""}">GPS</button>
-            ${simAllowed ? `<button id="btn-sim" class="${this.simTimerId !== null ? "active" : ""}">SIM</button>` : ""}
-            <button id="btn-map" class="${this.showMap ? "active" : ""} ${hasPingAlert ? "ping-alert" : ""}">MAP${hasPingAlert ? " ●" : ""}</button>
-            <button id="btn-info" class="${this.showProfile ? "active" : ""}">INFO</button>
+            <button id="btn-loc-mode" class="${locModeActive ? "active" : ""}" title="${escapeHtml(locModeTitle)}">${locModeLabel}</button>
+            <button id="btn-map" class="${this.showMap ? "active" : ""} ${hasPingAlert ? "ping-alert" : ""}">${mapBtnLabel}</button>
+            <button id="btn-info" class="${infoActive ? "active" : ""}">INFO</button>
             <button id="btn-theme">THEME</button>
           </div>
         </header>
@@ -841,7 +840,9 @@ class DumpApp {
 
           <section class="pane ${this.showMap ? "collapsed" : ""}" data-mobile-hidden="${this.mobileTab !== "chat"}">
             <div class="pane-header">
-              <span>
+              <span style="display:flex;align-items:center;gap:6px;min-width:0;">
+                <button type="button" class="mobile-peers-btn" data-mtab="peers" title="Peers & Groups">☰</button>
+                <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                 ${
                   selectedPeer
                     ? `CHANNEL: <strong>@${escapeHtml(selectedPeer.callsign)}</strong> [E2EE ✓]${
@@ -857,6 +858,7 @@ class DumpApp {
                       }`
                     : `CONSOLE: <strong>@${escapeHtml(session.callsign)}</strong>`
                 }
+                </span>
               </span>
               <span style="display:flex;align-items:center;gap:6px;">
                 ${
@@ -2044,10 +2046,14 @@ class DumpApp {
     });
 
     this.root.querySelector("#btn-info")?.addEventListener("click", () => {
+      const isNarrow = window.innerWidth <= 900;
       if (this.showMap) {
         this.showMap = false;
         this.showProfile = true;
         this.mobileTab = "info";
+      } else if (isNarrow) {
+        this.showProfile = true;
+        this.mobileTab = this.mobileTab === "info" ? "chat" : "info";
       } else {
         this.showProfile = !this.showProfile;
       }
@@ -2060,12 +2066,16 @@ class DumpApp {
       this.render();
     });
 
-    this.root.querySelector("#btn-gps")?.addEventListener("click", () => {
-      this.toggleRealGps();
-    });
-
-    this.root.querySelector("#btn-sim")?.addEventListener("click", () => {
-      this.toggleSimLocation();
+    this.root.querySelector("#btn-loc-mode")?.addEventListener("click", () => {
+      if (!this.isSimAllowed()) {
+        this.toggleRealGps();
+        return;
+      }
+      if (this.isGpsActive()) {
+        this.toggleSimLocation();
+      } else {
+        this.toggleRealGps();
+      }
     });
 
     this.root.querySelectorAll<HTMLElement>("[data-mtab]").forEach((el) => {
