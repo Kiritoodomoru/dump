@@ -1333,3 +1333,97 @@ button.ping-alert {
     width: 72px;
   }
 }
+
+/* Friend Request / Add Friend Modal */
+.friend-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: rgba(0, 0, 0, 0.78);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.friend-modal {
+  width: 100%;
+  max-width: 420px;
+  background: var(--bg-panel);
+  border: 1px solid var(--accent);
+  box-shadow: 0 0 28px rgba(0, 0, 0, 0.85);
+  padding: 14px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.friend-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--accent);
+  font-weight: 700;
+  font-size: 13px;
+  letter-spacing: 0.06em;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 8px;
+}
+
+.friend-modal-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--fg-dim);
+}
+
+.friend-modal-desc strong {
+  color: var(--fg);
+}
+
+.friend-code-box {
+  background: var(--bg);
+  border: 1px dashed var(--accent);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-align: center;
+  padding: 12px 10px;
+  user-select: all;
+  word-break: break-all;
+}
+
+.friend-modal-input {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: 14px;
+  letter-spacing: 0.06em;
+  padding: 10px 12px;
+  outline: none;
+}
+
+.friend-modal-input:focus {
+  border-color: var(--accent);
+}
+
+.friend-modal-err {
+  color: var(--err);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.friend-modal-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.friend-modal-actions button {
+  flex: 1;
+  padding: 8px 10px;
+}

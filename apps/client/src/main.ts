@@ -69,6 +69,10 @@ class DumpApp {
   private pendingImageDataUrl: string | null = null;
   private pendingImageLabel = "";
   private lightboxSrc: string | null = null;
+  private friendModal:
+    | { kind: "request"; code: string; copied: boolean }
+    | { kind: "add"; value: string; error: string; busy: boolean }
+    | null = null;
   private contextMenu: {
     kind: "peer" | "group";
     id: string;
@@ -188,9 +192,12 @@ class DumpApp {
       this.render();
     });
     window.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape" && (this.contextMenu || this.lightboxSrc)) {
+      if (ev.key === "Escape" && (this.contextMenu || this.lightboxSrc || this.friendModal)) {
         this.contextMenu = null;
         this.lightboxSrc = null;
+        if (this.friendModal && !(this.friendModal.kind === "add" && this.friendModal.busy)) {
+          this.friendModal = null;
+        }
         this.render();
       }
     });
@@ -449,6 +456,12 @@ class DumpApp {
     const prevValue = prevInput?.value ?? "";
     const hadFocus = document.activeElement === prevInput;
 
+    const prevFriendInput = this.root.querySelector("#friend-code-input") as HTMLInputElement | null;
+    const friendInputHadFocus = document.activeElement === prevFriendInput;
+    if (this.friendModal?.kind === "add" && prevFriendInput) {
+      this.friendModal.value = prevFriendInput.value;
+    }
+
     // Preserve chat scroll position when user is reading older messages
     const channelKey = this.selectedChannel
       ? `${this.selectedChannel.kind}:${this.selectedChannel.id}`
@@ -616,6 +629,7 @@ class DumpApp {
       this.mapView.el.parentElement === existingSlot &&
       !this.contextMenu &&
       !this.lightboxSrc &&
+      !this.friendModal &&
       !this.showGroupCreate &&
       !this.buildUpdateBannerHtml() &&
       !this.root.querySelector(".update-banner")
@@ -819,6 +833,8 @@ class DumpApp {
 
         <footer class="footer">
           <div class="quickbar">
+            <button data-qcmd="/friend request">/friend request</button>
+            <button data-qcmd="/add friend">/add friend</button>
             <button data-qcmd="/invite">/invite</button>
             <button data-qcmd="/pair">/pair</button>
             <button data-qcmd="/link">/link</button>
@@ -860,6 +876,7 @@ class DumpApp {
       </div>
       ${this.buildContextMenuHtml()}
       ${this.buildLightboxHtml()}
+      ${this.buildFriendModalHtml()}
     `;
 
     // Restore prompt text & focus (on Android, never re-focus unless the soft keyboard is already open,
@@ -872,7 +889,13 @@ class DumpApp {
       typeof window.visualViewport !== "undefined" &&
       window.visualViewport !== null &&
       window.visualViewport.height < window.innerHeight * 0.85;
-    if (hadFocus && (!isAndroid || (androidKeyboardOpen && prevValue.length > 0))) {
+    if (this.friendModal?.kind === "add") {
+      const friendInput = this.root.querySelector("#friend-code-input") as HTMLInputElement | null;
+      if (friendInput && (!prevFriendInput || friendInputHadFocus)) {
+        friendInput.focus();
+        friendInput.setSelectionRange(friendInput.value.length, friendInput.value.length);
+      }
+    } else if (hadFocus && (!isAndroid || (androidKeyboardOpen && prevValue.length > 0))) {
       cmdInput.focus();
     }
 
@@ -1678,6 +1701,80 @@ class DumpApp {
       this.render();
     });
 
+    this.root.querySelector("#friend-modal-backdrop")?.addEventListener("click", (ev) => {
+      if (ev.target !== ev.currentTarget) return;
+      if (this.friendModal?.kind === "add" && this.friendModal.busy) return;
+      this.friendModal = null;
+      this.render();
+    });
+
+    this.root.querySelector("#btn-friend-close")?.addEventListener("click", () => {
+      if (this.friendModal?.kind === "add" && this.friendModal.busy) return;
+      this.friendModal = null;
+      this.render();
+    });
+
+    this.root.querySelector("#btn-friend-copy")?.addEventListener("click", async () => {
+      if (this.friendModal?.kind !== "request") return;
+      const code = this.friendModal.code;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(code);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = code;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+        }
+        this.friendModal.copied = true;
+        this.pushLog("ok", `Copied friend request code ${code} to clipboard.`);
+        this.render();
+      } catch {
+        this.pushLog("warn", `Copy failed — select and copy manually: ${code}`);
+        this.render();
+      }
+    });
+
+    this.root.querySelector("#friend-add-form")?.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      if (this.friendModal?.kind !== "add" || this.friendModal.busy) return;
+      const input = this.root.querySelector("#friend-code-input") as HTMLInputElement | null;
+      const code = (input?.value ?? this.friendModal.value).trim();
+      if (!code) {
+        this.friendModal.error = "Please enter a friend request redeem code.";
+        this.render();
+        return;
+      }
+      this.friendModal.value = code;
+      this.friendModal.error = "";
+      this.friendModal.busy = true;
+      this.render();
+      try {
+        const peer = await dumpApi.redeemPairCode(code);
+        this.friendModal = null;
+        this.selectedChannel = { kind: "peer", id: peer.user_id };
+        this.showMap = false;
+        this.mobileTab = "chat";
+        this.pushLog("ok", `Added @${peer.callsign} as a friend (${peer.devices.length} device(s))! E2EE chat ready.`);
+        this.render();
+        const isAndroid =
+          /Android/i.test(navigator.userAgent) || this.snapshot?.session?.platform === "android";
+        if (!isAndroid) {
+          (this.root.querySelector("#cmd-input") as HTMLInputElement | null)?.focus();
+        }
+      } catch (err) {
+        if (this.friendModal?.kind === "add") {
+          this.friendModal.busy = false;
+          this.friendModal.error = String(err);
+        }
+        this.render();
+      }
+    });
+
     const imgFileInput = this.root.querySelector("#img-file-input") as HTMLInputElement | null;
     this.root.querySelector("#btn-attach-img")?.addEventListener("click", () => {
       imgFileInput?.click();
@@ -1968,6 +2065,8 @@ class DumpApp {
             "info",
             [
               "COMMANDS:",
+              "  /friend request         Generate a friend redeem code to copy & share outside Dump",
+              "  /add friend             Open popup to enter a friend's redeem code & start chatting",
               "  /invite                 Mint single-use INV code (new account + auto-pair with you)",
               "  /pair                   Mint single-use PAIR code (connect with existing user)",
               "  /link                   Mint single-use LINK code (add another device to YOUR account)",
@@ -1995,6 +2094,41 @@ class DumpApp {
               "  /logout                 Sign out this device",
             ].join("\n")
           );
+          break;
+        }
+        case "friend": {
+          const sub = (args[0] ?? "").toLowerCase();
+          if (sub === "request") {
+            const res = await dumpApi.createRedeemCode("PAIR");
+            this.friendModal = { kind: "request", code: res.code, copied: false };
+            this.pushLog(
+              "code",
+              `FRIEND REQUEST CODE (single-use, 15m — copy & share outside Dump):\n${res.code}`
+            );
+          } else {
+            this.pushLog("warn", "Usage: /friend request");
+          }
+          break;
+        }
+        case "add": {
+          const sub = (args[0] ?? "").toLowerCase();
+          if (sub === "friend") {
+            const directCode = (args[1] ?? "").trim();
+            if (directCode) {
+              const peer = await dumpApi.redeemPairCode(directCode);
+              this.selectedChannel = { kind: "peer", id: peer.user_id };
+              this.showMap = false;
+              this.mobileTab = "chat";
+              this.pushLog(
+                "ok",
+                `Added @${peer.callsign} as a friend (${peer.devices.length} device(s))! E2EE chat ready.`
+              );
+            } else {
+              this.friendModal = { kind: "add", value: "", error: "", busy: false };
+            }
+          } else {
+            this.pushLog("warn", "Usage: /add friend");
+          }
           break;
         }
         case "invite": {
@@ -2756,6 +2890,68 @@ class DumpApp {
       <div class="lightbox" id="lightbox-overlay">
         <button type="button" class="lightbox-close">CLOSE [ESC]</button>
         <img src="${this.lightboxSrc}" alt="full view" />
+      </div>
+    `;
+  }
+
+  private buildFriendModalHtml(): string {
+    if (!this.friendModal) return "";
+    if (this.friendModal.kind === "request") {
+      return `
+        <div class="friend-modal-backdrop" id="friend-modal-backdrop">
+          <div class="friend-modal" role="dialog" aria-modal="true" aria-label="Friend Request Code">
+            <div class="friend-modal-head">
+              <span>FRIEND REQUEST CODE</span>
+              <button type="button" id="btn-friend-close">[×]</button>
+            </div>
+            <p class="friend-modal-desc">
+              Copy and send this single-use code to your friend outside Dump (expires in 15m). Your friend can run <strong>/add friend</strong> to connect.
+            </p>
+            <div class="friend-code-box" id="friend-code-display">${escapeHtml(this.friendModal.code)}</div>
+            <div class="friend-modal-actions">
+              <button type="button" id="btn-friend-copy" class="active">${
+                this.friendModal.copied ? "COPIED ✓" : "COPY CODE"
+              }</button>
+              <button type="button" id="btn-friend-close-foot" onclick="document.getElementById('btn-friend-close')?.click()">DONE</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+    return `
+      <div class="friend-modal-backdrop" id="friend-modal-backdrop">
+        <form class="friend-modal" id="friend-add-form" role="dialog" aria-modal="true" aria-label="Add Friend">
+          <div class="friend-modal-head">
+            <span>ADD FRIEND</span>
+            <button type="button" id="btn-friend-close" ${this.friendModal.busy ? "disabled" : ""}>[×]</button>
+          </div>
+          <p class="friend-modal-desc">
+            Paste the redeem code your friend generated with <strong>/friend request</strong> to add them and start chatting.
+          </p>
+          <input
+            id="friend-code-input"
+            class="friend-modal-input"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="PAIR-XXXX-XXXX-XXXX"
+            value="${escapeHtml(this.friendModal.value)}"
+            ${this.friendModal.busy ? "disabled" : ""}
+          />
+          ${
+            this.friendModal.error
+              ? `<div class="friend-modal-err">${escapeHtml(this.friendModal.error)}</div>`
+              : ""
+          }
+          <div class="friend-modal-actions">
+            <button type="submit" class="active" ${this.friendModal.busy ? "disabled" : ""}>${
+              this.friendModal.busy ? "ADDING..." : "ADD FRIEND"
+            }</button>
+            <button type="button" onclick="document.getElementById('btn-friend-close')?.click()" ${
+              this.friendModal.busy ? "disabled" : ""
+            }>CANCEL</button>
+          </div>
+        </form>
       </div>
     `;
   }
