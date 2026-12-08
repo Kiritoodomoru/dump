@@ -591,15 +591,7 @@ class DumpApp {
     }
 
     const profilePanelHtml = this.buildProfilePanelHtml(selectedPeer, selectedGroup);
-    const mapPeopleCount = this.showMap ? this.buildMapPeople().length : 0;
     const simAllowed = this.isSimAllowed();
-    const mapShareText = snap.my_location
-      ? snap.my_location.simulated
-        ? "● SHARING [SIMULATED]"
-        : "● SHARING [REAL GPS]"
-      : simAllowed
-      ? "○ NO FIX — START GPS OR PICK SIM"
-      : "○ NO FIX — START GPS";
     const hasPingAlert = !this.showMap && Date.now() < this.mapPingAlertUntil;
     const promptPath = selectedPeer
       ? `~/chat/${selectedPeer.callsign}`
@@ -677,15 +669,6 @@ class DumpApp {
           this.showGroupCreate = !this.showGroupCreate;
           this.render();
         });
-      }
-
-      const mapHeadLeft = this.root.querySelector(".map-pane .pane-header > span:first-child");
-      if (mapHeadLeft) {
-        mapHeadLeft.innerHTML = `<strong>LIVE MAP</strong> (${mapPeopleCount} ON MAP)`;
-      }
-      const mapShareLabel = this.root.querySelector("#map-share-status");
-      if (mapShareLabel) {
-        mapShareLabel.textContent = mapShareText;
       }
 
       const peersPane = this.root.querySelector(".workspace > section.pane:first-child");
@@ -918,13 +901,6 @@ class DumpApp {
           ${
             this.showMap
               ? `<section class="pane map-pane" data-mobile-hidden="${this.mobileTab !== "map"}">
-              <div class="pane-header">
-                <span><strong>LIVE MAP</strong> (${mapPeopleCount} ON MAP)</span>
-                <span style="display:flex;align-items:center;gap:8px;">
-                  <span id="map-share-status">${mapShareText}</span>
-                  <button type="button" id="btn-map-close" title="Close map and restore chat + profile">← CHAT</button>
-                </span>
-              </div>
               <div class="map-slot" id="map-slot"></div>
             </section>`
               : ""
@@ -2037,12 +2013,6 @@ class DumpApp {
 
     this.root.querySelector("#btn-map")?.addEventListener("click", () => {
       this.toggleMap();
-    });
-
-    this.root.querySelector("#btn-map-close")?.addEventListener("click", () => {
-      this.showMap = false;
-      this.mobileTab = "chat";
-      this.render();
     });
 
     this.root.querySelector("#btn-info")?.addEventListener("click", () => {
