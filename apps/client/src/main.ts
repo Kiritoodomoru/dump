@@ -3526,7 +3526,7 @@ class DumpApp {
               <div class="user-credits-grid">
                 <div class="profile-row">
                   <span class="profile-label">APPLICATION</span>
-                  <span class="profile-val"><strong>DUMP</strong> // Terminal Relay</span>
+                  <span class="profile-val"><strong>dump</strong></span>
                 </div>
                 <div class="profile-row">
                   <span class="profile-label">VERSION</span>
