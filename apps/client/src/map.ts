@@ -2,6 +2,12 @@ import maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import workerUrl from "maplibre-gl/dist/maplibre-gl-csp-worker.js?url";
 import { EdgeZoomController } from "./edgeZoom";
+import {
+  avatarInitials,
+  clusterPeople,
+  contrastInkForHex,
+  type MarkerCluster,
+} from "./cluster";
 
 // Use a static same-origin worker asset instead of a blob: worker (required for Tauri WKWebView).
 maplibregl.setWorkerUrl(workerUrl);
@@ -528,9 +534,18 @@ interface Pin {
   label: HTMLElement;
 }
 
+interface ClusterMarkerEntry {
+  marker: maplibregl.Marker;
+  el: HTMLElement;
+  cluster: MarkerCluster;
+  sig: string;
+}
+
 const WORLD_CENTER: [number, number] = [12, 20];
 const DEFAULT_WORLD_ZOOM = 1.2;
 const PIN_LABEL_MIN_ZOOM = 11;
+const CLUSTER_RADIUS_PX = 56;
+const MAP_MAX_ZOOM = 19;
 
 export class MapView {
   readonly el: HTMLDivElement;
@@ -542,6 +557,7 @@ export class MapView {
   private canvasEl: HTMLDivElement;
   private statusEl: HTMLDivElement;
   private pinCardEl: HTMLDivElement;
+  private clusterSheetEl: HTMLDivElement;
   private pingToastEl: HTMLDivElement;
   private pickBannerEl: HTMLDivElement;
   private picker: HTMLInputElement;
@@ -554,6 +570,7 @@ export class MapView {
   private edgeZoomEnabled = false;
   private resizeObs: ResizeObserver | null = null;
   private markers = new Map<string, Pin>();
+  private clusterMarkers = new Map<string, ClusterMarkerEntry>();
   private homeMarkers = new Map<string, Pin>();
   private activePings = new Map<
     string,
@@ -562,6 +579,8 @@ export class MapView {
   private people: MapPerson[] = [];
   private focusedKey: string | null = null;
   private focusedHomeUserId: string | null = null;
+  private openClusterKeys: string[] | null = null;
+  private clusterRafId: number | null = null;
   private lockedZoom: number | null = null;
   private lastFollowedPos: { key: string; lat: number; lon: number } | null = null;
   private programmaticMove = false;
@@ -599,6 +618,7 @@ export class MapView {
       </div>
       <div class="map-pick-banner hidden">◎ SIM PICK MODE — CLICK ANYWHERE ON THE MAP TO SET YOUR SIMULATED POSITION (ESC TO CANCEL)</div>
       <div class="map-pin-card hidden"></div>
+      <div class="map-cluster-sheet hidden"></div>
       <div class="map-ping-toast hidden"></div>
       <div class="map-status hidden"></div>
     `;
@@ -606,6 +626,7 @@ export class MapView {
     this.canvasEl = this.el.querySelector(".map-canvas") as HTMLDivElement;
     this.statusEl = this.el.querySelector(".map-status") as HTMLDivElement;
     this.pinCardEl = this.el.querySelector(".map-pin-card") as HTMLDivElement;
+    this.clusterSheetEl = this.el.querySelector(".map-cluster-sheet") as HTMLDivElement;
     this.pingToastEl = this.el.querySelector(".map-ping-toast") as HTMLDivElement;
     this.pickBannerEl = this.el.querySelector(".map-pick-banner") as HTMLDivElement;
     this.picker = this.el.querySelector(".map-color-picker") as HTMLInputElement;
@@ -614,8 +635,9 @@ export class MapView {
     this.pickSimBtn = this.el.querySelector('[data-act="pick-sim"]') as HTMLButtonElement;
 
     window.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape" && this.pickingSim) {
-        this.setPickSimMode(false);
+      if (ev.key === "Escape") {
+        if (this.pickingSim) this.setPickSimMode(false);
+        if (this.openClusterKeys) this.closeClusterSheet();
       }
     });
 
@@ -677,6 +699,27 @@ export class MapView {
       const chatBtn = (ev.target as HTMLElement).closest("[data-card-chat]") as HTMLElement | null;
       if (chatBtn?.dataset.cardChat) {
         this.onOpenChat?.(chatBtn.dataset.cardChat);
+      }
+    });
+
+    this.clusterSheetEl.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const target = ev.target as HTMLElement;
+      if (target.closest("[data-cluster-close]")) {
+        this.closeClusterSheet();
+        return;
+      }
+      const chatBtn = target.closest("[data-cluster-chat]") as HTMLElement | null;
+      if (chatBtn?.dataset.clusterChat) {
+        this.closeClusterSheet();
+        this.onOpenChat?.(chatBtn.dataset.clusterChat);
+        return;
+      }
+      const row = target.closest("[data-cluster-person]") as HTMLElement | null;
+      if (row?.dataset.clusterPerson) {
+        const key = row.dataset.clusterPerson;
+        this.closeClusterSheet();
+        this.focusPerson(key);
       }
     });
 
@@ -757,6 +800,7 @@ export class MapView {
         this.userMovedMap = true;
         this.programmaticMove = false;
         if (this.focusedKey || this.focusedHomeUserId) this.unlockFocus();
+        if (this.openClusterKeys) this.closeClusterSheet();
       }
     });
     map.on("zoom", (ev) => {
@@ -764,6 +808,7 @@ export class MapView {
       const zoomedOut = z < this.lastZoom - 0.001;
       this.lastZoom = z;
       this.syncLabelVisibility();
+      this.scheduleClusterSync();
       if (ev.originalEvent && this.programmaticMove) {
         this.programmaticMove = false;
       }
@@ -778,8 +823,12 @@ export class MapView {
         this.unlockFocus();
       }
     });
+    map.on("move", () => {
+      this.scheduleClusterSync();
+    });
     map.on("moveend", () => {
       this.syncLabelVisibility();
+      this.syncMarkers();
       if (this.programmaticMove) {
         this.programmaticMove = false;
         if (this.focusedKey) {
@@ -794,6 +843,7 @@ export class MapView {
         this.onPickSim?.(ev.lngLat.lat, ev.lngLat.lng);
         return;
       }
+      this.closeClusterSheet();
       this.unlockFocus();
     });
     map.on("error", (ev) => {
@@ -827,6 +877,7 @@ export class MapView {
         if (!this.map) return;
         this.syncMarkers();
         this.refreshPinCard();
+        this.refreshClusterSheet();
       }, 10_000);
     }
     this.syncHomes();
@@ -889,8 +940,19 @@ export class MapView {
   }
 
   private applyLiveColor(key: string, hex: string) {
+    const ink = contrastInkForHex(hex);
     const pin = this.markers.get(key);
-    if (pin) pin.el.style.setProperty("--c", hex);
+    if (pin) {
+      pin.el.style.setProperty("--c", hex);
+      pin.el.style.setProperty("--ink", ink);
+    }
+    for (const entry of this.clusterMarkers.values()) {
+      const av = entry.el.querySelector(`[data-avatar-key="${CSS.escape(key)}"]`) as HTMLElement | null;
+      if (av) {
+        av.style.setProperty("--c", hex);
+        av.style.setProperty("--ink", ink);
+      }
+    }
     const ping = this.activePings.get(key);
     if (ping) ping.el.style.setProperty("--c", hex);
     if (key === "me") {
@@ -919,6 +981,7 @@ export class MapView {
     this.syncActivePings(myPingActive);
     this.followFocusedPerson();
     this.refreshPinCard();
+    this.refreshClusterSheet();
     this.maybeFit();
   }
 
@@ -1027,56 +1090,230 @@ export class MapView {
     }
   }
 
+  private scheduleClusterSync() {
+    if (this.clusterRafId !== null) return;
+    this.clusterRafId = requestAnimationFrame(() => {
+      this.clusterRafId = null;
+      this.syncMarkers();
+    });
+  }
+
   private syncMarkers() {
     const map = this.map;
     if (!map) return;
     const now = Date.now();
-    const seen = new Set<string>();
+    const zoom = map.getZoom();
+    const clusters = clusterPeople(this.people, zoom, CLUSTER_RADIUS_PX);
 
-    for (const p of this.people) {
-      if (!Number.isFinite(p.lat) || !Number.isFinite(p.lon)) continue;
-      seen.add(p.key);
-      let pin = this.markers.get(p.key);
-      if (!pin) {
-        const el = document.createElement("div");
-        el.className = "map-pin";
-        el.innerHTML = '<div class="map-pin-dot"></div><div class="map-pin-label"></div>';
-        const label = el.querySelector(".map-pin-label") as HTMLElement;
-        const marker = new maplibregl.Marker({ element: el, anchor: "center" })
-          .setLngLat([p.lon, p.lat])
-          .addTo(map);
-        const key = p.key;
-        el.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          this.focusPerson(key);
-        });
-        pin = { marker, el, label };
-        this.markers.set(p.key, pin);
+    const seenPins = new Set<string>();
+    const seenClusters = new Set<string>();
+
+    for (const c of clusters) {
+      if (c.members.length === 1) {
+        const p = c.members[0];
+        seenPins.add(p.key);
+        let pin = this.markers.get(p.key);
+        if (!pin) {
+          const el = document.createElement("div");
+          el.className = "map-pin";
+          el.innerHTML = '<div class="map-pin-dot"><span class="map-pin-initials"></span></div><div class="map-pin-label"></div>';
+          const label = el.querySelector(".map-pin-label") as HTMLElement;
+          const marker = new maplibregl.Marker({ element: el, anchor: "center" })
+            .setLngLat([p.lon, p.lat])
+            .addTo(map);
+          const key = p.key;
+          el.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            this.closeClusterSheet();
+            this.focusPerson(key);
+          });
+          pin = { marker, el, label };
+          this.markers.set(p.key, pin);
+        }
+        const ageSec = Math.max(0, Math.floor((now - p.ts) / 1000));
+        const isStale = !p.isMe && ageSec >= 60;
+        const atHome = Boolean(p.home && approxDistanceM(p.lat, p.lon, p.home.lat, p.home.lon) <= 120);
+        const baseLabel = `${p.simulated ? `${p.label} [SIM]` : p.label}${atHome ? " ⌂" : ""}`;
+        const initialsEl = pin.el.querySelector(".map-pin-initials") as HTMLElement | null;
+        if (initialsEl) initialsEl.textContent = avatarInitials(p.callsign);
+        pin.marker.setLngLat([p.lon, p.lat]);
+        pin.el.style.setProperty("--c", p.color);
+        pin.el.style.setProperty("--ink", contrastInkForHex(p.color));
+        pin.label.textContent = isStale ? `${baseLabel} · ${formatStaleDuration(ageSec)}` : baseLabel;
+        pin.el.title = isStale
+          ? `${p.title} · Last position (not updated for ${formatStaleDuration(ageSec)})`
+          : atHome
+          ? `${p.title} · At Home`
+          : p.title;
+        pin.el.classList.toggle("me", p.isMe);
+        pin.el.classList.toggle("sim", p.simulated);
+        pin.el.classList.toggle("stale", isStale);
+        pin.el.classList.toggle("focused", this.focusedKey === p.key);
+      } else {
+        seenClusters.add(c.id);
+        const preview = selectClusterPreviewAvatars(c.members, 3);
+        const sig = `${c.members.length}|${preview
+          .map((m) => `${m.key}:${m.color}:${m.callsign}`)
+          .join(",")}`;
+        let entry = this.clusterMarkers.get(c.id);
+        if (!entry) {
+          const el = document.createElement("div");
+          el.className = "map-cluster";
+          const marker = new maplibregl.Marker({ element: el, anchor: "center" })
+            .setLngLat([c.lon, c.lat])
+            .addTo(map);
+          const clusterId = c.id;
+          el.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const current = this.clusterMarkers.get(clusterId)?.cluster;
+            if (current) this.handleClusterClick(current);
+          });
+          entry = { marker, el, cluster: c, sig: "" };
+          this.clusterMarkers.set(c.id, entry);
+        }
+        entry.cluster = c;
+        entry.marker.setLngLat([c.lon, c.lat]);
+        if (entry.sig !== sig) {
+          entry.sig = sig;
+          const avatarsHtml = preview
+            .map((m, idx) => {
+              const ink = contrastInkForHex(m.color);
+              const init = escapeMapHtml(avatarInitials(m.callsign));
+              return `<span class="map-cluster-avatar" data-avatar-key="${escapeMapHtml(m.key)}" style="--c:${m.color};--ink:${ink};z-index:${3 - idx}">${init}</span>`;
+            })
+            .join("");
+          entry.el.innerHTML = `
+            <div class="map-cluster-pill">
+              <div class="map-cluster-avatars">${avatarsHtml}</div>
+              <span class="map-cluster-badge">${c.members.length}</span>
+            </div>
+          `;
+        }
+        const names = c.members.map((m) => m.label).join(", ");
+        entry.el.title = `${c.members.length} users here: ${names}`;
+        entry.el.classList.toggle("has-me", c.members.some((m) => m.isMe));
       }
-      const ageSec = Math.max(0, Math.floor((now - p.ts) / 1000));
-      const isStale = !p.isMe && ageSec >= 60;
-      const atHome = Boolean(p.home && approxDistanceM(p.lat, p.lon, p.home.lat, p.home.lon) <= 120);
-      const baseLabel = `${p.simulated ? `${p.label} [SIM]` : p.label}${atHome ? " ⌂" : ""}`;
-      pin.marker.setLngLat([p.lon, p.lat]);
-      pin.el.style.setProperty("--c", p.color);
-      pin.label.textContent = isStale ? `${baseLabel} · ${formatStaleDuration(ageSec)}` : baseLabel;
-      pin.el.title = isStale
-        ? `${p.title} · Last position (not updated for ${formatStaleDuration(ageSec)})`
-        : atHome
-        ? `${p.title} · At Home`
-        : p.title;
-      pin.el.classList.toggle("me", p.isMe);
-      pin.el.classList.toggle("sim", p.simulated);
-      pin.el.classList.toggle("stale", isStale);
-      pin.el.classList.toggle("focused", this.focusedKey === p.key);
     }
 
     for (const [key, pin] of this.markers) {
-      if (!seen.has(key)) {
+      if (!seenPins.has(key)) {
         pin.marker.remove();
         this.markers.delete(key);
       }
     }
+
+    for (const [id, entry] of this.clusterMarkers) {
+      if (!seenClusters.has(id)) {
+        entry.marker.remove();
+        this.clusterMarkers.delete(id);
+      }
+    }
+  }
+
+  private handleClusterClick(cluster: MarkerCluster) {
+    const map = this.map;
+    if (!map) return;
+
+    this.unlockFocus();
+    const [minLon, minLat, maxLon, maxLat] = cluster.bounds;
+    const maxSpanM = approxDistanceM(minLat, minLon, maxLat, maxLon);
+    const curZoom = map.getZoom();
+
+    // Already at max zoom OR co-located inside the same building while zoomed in close:
+    // open the cluster list sheet instead of trying to zoom further.
+    if (curZoom >= MAP_MAX_ZOOM - 0.5 || (maxSpanM <= 15 && curZoom >= 17.5)) {
+      this.openClusterSheet(cluster.members);
+      return;
+    }
+
+    this.closeClusterSheet();
+    this.programmaticMove = true;
+
+    if (maxSpanM <= 15) {
+      map.flyTo({
+        center: [cluster.lon, cluster.lat],
+        zoom: Math.min(MAP_MAX_ZOOM, Math.max(curZoom + 3, 18.5)),
+        speed: 1.5,
+        curve: 1.4,
+        essential: true,
+      });
+      return;
+    }
+
+    const b = new maplibregl.LngLatBounds([minLon, minLat], [maxLon, maxLat]);
+    map.fitBounds(b, {
+      padding: 96,
+      maxZoom: MAP_MAX_ZOOM,
+      duration: 700,
+    });
+  }
+
+  private openClusterSheet(members: MapPerson[]) {
+    this.openClusterKeys = members.map((m) => m.key);
+    this.refreshClusterSheet();
+  }
+
+  private closeClusterSheet() {
+    this.openClusterKeys = null;
+    this.clusterSheetEl.classList.add("hidden");
+  }
+
+  private refreshClusterSheet() {
+    if (!this.openClusterKeys || this.openClusterKeys.length === 0) {
+      this.clusterSheetEl.classList.add("hidden");
+      return;
+    }
+    const members = this.openClusterKeys
+      .map((k) => this.people.find((p) => p.key === k))
+      .filter((p): p is MapPerson => Boolean(p));
+    if (members.length === 0) {
+      this.closeClusterSheet();
+      return;
+    }
+    const now = Date.now();
+    const rowsHtml = members
+      .map((p) => {
+        const ink = contrastInkForHex(p.color);
+        const init = escapeMapHtml(avatarInitials(p.callsign));
+        const ageSec = Math.max(0, Math.floor((now - p.ts) / 1000));
+        const ageTxt = ageSec < 60 ? `${ageSec}s ago` : `${formatStaleDuration(ageSec)} ago`;
+        const isStale = !p.isMe && ageSec >= 60;
+        const atHome = Boolean(p.home && approxDistanceM(p.lat, p.lon, p.home.lat, p.home.lon) <= 120);
+        const tags = [
+          p.simulated ? "SIM" : "REAL GPS",
+          atHome ? "⌂ AT HOME" : null,
+          isStale ? `LAST SEEN ${ageTxt.toUpperCase()}` : ageTxt,
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        return `
+          <div class="map-cluster-row" data-cluster-person="${escapeMapHtml(p.key)}">
+            <span class="map-cluster-row-avatar" style="--c:${p.color};--ink:${ink}">${init}</span>
+            <div class="map-cluster-row-info">
+              <div class="map-cluster-row-name">
+                <strong style="color:${p.color}">@${escapeMapHtml(p.callsign)}</strong>
+                <span class="map-cluster-row-dev">(${escapeMapHtml(p.deviceLabel)})${p.isMe ? " · YOU" : ""}</span>
+              </div>
+              <div class="map-cluster-row-meta">${escapeMapHtml(tags)}</div>
+            </div>
+            ${
+              !p.isMe
+                ? `<button type="button" class="map-btn primary map-cluster-row-chat" data-cluster-chat="${escapeMapHtml(p.userId)}">CHAT</button>`
+                : ""
+            }
+          </div>
+        `;
+      })
+      .join("");
+
+    this.clusterSheetEl.innerHTML = `
+      <div class="map-cluster-sheet-head">
+        <span><strong>${members.length} USERS HERE</strong></span>
+        <button type="button" data-cluster-close="1" class="map-card-x">×</button>
+      </div>
+      <div class="map-cluster-sheet-list">${rowsHtml}</div>
+    `;
+    this.clusterSheetEl.classList.remove("hidden");
   }
 
   private syncLabelVisibility() {
@@ -1348,6 +1585,25 @@ export class MapView {
       }, 9000);
     }
   }
+}
+
+function selectClusterPreviewAvatars(members: MapPerson[], maxCount: number): MapPerson[] {
+  const chosen: MapPerson[] = [];
+  const seenUsers = new Set<string>();
+  for (const m of members) {
+    if (!seenUsers.has(m.userId)) {
+      seenUsers.add(m.userId);
+      chosen.push(m);
+      if (chosen.length >= maxCount) return chosen;
+    }
+  }
+  for (const m of members) {
+    if (!chosen.includes(m)) {
+      chosen.push(m);
+      if (chosen.length >= maxCount) break;
+    }
+  }
+  return chosen;
 }
 
 function approxDistanceM(lat1: number, lon1: number, lat2: number, lon2: number): number {

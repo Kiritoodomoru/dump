@@ -60,7 +60,7 @@ type GestureState = "idle" | "pending" | "active";
 type HapticKind = "engage" | "tick" | "limit";
 
 const INTERACTIVE_SELECTOR =
-  ".map-toolbar, .map-pin-card, .map-ping-toast, .map-pick-banner, .maplibregl-ctrl-group, .maplibregl-ctrl-attrib, button, input";
+  ".map-toolbar, .map-pin-card, .map-cluster, .map-cluster-sheet, .map-ping-toast, .map-pick-banner, .maplibregl-ctrl-group, .maplibregl-ctrl-attrib, button, input";
 
 function triggerHaptic(kind: HapticKind) {
   try {

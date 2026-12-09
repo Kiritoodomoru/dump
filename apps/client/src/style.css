@@ -1340,27 +1340,41 @@ button.ping-alert {
   position: absolute;
   top: 0;
   left: 0;
-  width: 16px;
-  height: 16px;
+  width: 32px;
+  height: 32px;
   cursor: pointer;
+  z-index: 2;
 }
 
 .map-pin-dot {
-  width: 16px;
-  height: 16px;
+  width: 32px;
+  height: 32px;
   border-radius: 50%;
   background: var(--c);
-  border: 2px solid var(--bg);
-  box-shadow: 0 0 0 1px var(--c), 0 0 12px var(--c);
+  color: var(--ink, #050806);
+  border: 3px solid #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.72), 0 0 10px color-mix(in srgb, var(--c) 45%, transparent);
+}
+
+.map-pin-initials {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  user-select: none;
+  pointer-events: none;
 }
 
 .map-pin.me .map-pin-dot {
-  box-shadow: 0 0 0 2px var(--c), 0 0 18px var(--c);
+  box-shadow: 0 3px 14px rgba(0, 0, 0, 0.78), 0 0 16px var(--c);
 }
 
 .map-pin.sim .map-pin-dot {
   outline: 2px dashed var(--warn);
-  outline-offset: 3px;
+  outline-offset: 2px;
 }
 
 .map-pin.sim .map-pin-label {
@@ -1368,7 +1382,7 @@ button.ping-alert {
 }
 
 .map-pin.stale {
-  opacity: 0.82;
+  opacity: 0.86;
 }
 
 .map-pin.stale .map-pin-label {
@@ -1377,7 +1391,7 @@ button.ping-alert {
 
 .map-pin-label {
   position: absolute;
-  top: 20px;
+  top: 37px;
   left: 50%;
   transform: translateX(-50%);
   padding: 1px 6px;
@@ -1399,6 +1413,190 @@ button.ping-alert {
 .map-view.labels-hidden .map-home:not(.focused) .map-home-label {
   opacity: 0;
   visibility: hidden;
+}
+
+/* Grouped avatar cluster pill (Zenly / Bump style) */
+.map-cluster {
+  position: absolute;
+  top: 0;
+  left: 0;
+  cursor: pointer;
+  z-index: 3;
+}
+
+.map-cluster-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px 4px;
+  border-radius: 999px;
+  background: rgba(10, 14, 12, 0.94);
+  border: 3px solid #ffffff;
+  box-shadow: 0 5px 16px rgba(0, 0, 0, 0.74), 0 1px 4px rgba(0, 0, 0, 0.5);
+  transition: transform 0.14s ease;
+}
+
+.map-cluster:active .map-cluster-pill {
+  transform: scale(0.95);
+}
+
+.map-cluster-avatars {
+  display: inline-flex;
+  align-items: center;
+}
+
+.map-cluster-avatar {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--c);
+  color: var(--ink, #050806);
+  border: 2px solid #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  user-select: none;
+  pointer-events: none;
+}
+
+.map-cluster-avatar + .map-cluster-avatar {
+  margin-left: -8px;
+}
+
+.map-cluster-badge {
+  position: absolute;
+  left: 50%;
+  bottom: -10px;
+  transform: translateX(-50%);
+  min-width: 19px;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #ffffff;
+  color: #050806;
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 19px;
+  text-align: center;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.65);
+  z-index: 5;
+  pointer-events: none;
+}
+
+/* Bottom sheet listing all users in a max-zoom / co-located cluster */
+.map-cluster-sheet {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 8;
+  width: min(340px, calc(100% - 20px));
+  max-height: 55%;
+  background: var(--bg-panel);
+  border: 1px solid #ffffff;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.86);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.map-cluster-sheet.hidden {
+  display: none;
+}
+
+.map-cluster-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  letter-spacing: 0.05em;
+  color: var(--fg);
+}
+
+.map-cluster-sheet-list {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.map-cluster-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+  transition: background 0.12s;
+}
+
+.map-cluster-row:last-child {
+  border-bottom: none;
+}
+
+.map-cluster-row:hover {
+  background: var(--bg-elev);
+}
+
+.map-cluster-row-avatar {
+  flex: 0 0 auto;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: var(--c);
+  color: var(--ink, #050806);
+  border: 2px solid #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.map-cluster-row-info {
+  flex: 1 1 0%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.map-cluster-row-name {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.map-cluster-row-dev {
+  color: var(--fg-dim);
+  font-size: 10.5px;
+}
+
+.map-cluster-row-meta {
+  color: var(--fg-dim);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.map-cluster-row-chat {
+  flex: 0 0 auto;
+  padding: 3px 8px;
+  font-size: 10.5px;
 }
 
 /* Ping: flashing rings at the sender's position */
