@@ -1151,9 +1151,9 @@ export class MapView {
         pin.el.classList.toggle("focused", this.focusedKey === p.key);
       } else {
         seenClusters.add(c.id);
-        const preview = selectClusterPreviewAvatars(c.members, 3);
+        const preview = c.members.slice(0, 3);
         const sig = `${c.members.length}|${preview
-          .map((m) => `${m.key}:${m.color}:${m.callsign}`)
+          .map((m) => `${m.userId}:${m.color}:${m.callsign}`)
           .join(",")}`;
         let entry = this.clusterMarkers.get(c.id);
         if (!entry) {
@@ -1585,25 +1585,6 @@ export class MapView {
       }, 9000);
     }
   }
-}
-
-function selectClusterPreviewAvatars(members: MapPerson[], maxCount: number): MapPerson[] {
-  const chosen: MapPerson[] = [];
-  const seenUsers = new Set<string>();
-  for (const m of members) {
-    if (!seenUsers.has(m.userId)) {
-      seenUsers.add(m.userId);
-      chosen.push(m);
-      if (chosen.length >= maxCount) return chosen;
-    }
-  }
-  for (const m of members) {
-    if (!chosen.includes(m)) {
-      chosen.push(m);
-      if (chosen.length >= maxCount) break;
-    }
-  }
-  return chosen;
 }
 
 function approxDistanceM(lat1: number, lon1: number, lat2: number, lon2: number): number {

@@ -1,13 +1,13 @@
 import type { MapPerson } from "./map";
 
 export interface MarkerCluster {
-  /** Stable identifier for DOM marker reuse (single person key, or sorted member keys). */
+  /** Stable identifier for DOM marker reuse (single person key, or sorted unique userIds). */
   id: string;
   /** Centroid longitude in degrees. */
   lon: number;
   /** Centroid latitude in degrees. */
   lat: number;
-  /** All MapPerson members belonging to this cluster (1 = single pin, >= 2 = grouped cluster). */
+  /** Distinct user accounts in this cluster (1 = single user pin, >= 2 = grouped user cluster pill). */
   members: MapPerson[];
   /** Geographic bounding box [minLon, minLat, maxLon, maxLat]. */
   bounds: [number, number, number, number];
@@ -83,13 +83,7 @@ export function clusterPeople(
     visited[i] = 1;
 
     const seed = valid[i];
-    const members: MapPerson[] = [seed.p];
-    let sumLat = seed.p.lat;
-    let sumRelLon = 0;
-    let minLon = seed.p.lon;
-    let maxLon = seed.p.lon;
-    let minLat = seed.p.lat;
-    let maxLat = seed.p.lat;
+    const rawMembers: MapPerson[] = [seed.p];
 
     // Check 3x3 surrounding spatial hash cells (wrapping horizontally across the antimeridian)
     for (let dy = -1; dy <= 1; dy++) {
@@ -113,38 +107,62 @@ export function clusterPeople(
           const dpy = seed.py - cand.py;
           if (dpx * dpx + dpy * dpy <= radiusSq) {
             visited[j] = 1;
-            members.push(cand.p);
-            sumLat += cand.p.lat;
-            let relLon = cand.p.lon - seed.p.lon;
-            if (relLon > 180) relLon -= 360;
-            else if (relLon < -180) relLon += 360;
-            sumRelLon += relLon;
-            if (cand.p.lon < minLon) minLon = cand.p.lon;
-            if (cand.p.lon > maxLon) maxLon = cand.p.lon;
-            if (cand.p.lat < minLat) minLat = cand.p.lat;
-            if (cand.p.lat > maxLat) maxLat = cand.p.lat;
+            rawMembers.push(cand.p);
           }
         }
       }
     }
 
-    const id =
-      members.length === 1
-        ? `pin:${members[0].key}`
-        : `cluster:${members
-            .map((m) => m.key)
-            .sort()
-            .join("|")}`;
+    // Deduplicate by account (userId): multiple devices of the same user count as 1 user,
+    // never forming a cluster pill on their own or inflating another cluster's user count.
+    // Because `ordered` sorts `isMe` first and then by freshest `ts`, the first entry per
+    // userId is automatically that user's primary / most-recent device.
+    const uniqueUsers: MapPerson[] = [];
+    const seenUsers = new Set<string>();
+    for (const m of rawMembers) {
+      if (!seenUsers.has(m.userId)) {
+        seenUsers.add(m.userId);
+        uniqueUsers.push(m);
+      }
+    }
 
-    let avgLon = seed.p.lon + sumRelLon / members.length;
+    const anchor = uniqueUsers[0];
+    let sumLat = anchor.lat;
+    let sumRelLon = 0;
+    let minLon = anchor.lon;
+    let maxLon = anchor.lon;
+    let minLat = anchor.lat;
+    let maxLat = anchor.lat;
+    for (let u = 1; u < uniqueUsers.length; u++) {
+      const m = uniqueUsers[u];
+      sumLat += m.lat;
+      let relLon = m.lon - anchor.lon;
+      if (relLon > 180) relLon -= 360;
+      else if (relLon < -180) relLon += 360;
+      sumRelLon += relLon;
+      if (m.lon < minLon) minLon = m.lon;
+      if (m.lon > maxLon) maxLon = m.lon;
+      if (m.lat < minLat) minLat = m.lat;
+      if (m.lat > maxLat) maxLat = m.lat;
+    }
+
+    let avgLon = anchor.lon + sumRelLon / uniqueUsers.length;
     if (avgLon > 180) avgLon -= 360;
     else if (avgLon < -180) avgLon += 360;
+
+    const id =
+      uniqueUsers.length === 1
+        ? `pin:${uniqueUsers[0].key}`
+        : `cluster:${uniqueUsers
+            .map((m) => m.userId)
+            .sort()
+            .join("|")}`;
 
     clusters.push({
       id,
       lon: avgLon,
-      lat: sumLat / members.length,
-      members,
+      lat: sumLat / uniqueUsers.length,
+      members: uniqueUsers,
       bounds: [minLon, minLat, maxLon, maxLat],
     });
   }
