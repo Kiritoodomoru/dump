@@ -326,6 +326,7 @@ export class EdgeZoomController {
       this.lastMoveTime = now;
       this.hapticAccumPx = 0;
       this.lastHapticTimeMs = now;
+      this.map.stop();
       this.startZoom = this.map.getZoom();
       this.lockedCenter = this.map.getCenter();
       this.limitState = "none";

@@ -558,6 +558,10 @@ export class MapView {
   >();
   private people: MapPerson[] = [];
   private focusedKey: string | null = null;
+  private lockedZoom: number | null = null;
+  private lastFollowedPos: { key: string; lat: number; lon: number } | null = null;
+  private programmaticMove = false;
+  private lastZoom = 0;
   private fitted = false;
   private simAllowed = false;
   private pickingSim = false;
@@ -621,6 +625,7 @@ export class MapView {
         case "me": {
           const me = this.people.find((p) => p.isMe);
           if (me) {
+            this.unlockFocus();
             this.flyToKey(me.key);
           } else {
             this.showStatus(
@@ -644,6 +649,11 @@ export class MapView {
 
     this.pingToastEl.addEventListener("click", () => {
       if (!this.lastPingTarget || !this.map) return;
+      if (this.pingToastKey && this.flyToUser(this.pingToastKey)) {
+        return;
+      }
+      this.unlockFocus();
+      this.programmaticMove = true;
       this.map.flyTo({
         center: [this.lastPingTarget.lon, this.lastPingTarget.lat],
         zoom: Math.max(this.map.getZoom(), 14.5),
@@ -654,8 +664,7 @@ export class MapView {
     this.pinCardEl.addEventListener("click", (ev) => {
       const closeBtn = (ev.target as HTMLElement).closest("[data-card-close]");
       if (closeBtn) {
-        this.focusedKey = null;
-        this.pinCardEl.classList.add("hidden");
+        this.unlockFocus();
         return;
       }
       const chatBtn = (ev.target as HTMLElement).closest("[data-card-chat]") as HTMLElement | null;
@@ -740,14 +749,47 @@ export class MapView {
       }),
       "bottom-right"
     );
+    this.lastZoom = map.getZoom();
+    map.on("dragstart", (ev) => {
+      if (ev.originalEvent) {
+        this.programmaticMove = false;
+        if (this.focusedKey) this.unlockFocus();
+      }
+    });
+    map.on("zoom", (ev) => {
+      const z = map.getZoom();
+      const zoomedOut = z < this.lastZoom - 0.001;
+      this.lastZoom = z;
+      if (ev.originalEvent && this.programmaticMove) {
+        this.programmaticMove = false;
+      }
+      if (!this.focusedKey || this.programmaticMove) return;
+      if (this.lockedZoom === null) {
+        this.lockedZoom = z;
+      } else if (z > this.lockedZoom) {
+        // Zooming closer keeps the lock active and raises the baseline zoom
+        this.lockedZoom = z;
+      } else if (zoomedOut && z < this.lockedZoom - 0.15) {
+        // Zooming out unlocks so the user moves freely and hides the locked card
+        this.unlockFocus();
+      }
+    });
+    map.on("moveend", () => {
+      if (this.programmaticMove) {
+        this.programmaticMove = false;
+        if (this.focusedKey) {
+          this.lockedZoom = map.getZoom();
+          this.followFocusedPerson();
+        }
+      }
+    });
     map.on("click", (ev) => {
       if (this.pickingSim && this.simAllowed) {
         this.setPickSimMode(false);
         this.onPickSim?.(ev.lngLat.lat, ev.lngLat.lng);
         return;
       }
-      this.focusedKey = null;
-      this.pinCardEl.classList.add("hidden");
+      this.unlockFocus();
     });
     map.on("error", (ev) => {
       const msg = (ev as { error?: { message?: string } })?.error?.message ?? "";
@@ -854,6 +896,7 @@ export class MapView {
     this.setPingButtonActive(myPingActive);
     this.syncMarkers();
     this.syncActivePings(myPingActive);
+    this.followFocusedPerson();
     this.refreshPinCard();
     this.maybeFit();
   }
@@ -932,8 +975,42 @@ export class MapView {
     }
   }
 
+  private unlockFocus() {
+    this.focusedKey = null;
+    this.lockedZoom = null;
+    this.lastFollowedPos = null;
+    this.pinCardEl.classList.add("hidden");
+  }
+
+  private followFocusedPerson(force = false) {
+    if (!this.focusedKey || !this.map || this.programmaticMove) return;
+    const p = this.people.find((x) => x.key === this.focusedKey);
+    if (!p) {
+      this.unlockFocus();
+      return;
+    }
+    const prev = this.lastFollowedPos;
+    const moved =
+      force ||
+      !prev ||
+      prev.key !== p.key ||
+      Math.abs(prev.lat - p.lat) > 1e-6 ||
+      Math.abs(prev.lon - p.lon) > 1e-6;
+    if (!moved) return;
+    this.lastFollowedPos = { key: p.key, lat: p.lat, lon: p.lon };
+    this.programmaticMove = true;
+    this.map.easeTo({
+      center: [p.lon, p.lat],
+      duration: 600,
+      essential: true,
+    });
+  }
+
   private focusPerson(key: string) {
+    const p = this.people.find((x) => x.key === key);
+    if (!p) return;
     this.focusedKey = key;
+    this.lastFollowedPos = { key: p.key, lat: p.lat, lon: p.lon };
     this.flyToKey(key, 15);
     this.refreshPinCard();
   }
@@ -993,13 +1070,13 @@ export class MapView {
 
   fitWorld(animate: boolean) {
     if (!this.map) return;
-    this.focusedKey = null;
-    this.pinCardEl.classList.add("hidden");
+    this.unlockFocus();
     const zoom = this.computeWorldZoom();
     if (!animate) {
       this.map.jumpTo({ center: WORLD_CENTER, zoom });
       return;
     }
+    this.programmaticMove = true;
     this.map.flyTo({
       center: WORLD_CENTER,
       zoom,
@@ -1012,6 +1089,7 @@ export class MapView {
   fitAll(animate: boolean) {
     const map = this.map;
     if (!map) return;
+    this.unlockFocus();
     const pts = this.people;
     if (pts.length === 0) {
       this.fitWorld(animate);
@@ -1025,21 +1103,29 @@ export class MapView {
       if (!animate) {
         map.jumpTo(target);
       } else {
+        this.programmaticMove = true;
         map.flyTo({ ...target, speed: 1.4, curve: 1.42, essential: true });
       }
       return;
     }
     const b = new maplibregl.LngLatBounds();
     pts.forEach((p) => b.extend([p.lon, p.lat]));
+    if (animate) this.programmaticMove = true;
     map.fitBounds(b, { padding: 90, maxZoom: 15, duration: animate ? 1000 : 0 });
   }
 
   private flyToKey(key: string, minZoom = 14.5) {
     const p = this.people.find((x) => x.key === key);
     if (!p || !this.map) return false;
+    const targetZoom = Math.max(this.map.getZoom(), minZoom);
+    if (this.focusedKey === key) {
+      this.lockedZoom = targetZoom;
+      this.lastFollowedPos = { key: p.key, lat: p.lat, lon: p.lon };
+    }
+    this.programmaticMove = true;
     this.map.flyTo({
       center: [p.lon, p.lat],
-      zoom: Math.max(this.map.getZoom(), minZoom),
+      zoom: targetZoom,
       speed: 1.4,
       curve: 1.42,
       essential: true,
@@ -1047,13 +1133,12 @@ export class MapView {
     return true;
   }
 
-  /** Fly to the first live device of a user. Returns false when they have no position. */
+  /** Fly to the first live device of a user and lock onto them. Returns false when they have no position. */
   flyToUser(userId: string): boolean {
     const p = this.people.find((x) => x.userId === userId);
     if (!p) return false;
-    this.focusedKey = p.key;
-    this.refreshPinCard();
-    return this.flyToKey(p.key, 15);
+    this.focusPerson(p.key);
+    return true;
   }
 
   private triggerPing() {
