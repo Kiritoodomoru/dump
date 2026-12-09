@@ -2,7 +2,14 @@ import "maplibre-gl/dist/maplibre-gl.css";
 import "./style.css";
 import { isPermissionGranted, requestPermission } from "@tauri-apps/plugin-notification";
 import { dumpApi } from "./api";
-import { MapView, defaultColorFor, validHex, type MapPerson, type MapPingInput } from "./map";
+import {
+  MapView,
+  defaultColorFor,
+  distinctDefaultColorFor,
+  validHex,
+  type MapPerson,
+  type MapPingInput,
+} from "./map";
 import type {
   ClientSnapshot,
   GroupSummary,
@@ -60,6 +67,7 @@ class DumpApp {
   private simTimerId: number | null = null;
   private simCoords: { lat: number; lon: number } | null = null;
   private simRestoredOnBoot = false;
+  private autoColorAssigned = false;
 
   private availableUpdate: UpdateAvailableInfo | null = null;
   private updateDismissed = false;
@@ -299,6 +307,12 @@ class DumpApp {
           );
         }, 5000);
       }
+    }
+    // If the user hasn't chosen a colour yet, assign & persist a vivid colour distinct from other peers
+    if (!this.autoColorAssigned && snap.session && !validHex(snap.my_color)) {
+      this.autoColorAssigned = true;
+      const chosen = this.myMapColor();
+      void dumpApi.setMyColor(chosen).catch(() => {});
     }
     this.render();
   }
@@ -1080,7 +1094,10 @@ class DumpApp {
 
   private myMapColor(): string {
     const snap = this.snapshot!;
-    return validHex(snap.my_color) ?? defaultColorFor(snap.session!.user_id);
+    const existing = validHex(snap.my_color);
+    if (existing) return existing;
+    const peerColors = snap.peers.map((p) => this.colorForPeer(p));
+    return distinctDefaultColorFor(snap.session!.user_id, peerColors);
   }
 
   private colorForPeer(peer: PeerSummary): string {
@@ -2157,7 +2174,7 @@ class DumpApp {
               "  /simloc [lat lon]       Send/toggle simulated live GPS movement for testing",
               "  /map                    Toggle live interactive Bump-style map",
               "  /ping                   Flash your live position on your friends' maps",
-              "  /color <#hex|auto>      Set your map marker hex colour (e.g. /color #ff00aa)",
+              "  /color <#hex>           Set your map marker hex colour (e.g. /color #ff00aa)",
               "  /info                   Toggle profile info panel",
               "  /update                 Check for & install Dump updates",
               "  /theme <name>           Switch theme (phosphor, amber, cyan, mono)",
@@ -2433,14 +2450,11 @@ class DumpApp {
         case "color": {
           const rawColor = (args[0] ?? "").trim();
           if (!rawColor) {
-            this.pushLog("info", `Your map colour is ${this.myMapColor()}. Usage: /color #ff00aa | auto`);
-          } else if (rawColor.toLowerCase() === "auto") {
-            await dumpApi.setMyColor("");
-            this.pushLog("ok", "Map colour reset to automatic.");
+            this.pushLog("info", `Your map colour is ${this.myMapColor()}. Usage: /color #ff00aa`);
           } else {
             const hex = validHex(rawColor);
             if (!hex) {
-              this.pushLog("warn", "Usage: /color #rrggbb (e.g. /color #39ff88) or /color auto");
+              this.pushLog("warn", "Usage: /color #rrggbb (e.g. /color #39ff88)");
             } else {
               await dumpApi.setMyColor(hex);
               this.pushLog("ok", `Map colour set to ${hex}.`);

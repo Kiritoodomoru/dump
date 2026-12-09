@@ -75,6 +75,65 @@ export function defaultColorFor(id: string): string {
   return hslToHex(Math.abs(h) % 360, 0.85, 0.6);
 }
 
+function hexToHue(hex: string): number {
+  const [r, g, b] = hexToRgb(hex).map((v) => v / 255);
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const d = max - min;
+  if (d === 0) return 0;
+  let h = 0;
+  if (max === r) h = ((g - b) / d) % 6;
+  else if (max === g) h = (b - r) / d + 2;
+  else h = (r - g) / d + 4;
+  return (Math.round(h * 60) + 360) % 360;
+}
+
+/**
+ * Picks a vivid default colour for `id` that stays visually distinct from all `takenHexes`
+ * (maximising angular separation on the 360° hue wheel when the base hue is too close).
+ */
+export function distinctDefaultColorFor(id: string, takenHexes: string[]): string {
+  let h = 2166136261;
+  for (let i = 0; i < id.length; i++) {
+    h ^= id.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const baseHue = Math.abs(h) % 360;
+  const takenHues = takenHexes
+    .map((c) => validHex(c))
+    .filter((c): c is string => c !== null)
+    .map((c) => hexToHue(c))
+    .sort((a, b) => a - b);
+
+  if (takenHues.length === 0) {
+    return hslToHex(baseHue, 0.85, 0.6);
+  }
+
+  const minDist = (hue: number) =>
+    takenHues.reduce((best, th) => {
+      const diff = Math.abs(hue - th);
+      return Math.min(best, Math.min(diff, 360 - diff));
+    }, 360);
+
+  if (minDist(baseHue) >= 45) {
+    return hslToHex(baseHue, 0.85, 0.6);
+  }
+
+  // Pick the midpoint of the largest gap on the hue circle
+  let bestHue = baseHue;
+  let bestGap = -1;
+  for (let i = 0; i < takenHues.length; i++) {
+    const a = takenHues[i];
+    const b = i + 1 < takenHues.length ? takenHues[i + 1] : takenHues[0] + 360;
+    const gap = b - a;
+    if (gap > bestGap) {
+      bestGap = gap;
+      bestHue = Math.round(a + gap / 2) % 360;
+    }
+  }
+  return hslToHex(bestHue, 0.85, 0.6);
+}
+
 function hexToRgb(hex: string): [number, number, number] {
   let h = hex.trim().replace("#", "");
   if (h.length === 3) h = h.split("").map((c) => c + c).join("");

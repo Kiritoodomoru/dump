@@ -919,14 +919,16 @@ button.active {
 .map-toolbar {
   position: absolute;
   top: 10px;
-  left: 10px;
+  left: 50%;
+  transform: translateX(-50%);
   z-index: 5;
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  justify-content: center;
+  flex-wrap: nowrap;
   gap: 6px;
   padding: 6px;
-  max-width: calc(100% - 70px);
+  max-width: calc(100% - 16px);
   background: var(--bg-panel);
   border: 1px solid var(--border);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55);
@@ -1343,16 +1345,28 @@ button.ping-alert {
     grid-template-columns: 1fr;
   }
   .map-toolbar {
-    max-width: calc(100% - 56px);
-    padding: 5px;
+    max-width: calc(100% - 12px);
+    padding: 4px 5px;
     gap: 4px;
+    flex-wrap: nowrap;
   }
   .map-btn {
-    font-size: 11px;
-    padding: 3px 7px;
+    font-size: 10.5px;
+    padding: 3px 6px;
+    white-space: nowrap;
+  }
+  .map-color {
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .map-color-picker {
+    width: 22px;
+    height: 22px;
   }
   .map-color-hex {
-    width: 72px;
+    width: 62px;
+    font-size: 10.5px;
+    padding: 2px 4px;
   }
 }
 
