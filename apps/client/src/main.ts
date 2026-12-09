@@ -210,6 +210,9 @@ class DumpApp {
         this.render();
       }
     });
+    window.addEventListener("scroll", () => this.resetHorizontalScroll(), { passive: true });
+    window.visualViewport?.addEventListener("scroll", () => this.resetHorizontalScroll());
+    window.visualViewport?.addEventListener("resize", () => this.resetHorizontalScroll());
     await dumpApi.onUpdateProgress((prog) => {
       if (prog.stage === "installing") {
         this.updateStatusText = "Installing update...";
@@ -859,7 +862,7 @@ class DumpApp {
                 }
                 </span>
               </span>
-              <span style="display:flex;align-items:center;gap:6px;">
+              <span style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
                 ${
                   selectedPeer
                     ? `<button id="btn-chat-devs" class="${this.showChatDevices ? "active" : ""}">
@@ -2168,13 +2171,20 @@ class DumpApp {
       const val = cmdInput.value.trim();
       if (!val && !this.pendingImageDataUrl) return;
       cmdInput.value = "";
+      cmdInput.scrollLeft = 0;
+      this.resetHorizontalScroll();
       if (val) {
         this.commandHistory.unshift(val);
         if (this.commandHistory.length > 50) this.commandHistory.pop();
         this.historyIdx = -1;
       }
       await this.executeInput(val);
+      this.resetHorizontalScroll();
     });
+
+    cmdInput.addEventListener("input", () => this.resetHorizontalScroll());
+    cmdInput.addEventListener("focus", () => this.resetHorizontalScroll());
+    cmdInput.addEventListener("blur", () => this.resetHorizontalScroll());
 
     cmdInput.addEventListener("keydown", (ev) => {
       if (ev.key === "ArrowUp") {
@@ -2194,6 +2204,29 @@ class DumpApp {
         }
       }
     });
+  }
+
+  private resetHorizontalScroll() {
+    if (window.scrollX !== 0 || window.scrollY !== 0) {
+      window.scrollTo(0, 0);
+    }
+    if (document.documentElement.scrollLeft !== 0) {
+      document.documentElement.scrollLeft = 0;
+    }
+    if (document.body.scrollLeft !== 0) {
+      document.body.scrollLeft = 0;
+    }
+    if (this.root.scrollLeft !== 0) {
+      this.root.scrollLeft = 0;
+    }
+    const shell = this.root.querySelector(".shell") as HTMLElement | null;
+    if (shell && shell.scrollLeft !== 0) {
+      shell.scrollLeft = 0;
+    }
+    const form = this.root.querySelector("#cmd-form") as HTMLElement | null;
+    if (form && form.scrollLeft !== 0) {
+      form.scrollLeft = 0;
+    }
   }
 
   private async executeInput(raw: string) {

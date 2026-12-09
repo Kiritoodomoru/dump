@@ -1083,7 +1083,7 @@ dependencies = [
 
 [[package]]
 name = "dump-client"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "chrono",
  "dump-crypto",
@@ -1109,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "dump-crypto"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -1127,14 +1127,14 @@ dependencies = [
 
 [[package]]
 name = "dump-geo"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "dump-protocol"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "serde",
  "uuid",
@@ -1142,7 +1142,7 @@ dependencies = [
 
 [[package]]
 name = "dump-server"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "axum",
  "chrono",

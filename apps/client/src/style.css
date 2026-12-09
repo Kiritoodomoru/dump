@@ -62,6 +62,7 @@ html,
 body,
 #app {
   width: 100%;
+  max-width: 100%;
   height: 100%;
   background: var(--bg);
   color: var(--fg);
@@ -69,7 +70,14 @@ body,
   font-size: 13px;
   line-height: 1.45;
   overflow: hidden;
+  overflow-x: hidden;
+  overscroll-behavior-x: none;
   -webkit-font-smoothing: antialiased;
+}
+
+#app {
+  position: fixed;
+  inset: 0;
 }
 
 button,
@@ -103,11 +111,14 @@ button.active {
 /* --- Auth Gate --- */
 .gate-wrap {
   width: 100%;
+  max-width: 100%;
   height: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 20px;
+  overflow-y: auto;
+  overflow-x: hidden;
   background: radial-gradient(circle at 50% 25%, var(--bg-elev), var(--bg) 72%);
 }
 
@@ -195,13 +206,19 @@ button.active {
 /* --- Main Terminal Shell --- */
 .shell {
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   height: 100%;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 
 .topbar {
   flex: 0 0 34px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -251,6 +268,9 @@ button.active {
 
 .update-banner {
   flex: 0 0 auto;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -261,6 +281,7 @@ button.active {
   color: var(--warn);
   font-size: 12px;
   flex-wrap: wrap;
+  overflow: hidden;
 }
 
 .update-banner-actions {
@@ -278,18 +299,25 @@ button.active {
 .workspace {
   flex: 1 1 0;
   display: grid;
-  grid-template-columns: 230px 1fr 320px;
+  grid-template-columns: 230px minmax(0, 1fr) 320px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   min-height: 0;
+  overflow: hidden;
 }
 
 .workspace.info-hidden {
-  grid-template-columns: 230px 1fr;
+  grid-template-columns: 230px minmax(0, 1fr);
 }
 
 .pane {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
   min-height: 0;
+  overflow: hidden;
   border-right: 1px solid var(--border);
   background: var(--bg);
 }
@@ -302,6 +330,10 @@ button.active {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
   padding: 6px 10px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-panel);
@@ -318,7 +350,10 @@ button.active {
 /* --- Peers Sidebar (Unified Account Only - No Device Clutter!) --- */
 .peers-list {
   flex: 1;
+  min-width: 0;
+  max-width: 100%;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 6px 0;
 }
 
@@ -432,6 +467,11 @@ button.active {
 
 /* --- Chat & Terminal Output Pane --- */
 .chat-device-drawer {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
   border-bottom: 1px solid var(--border);
   background: var(--bg-elev);
   padding: 8px 10px;
@@ -442,6 +482,9 @@ button.active {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 2px 0;
   gap: 8px;
 }
@@ -449,14 +492,22 @@ button.active {
 .stream-wrap {
   position: relative;
   flex: 1;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
 }
 
 .stream {
   flex: 1;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 6px 8px;
   display: flex;
   flex-direction: column;
@@ -488,7 +539,10 @@ button.active {
 }
 
 .line {
+  min-width: 0;
+  max-width: 100%;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   word-break: break-word;
   line-height: 1.35;
 }
@@ -541,7 +595,10 @@ button.active {
 /* --- Profile Info Panel --- */
 .profile-panel {
   flex: 1;
+  min-width: 0;
+  max-width: 100%;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 10px;
   font-size: 11.5px;
   display: flex;
@@ -586,6 +643,8 @@ button.active {
 .profile-val {
   color: var(--fg);
   text-align: right;
+  min-width: 0;
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 
@@ -601,6 +660,7 @@ button.active {
   color: var(--fg);
   font-size: 11px;
   line-height: 1.35;
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 
@@ -637,6 +697,10 @@ button.active {
 /* --- Prompt Bar & Quick Touch Commands --- */
 .footer {
   flex: 0 0 auto;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
   border-top: 1px solid var(--border);
   background: var(--bg-panel);
 }
@@ -646,10 +710,17 @@ button.active {
   gap: 6px;
   padding: 5px 10px;
   border-bottom: 1px solid var(--border);
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
 }
 
 .quickbar button {
+  flex: 0 0 auto;
+  white-space: nowrap;
   font-size: 11px;
   padding: 2px 7px;
   color: var(--fg-dim);
@@ -658,6 +729,11 @@ button.active {
 .prompt-form {
   display: flex;
   align-items: center;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  box-sizing: border-box;
   padding: 7px 10px;
   gap: 8px;
 }
@@ -666,14 +742,28 @@ button.active {
   color: var(--accent);
   font-weight: 700;
   white-space: nowrap;
+  min-width: 0;
+  flex: 0 1 auto;
+  max-width: 48%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .prompt-input {
-  flex: 1;
+  flex: 1 1 0%;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
   background: transparent;
   border: none;
   outline: none;
   caret-color: var(--accent);
+  overflow-x: auto;
+}
+
+#btn-attach-img {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .mobile-peers-btn {
@@ -708,10 +798,18 @@ button.active {
   }
   .workspace,
   .workspace.info-hidden {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .pane[data-mobile-hidden="true"] {
     display: none;
+  }
+  .prompt-form {
+    padding: 7px 8px;
+    gap: 6px;
+  }
+  .prompt-prefix {
+    max-width: 40%;
+    font-size: 12px;
   }
 }
 
@@ -794,6 +892,10 @@ button.active {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
   gap: 8px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--border);
@@ -806,22 +908,37 @@ button.active {
   align-items: center;
   gap: 8px;
   min-width: 0;
+  flex: 1 1 0%;
+  overflow: hidden;
+}
+
+.img-preview-left span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .img-preview-thumb {
+  flex: 0 0 auto;
   width: 36px;
   height: 36px;
   object-fit: cover;
   border: 1px solid var(--accent);
 }
 
+#btn-img-clear {
+  flex: 0 0 auto;
+}
+
 .chat-img-wrap {
   margin-top: 4px;
+  max-width: 100%;
 }
 
 .chat-img {
   display: block;
-  max-width: 280px;
+  max-width: min(280px, 100%);
   max-height: 260px;
   border: 1px solid var(--border);
   background: var(--bg-panel);
@@ -851,8 +968,8 @@ button.active {
 }
 
 .lightbox img {
-  max-width: 95vw;
-  max-height: 92vh;
+  max-width: 95%;
+  max-height: 92%;
   border: 1px solid var(--accent);
   box-shadow: 0 12px 42px rgba(0, 0, 0, 0.9);
 }
@@ -873,7 +990,7 @@ button.active {
 }
 
 .workspace.map-mode {
-  grid-template-columns: 230px 1fr;
+  grid-template-columns: 230px minmax(0, 1fr);
 }
 
 .workspace.map-mode .pane.collapsed {
@@ -1394,7 +1511,7 @@ button.ping-alert {
 
 @media (max-width: 900px) {
   .workspace.map-mode {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .map-toolbar {
     max-width: calc(100% - 12px);
