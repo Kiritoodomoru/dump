@@ -361,6 +361,7 @@ impl ClientEngine {
             my_home: None,
             dwell_buckets: Vec::new(),
             my_avatar: None,
+            my_avatar_updated_at_ms: 0,
         };
         self.store.save(&profile)?;
 
@@ -759,7 +760,7 @@ impl ClientEngine {
                         }
                         prune_expired_messages(p_mut, now_ms);
                     }
-                    ChatControl::Ping { .. } => {}
+                    ChatControl::Ping { .. } | ChatControl::SyncAvatar { .. } => {}
                 }
                 let _ = self.store.save(p_mut);
             }
@@ -1025,6 +1026,7 @@ impl ClientEngine {
                             None
                         },
                         avatar_data_url: profile.my_avatar.clone(),
+                        avatar_updated_at_ms: profile.my_avatar_updated_at_ms,
                     };
                     if let Ok(plain) = serde_json::to_vec(&payload) {
                         for dev in &peer.devices {
@@ -1057,6 +1059,7 @@ impl ClientEngine {
                     simulated,
                     home: profile.my_home.clone(),
                     avatar_data_url: profile.my_avatar.clone(),
+                    avatar_updated_at_ms: profile.my_avatar_updated_at_ms,
                 };
                 if let Ok(plain) = serde_json::to_vec(&own_payload) {
                     for my_dev in &guard.own_devices {
@@ -1311,18 +1314,87 @@ impl ClientEngine {
             }
         };
 
-        let my_loc = {
+        let now_ms = Utc::now().timestamp_millis();
+        let (profile, own_devices, first_peer_id, ws_tx, my_loc) = {
             let mut guard = self.inner.write().await;
-            let p = guard
+            let my_uid = guard
                 .profile
-                .as_mut()
-                .ok_or_else(|| "Not logged in".to_string())?;
-            p.my_avatar = cleaned.clone();
-            let _ = self.store.save(p);
-            guard.my_location.clone()
+                .as_ref()
+                .ok_or_else(|| "Not logged in".to_string())?
+                .user_id;
+            {
+                let p = guard.profile.as_mut().unwrap();
+                p.my_avatar = cleaned.clone();
+                p.my_avatar_updated_at_ms = now_ms;
+                for loc in p.peer_locations.values_mut() {
+                    if loc.user_id == my_uid {
+                        loc.avatar_data_url = cleaned.clone();
+                    }
+                }
+                let _ = self.store.save(p);
+            }
+            for loc in guard.locations.values_mut() {
+                if loc.user_id == my_uid {
+                    loc.avatar_data_url = cleaned.clone();
+                }
+            }
+            (
+                guard.profile.clone().unwrap(),
+                guard.own_devices.clone(),
+                guard.peers.first().map(|p| p.user_id),
+                guard.ws_tx.clone(),
+                guard.my_location.clone(),
+            )
         };
 
-        // Re-publish immediately so friends see the new profile photo on their map
+        // Sync profile photo to all other linked devices on this account (also queued offline by relay).
+        if let (Some(tx), Some(anchor_peer_id)) = (ws_tx, first_peer_id) {
+            let other_devs: Vec<&DeviceInfo> = own_devices
+                .iter()
+                .filter(|d| d.device_id != profile.device_id)
+                .collect();
+            if !other_devs.is_empty() {
+                let msg_id = Uuid::now_v7();
+                let sync_payload = ChatPayload {
+                    msg_id,
+                    conversation_peer_id: anchor_peer_id,
+                    sender_user_id: profile.user_id,
+                    sender_device_id: profile.device_id,
+                    sender_callsign: profile.callsign.clone(),
+                    sender_device_label: profile.device_label.clone(),
+                    body: String::new(),
+                    sent_at_ms: now_ms,
+                    image_data_url: None,
+                    expires_at_ms: None,
+                    control: Some(ChatControl::SyncAvatar {
+                        avatar_data_url: cleaned.clone(),
+                        updated_at_ms: now_ms,
+                    }),
+                };
+                if let Ok(plain) = serde_json::to_vec(&sync_payload) {
+                    let mut envelopes = Vec::new();
+                    for my_dev in other_devs {
+                        if let Ok(env) = profile.keys.encrypt_for(
+                            my_dev.device_id,
+                            &my_dev.x25519_pubkey,
+                            CONTEXT_CHAT,
+                            &plain,
+                        ) {
+                            envelopes.push(env);
+                        }
+                    }
+                    if !envelopes.is_empty() {
+                        let _ = tx.send(ClientWsMessage::SendChat {
+                            msg_id,
+                            recipient_user_id: anchor_peer_id,
+                            envelopes,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Re-publish immediately so friends & own devices also get the new profile photo via LocationEnvelope
         if let Some(l) = my_loc {
             let _ = self
                 .publish_location_with_ts(
@@ -1869,6 +1941,7 @@ impl ClientEngine {
                 let mut notice: Option<(&'static str, String)> = None;
                 let mut changed = false;
                 let mut should_notify = false;
+                let mut republish_my_loc: Option<MyLocation> = None;
                 let decrypted_opt = {
                     let mut g = self.inner.write().await;
                     let Some(keys) = g.profile.as_ref().map(|p| p.keys.clone()) else {
@@ -1961,6 +2034,45 @@ impl ClientEngine {
                                         }
                                         None
                                     }
+                                    Some(ChatControl::SyncAvatar {
+                                        avatar_data_url,
+                                        updated_at_ms,
+                                    }) => {
+                                        if payload.sender_user_id == my_user_id {
+                                            let valid_avatar = avatar_data_url.and_then(|raw| {
+                                                let t = raw.trim();
+                                                if t.starts_with("data:image/") && t.len() <= 250_000 {
+                                                    Some(t.to_string())
+                                                } else {
+                                                    None
+                                                }
+                                            });
+                                            let mut synced = false;
+                                            if let Some(p_mut) = g.profile.as_mut() {
+                                                if updated_at_ms >= p_mut.my_avatar_updated_at_ms {
+                                                    p_mut.my_avatar = valid_avatar.clone();
+                                                    p_mut.my_avatar_updated_at_ms = updated_at_ms;
+                                                    for loc in p_mut.peer_locations.values_mut() {
+                                                        if loc.user_id == my_user_id {
+                                                            loc.avatar_data_url = valid_avatar.clone();
+                                                        }
+                                                    }
+                                                    let _ = self.store.save(p_mut);
+                                                    synced = true;
+                                                }
+                                            }
+                                            if synced {
+                                                for loc in g.locations.values_mut() {
+                                                    if loc.user_id == my_user_id {
+                                                        loc.avatar_data_url = valid_avatar.clone();
+                                                    }
+                                                }
+                                                changed = true;
+                                                republish_my_loc = g.my_location.clone();
+                                            }
+                                        }
+                                        None
+                                    }
                                     None => {
                                         let still_valid = payload
                                             .expires_at_ms
@@ -1998,7 +2110,19 @@ impl ClientEngine {
                         .app
                         .emit("dump://system", serde_json::json!({ "kind": kind, "text": text }));
                 }
-                if let Some(chat) = decrypted_opt {
+                if let Some(l) = republish_my_loc {
+                    let _ = self
+                        .publish_location_with_ts(
+                            l.lat,
+                            l.lon,
+                            l.accuracy_m,
+                            l.heading_deg,
+                            l.speed_mps,
+                            l.simulated,
+                            l.ts_ms,
+                        )
+                        .await;
+                } else if let Some(chat) = decrypted_opt {
                     if should_notify {
                         let title = format!("@{} ({})", chat.sender_callsign, chat.sender_device_label);
                         let body = format_notification_body(&chat.body, chat.image_data_url.is_some());
@@ -2076,7 +2200,7 @@ impl ClientEngine {
                                     ));
                                     None
                                 }
-                                Some(ChatControl::Ping { .. }) => None,
+                                Some(ChatControl::Ping { .. } | ChatControl::SyncAvatar { .. }) => None,
                                 None => {
                                     let still_valid =
                                         payload.expires_at_ms.map_or(true, |exp| exp > now_ms);
@@ -2127,6 +2251,8 @@ impl ClientEngine {
             }
             ServerWsMessage::LocationEnvelope { envelope, .. } => {
                 let mut source_notice: Option<(&'static str, String)> = None;
+                let mut avatar_synced_republish: Option<MyLocation> = None;
+                let mut avatar_synced = false;
                 let telem_opt = {
                     let mut g = self.inner.write().await;
                     let Some(keys) = g.profile.as_ref().map(|p| p.keys.clone()) else {
@@ -2161,6 +2287,42 @@ impl ClientEngine {
                                         ));
                                     }
                                 }
+                                let incoming_avatar = loc.avatar_data_url.clone().and_then(|raw| {
+                                    let t = raw.trim();
+                                    if t.starts_with("data:image/") && t.len() <= 250_000 {
+                                        Some(t.to_string())
+                                    } else {
+                                        None
+                                    }
+                                });
+                                if loc.sender_user_id == my_user_id && loc.avatar_updated_at_ms > 0 {
+                                    if let Some(p_mut) = g.profile.as_mut() {
+                                        if loc.avatar_updated_at_ms > p_mut.my_avatar_updated_at_ms {
+                                            p_mut.my_avatar = incoming_avatar.clone();
+                                            p_mut.my_avatar_updated_at_ms = loc.avatar_updated_at_ms;
+                                            for existing in p_mut.peer_locations.values_mut() {
+                                                if existing.user_id == my_user_id {
+                                                    existing.avatar_data_url = incoming_avatar.clone();
+                                                }
+                                            }
+                                            let _ = self.store.save(p_mut);
+                                            avatar_synced = true;
+                                        }
+                                    }
+                                    if avatar_synced {
+                                        for existing in g.locations.values_mut() {
+                                            if existing.user_id == my_user_id {
+                                                existing.avatar_data_url = incoming_avatar.clone();
+                                            }
+                                        }
+                                        avatar_synced_republish = g.my_location.clone();
+                                    }
+                                }
+                                let effective_avatar = if loc.sender_user_id == my_user_id {
+                                    g.profile.as_ref().and_then(|p| p.my_avatar.clone())
+                                } else {
+                                    incoming_avatar
+                                };
                                 let mut telem = LiveDeviceTelemetry {
                                     user_id: loc.sender_user_id,
                                     device_id: loc.sender_device_id,
@@ -2181,7 +2343,7 @@ impl ClientEngine {
                                     color: sanitize_hex_color(loc.color.clone()),
                                     simulated: loc.simulated,
                                     home: loc.home,
-                                    avatar_data_url: loc.avatar_data_url,
+                                    avatar_data_url: effective_avatar,
                                 };
                                 recompute_relative(&mut telem, my_loc.as_ref());
                                 // Only overwrite stored position if incoming timestamp is >= stored timestamp
@@ -2223,6 +2385,21 @@ impl ClientEngine {
                 if let Some(telem) = telem_opt {
                     let _ = self.app.emit("dump://location", telem);
                     self.emit_snapshot().await;
+                } else if avatar_synced {
+                    self.emit_snapshot().await;
+                }
+                if let Some(l) = avatar_synced_republish {
+                    let _ = self
+                        .publish_location_with_ts(
+                            l.lat,
+                            l.lon,
+                            l.accuracy_m,
+                            l.heading_deg,
+                            l.speed_mps,
+                            l.simulated,
+                            l.ts_ms,
+                        )
+                        .await;
                 }
             }
             ServerWsMessage::LocationCleared {

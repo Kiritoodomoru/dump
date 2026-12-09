@@ -330,6 +330,13 @@ pub enum ChatControl {
         #[serde(default = "default_true")]
         active: bool,
     },
+    /// Syncs the user's profile photo across all of their own linked devices.
+    SyncAvatar {
+        #[serde(default)]
+        avatar_data_url: Option<String>,
+        #[serde(default)]
+        updated_at_ms: i64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -401,6 +408,9 @@ pub struct LocationPayload {
     /// Compact compressed profile photo data URL (`data:image/...`), shown on map pins & cluster pills.
     #[serde(default)]
     pub avatar_data_url: Option<String>,
+    /// Timestamp (ms) when `avatar_data_url` was last set or cleared, used to sync across own devices.
+    #[serde(default)]
+    pub avatar_updated_at_ms: i64,
 }
 
 // --- WebSocket Protocol ---

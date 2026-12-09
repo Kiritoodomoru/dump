@@ -312,6 +312,7 @@ pub async fn publish_background_location(
                 None
             },
             avatar_data_url: profile.my_avatar.clone(),
+            avatar_updated_at_ms: profile.my_avatar_updated_at_ms,
         };
         if let Ok(plain) = serde_json::to_vec(&payload) {
             for dev in &peer.devices {
@@ -343,6 +344,7 @@ pub async fn publish_background_location(
         simulated: false,
         home: profile.my_home.clone(),
         avatar_data_url: profile.my_avatar.clone(),
+        avatar_updated_at_ms: profile.my_avatar_updated_at_ms,
     };
     if let Ok(plain) = serde_json::to_vec(&own_payload) {
         for my_dev in &profile.cached_own_devices {

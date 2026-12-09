@@ -1352,7 +1352,7 @@ button.ping-alert {
   border-radius: 50%;
   background: var(--c);
   color: var(--ink, #050806);
-  border: 3px solid #ffffff;
+  border: 1.5px solid #ffffff;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1440,10 +1440,10 @@ button.ping-alert {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 3px 4px;
+  padding: 2px 3px;
   border-radius: 999px;
   background: rgba(10, 14, 12, 0.94);
-  border: 3px solid #ffffff;
+  border: 1.5px solid #ffffff;
   box-shadow: 0 5px 16px rgba(0, 0, 0, 0.74), 0 1px 4px rgba(0, 0, 0, 0.5);
   transition: transform 0.14s ease;
 }
@@ -1464,7 +1464,7 @@ button.ping-alert {
   border-radius: 50%;
   background: var(--c);
   color: var(--ink, #050806);
-  border: 2px solid #ffffff;
+  border: 1.5px solid #ffffff;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1565,7 +1565,7 @@ button.ping-alert {
   border-radius: 50%;
   background: var(--c);
   color: var(--ink, #050806);
-  border: 2px solid #ffffff;
+  border: 1.5px solid #ffffff;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1859,7 +1859,7 @@ button.ping-alert {
   height: 26px;
   padding: 0;
   border-radius: 50%;
-  border: 2px solid #ffffff;
+  border: 1.5px solid #ffffff;
   background: var(--c, var(--accent));
   color: var(--ink, #050806);
   display: inline-flex;
@@ -1919,7 +1919,7 @@ button.ping-alert {
   width: 64px;
   height: 64px;
   border-radius: 50%;
-  border: 3px solid #ffffff;
+  border: 1.5px solid #ffffff;
   background: var(--c, var(--accent));
   color: var(--ink, #050806);
   display: flex;

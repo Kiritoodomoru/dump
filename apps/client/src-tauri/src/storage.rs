@@ -98,6 +98,8 @@ pub struct StoredProfile {
     pub dwell_buckets: Vec<DwellBucket>,
     #[serde(default)]
     pub my_avatar: Option<String>,
+    #[serde(default)]
+    pub my_avatar_updated_at_ms: i64,
 }
 
 /// Records real GPS dwell time at `(lat, lon)` for the current local calendar day.

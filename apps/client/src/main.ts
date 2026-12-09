@@ -3376,15 +3376,9 @@ class DumpApp {
   }
 
   private getMyAvatarUrl(): string | null {
-    const snapAvatar = this.snapshot?.my_avatar;
-    if (snapAvatar && isSafeImageDataUrl(snapAvatar)) return snapAvatar;
-    const uid = this.snapshot?.session?.user_id;
-    if (!uid) return null;
-    try {
-      const cached = localStorage.getItem(`dump_avatar_${uid}`);
-      if (cached && isSafeImageDataUrl(cached)) return cached;
-    } catch {
-      // Ignore storage errors.
+    if (this.snapshot?.session) {
+      const snapAvatar = this.snapshot.my_avatar;
+      return snapAvatar && isSafeImageDataUrl(snapAvatar) ? snapAvatar : null;
     }
     return null;
   }
