@@ -1496,17 +1496,7 @@ button.ping-alert {
 
 .maplibregl-ctrl-attrib,
 .maplibregl-ctrl.maplibregl-ctrl-attrib.maplibregl-compact {
-  background: var(--bg-panel);
-  color: var(--fg-dim);
-  font-family: var(--font-mono);
-}
-
-.maplibregl-ctrl-attrib a {
-  color: var(--accent);
-}
-
-.maplibregl-ctrl-attrib-button {
-  filter: invert(1);
+  display: none !important;
 }
 
 @media (max-width: 900px) {

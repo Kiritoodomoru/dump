@@ -748,12 +748,6 @@ export class MapView {
     });
     map.touchZoomRotate.disableRotation();
     map.addControl(new maplibregl.ScaleControl({ unit: "metric" }), "bottom-left");
-    map.addControl(
-      new maplibregl.AttributionControl({
-        compact: true,
-      }),
-      "bottom-right"
-    );
     this.lastZoom = map.getZoom();
     map.on("dragstart", (ev) => {
       if (ev.originalEvent) {
