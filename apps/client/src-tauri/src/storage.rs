@@ -1,12 +1,27 @@
+use chrono::Local;
 use dump_crypto::DeviceKeyBundle;
+use dump_geo::haversine_distance_m;
 use dump_protocol::{
-    ChatPayload, DeviceInfo, GroupChatPayload, LocationPrecision, PeerSummary,
+    ChatPayload, DeviceInfo, GroupChatPayload, HomeLocation, LocationPrecision, PeerSummary,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+
+pub const HOME_CLUSTER_RADIUS_M: f64 = 120.0;
+pub const HOME_DWELL_THRESHOLD_MS: i64 = 8 * 3600 * 1000;
+const MAX_DWELL_GAP_MS: i64 = 4 * 3600 * 1000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DwellBucket {
+    pub day: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub dwell_ms: i64,
+    pub last_ts_ms: i64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MyLocation {
@@ -42,6 +57,8 @@ pub struct LiveDeviceTelemetry {
     pub color: Option<String>,
     #[serde(default)]
     pub simulated: bool,
+    #[serde(default)]
+    pub home: Option<HomeLocation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +90,83 @@ pub struct StoredProfile {
     pub cached_peers: Vec<PeerSummary>,
     #[serde(default)]
     pub cached_own_devices: Vec<DeviceInfo>,
+    #[serde(default)]
+    pub my_home: Option<HomeLocation>,
+    #[serde(default)]
+    pub dwell_buckets: Vec<DwellBucket>,
+}
+
+/// Records real GPS dwell time at `(lat, lon)` for the current local calendar day.
+/// If accumulated dwell at a single location (within 120m) reaches 8 hours in a day,
+/// sets/updates `profile.my_home` and returns `true` when home was newly detected or moved.
+pub fn record_location_dwell(
+    profile: &mut StoredProfile,
+    lat: f64,
+    lon: f64,
+    ts_ms: i64,
+    simulated: bool,
+) -> bool {
+    if simulated || !lat.is_finite() || !lon.is_finite() {
+        return false;
+    }
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    profile.dwell_buckets.retain(|b| b.day == today);
+
+    let matched_idx = profile
+        .dwell_buckets
+        .iter()
+        .position(|b| haversine_distance_m(b.lat, b.lon, lat, lon) <= HOME_CLUSTER_RADIUS_M);
+
+    let idx = if let Some(i) = matched_idx {
+        let b = &mut profile.dwell_buckets[i];
+        let delta = ts_ms.saturating_sub(b.last_ts_ms);
+        if delta > 0 && delta <= MAX_DWELL_GAP_MS {
+            b.dwell_ms = b.dwell_ms.saturating_add(delta);
+        }
+        // Gently refine cluster centroid while staying anchored to the house
+        b.lat = b.lat * 0.9 + lat * 0.1;
+        b.lon = b.lon * 0.9 + lon * 0.1;
+        if ts_ms > b.last_ts_ms {
+            b.last_ts_ms = ts_ms;
+        }
+        i
+    } else {
+        profile.dwell_buckets.push(DwellBucket {
+            day: today,
+            lat,
+            lon,
+            dwell_ms: 0,
+            last_ts_ms: ts_ms,
+        });
+        if profile.dwell_buckets.len() > 32 {
+            if let Some((min_i, _)) = profile
+                .dwell_buckets
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, b)| b.dwell_ms)
+            {
+                profile.dwell_buckets.remove(min_i);
+            }
+        }
+        profile.dwell_buckets.len() - 1
+    };
+
+    let b = &profile.dwell_buckets[idx];
+    if b.dwell_ms >= HOME_DWELL_THRESHOLD_MS {
+        let should_set = match &profile.my_home {
+            None => true,
+            Some(prev) => haversine_distance_m(prev.lat, prev.lon, b.lat, b.lon) > HOME_CLUSTER_RADIUS_M,
+        };
+        if should_set {
+            profile.my_home = Some(HomeLocation {
+                lat: b.lat,
+                lon: b.lon,
+                detected_at_ms: ts_ms,
+            });
+            return true;
+        }
+    }
+    false
 }
 
 pub struct ProfileStore {

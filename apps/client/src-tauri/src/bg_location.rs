@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use crate::engine::ClientEngine;
-use crate::storage::{MyLocation, ProfileStore, StoredProfile};
+use crate::storage::{record_location_dwell, MyLocation, ProfileStore, StoredProfile};
 use chrono::Utc;
 use dump_crypto::CONTEXT_LOCATION;
 use dump_geo::fuzz_coordinates;
@@ -144,6 +144,7 @@ pub async fn publish_background_location(
         ts_ms: now,
         simulated: false,
     });
+    let _ = record_location_dwell(&mut profile, lat, lon, now, false);
     let _ = store.save(&profile);
 
     // Connect one-shot TLS WebSocket to relay server (re-authenticating via Ed25519 if token expired)
@@ -223,6 +224,11 @@ pub async fn publish_background_location(
             ts_ms: now,
             color: sanitize_hex_color(profile.my_color.clone()),
             simulated: false,
+            home: if effective_mode == LocationPrecision::Live {
+                profile.my_home.clone()
+            } else {
+                None
+            },
         };
         if let Ok(plain) = serde_json::to_vec(&payload) {
             for dev in &peer.devices {
@@ -252,6 +258,7 @@ pub async fn publish_background_location(
         ts_ms: now,
         color: sanitize_hex_color(profile.my_color.clone()),
         simulated: false,
+        home: profile.my_home.clone(),
     };
     if let Ok(plain) = serde_json::to_vec(&own_payload) {
         for my_dev in &profile.cached_own_devices {

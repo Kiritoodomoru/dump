@@ -1,6 +1,6 @@
 use crate::location::{resolve_device_location, DeviceLocationFix};
 pub use crate::storage::{LiveDeviceTelemetry, MyLocation};
-use crate::storage::{ProfileStore, StoredProfile};
+use crate::storage::{record_location_dwell, ProfileStore, StoredProfile};
 use chrono::Utc;
 use dump_crypto::{safety_fingerprint, DeviceKeyBundle, CONTEXT_CHAT, CONTEXT_LOCATION};
 use dump_geo::{
@@ -10,7 +10,8 @@ use dump_protocol::{
     AddGroupMemberRequest, ApiError, AuthSessionResponse, ChallengeRequest, ChallengeResponse,
     ChatControl, ChatPayload, ClientWsMessage, CodeType, CreateCodeRequest, CreateCodeResponse,
     CreateGroupRequest, CreateGroupResponse, DeviceInfo, EncryptedEnvelope, GroupChatPayload,
-    GroupSummary, LeaveGroupRequest, LocationPayload, LocationPrecision, PeerSummary, Platform,
+    GroupSummary, HomeLocation, LeaveGroupRequest, LocationPayload, LocationPrecision, PeerSummary,
+    Platform,
     RedeemGroupRequest, RedeemGroupResponse, RedeemLinkRequest, RedeemOnboardingRequest,
     RedeemPairRequest, RedeemPairResponse, RevokeDeviceRequest, RevokePeerRequest,
     ServerWsMessage, UpdateAnnouncement, UpdateShareModeRequest, UpdateThemeRequest,
@@ -83,6 +84,8 @@ pub struct ClientSnapshot {
     pub my_ping_active: bool,
     pub locations: HashMap<Uuid, LiveDeviceTelemetry>,
     pub my_location: Option<MyLocation>,
+    #[serde(default)]
+    pub my_home: Option<HomeLocation>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,6 +262,7 @@ impl ClientEngine {
             my_ping_active: guard.my_ping_active,
             locations: guard.locations.clone(),
             my_location: guard.my_location.clone(),
+            my_home: guard.profile.as_ref().and_then(|p| p.my_home.clone()),
         }
     }
 
@@ -351,6 +355,8 @@ impl ClientEngine {
             peer_locations: HashMap::new(),
             cached_peers: auth.peers.clone(),
             cached_own_devices: auth.own_devices.clone(),
+            my_home: None,
+            dwell_buckets: Vec::new(),
         };
         self.store.save(&profile)?;
 
@@ -886,11 +892,13 @@ impl ClientEngine {
             simulated,
         };
 
+        let mut newly_detected_home = false;
         let (ws_msg_opt, ws_tx, ping_active) = {
             let mut guard = self.inner.write().await;
             guard.my_location = Some(my_loc.clone());
             if let Some(p_mut) = guard.profile.as_mut() {
                 p_mut.last_location = Some(my_loc.clone());
+                newly_detected_home = record_location_dwell(p_mut, lat, lon, now, simulated);
                 let _ = self.store.save(p_mut);
             }
 
@@ -949,6 +957,11 @@ impl ClientEngine {
                         ts_ms: now,
                         color: sanitize_hex_color(profile.my_color.clone()),
                         simulated,
+                        home: if effective_mode == LocationPrecision::Live {
+                            profile.my_home.clone()
+                        } else {
+                            None
+                        },
                     };
                     if let Ok(plain) = serde_json::to_vec(&payload) {
                         for dev in &peer.devices {
@@ -979,6 +992,7 @@ impl ClientEngine {
                     ts_ms: now,
                     color: sanitize_hex_color(profile.my_color.clone()),
                     simulated,
+                    home: profile.my_home.clone(),
                 };
                 if let Ok(plain) = serde_json::to_vec(&own_payload) {
                     for my_dev in &guard.own_devices {
@@ -1007,6 +1021,15 @@ impl ClientEngine {
             }
         };
 
+        if newly_detected_home {
+            let _ = self.app.emit(
+                "dump://system",
+                serde_json::json!({
+                    "kind": "ok",
+                    "text": "Home location detected (8h+ at this position today) and marked on the map."
+                }),
+            );
+        }
         if let (Some(msg), Some(tx)) = (ws_msg_opt, ws_tx) {
             let _ = tx.send(msg);
         }
@@ -2001,6 +2024,7 @@ impl ClientEngine {
                                     arrow: None,
                                     color: sanitize_hex_color(loc.color.clone()),
                                     simulated: loc.simulated,
+                                    home: loc.home,
                                 };
                                 recompute_relative(&mut telem, my_loc.as_ref());
                                 // Only overwrite stored position if incoming timestamp is >= stored timestamp

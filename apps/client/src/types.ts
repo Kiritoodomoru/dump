@@ -80,6 +80,12 @@ export interface MyLocation {
   simulated?: boolean;
 }
 
+export interface HomeLocation {
+  lat: number;
+  lon: number;
+  detected_at_ms: number;
+}
+
 export interface LiveDeviceTelemetry {
   user_id: string;
   device_id: string;
@@ -99,6 +105,7 @@ export interface LiveDeviceTelemetry {
   arrow: string | null;
   color?: string | null;
   simulated?: boolean;
+  home?: HomeLocation | null;
 }
 
 export interface PingEvent {
@@ -150,6 +157,7 @@ export interface ClientSnapshot {
   my_ping_active?: boolean;
   locations: Record<string, LiveDeviceTelemetry>;
   my_location: MyLocation | null;
+  my_home?: HomeLocation | null;
 }
 
 export interface CreateCodeResponse {

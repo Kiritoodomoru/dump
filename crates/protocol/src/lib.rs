@@ -370,6 +370,13 @@ pub struct GroupChatPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HomeLocation {
+    pub lat: f64,
+    pub lon: f64,
+    pub detected_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocationPayload {
     pub sender_user_id: Uuid,
     pub sender_device_id: Uuid,
@@ -388,6 +395,9 @@ pub struct LocationPayload {
     /// True when the sender is broadcasting a desktop simulated position rather than real GPS.
     #[serde(default)]
     pub simulated: bool,
+    /// Automatically detected home position (spent >= 8 hours in a single day at this spot).
+    #[serde(default)]
+    pub home: Option<HomeLocation>,
 }
 
 // --- WebSocket Protocol ---

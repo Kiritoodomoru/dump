@@ -1051,6 +1051,12 @@ button.active {
   background: rgba(255, 190, 50, 0.08);
 }
 
+.src-badge.home-badge {
+  border: 1px solid var(--c, var(--accent));
+  color: var(--c, var(--accent));
+  background: rgba(57, 255, 136, 0.08);
+}
+
 .loc-src-tag {
   display: inline-block;
   font-size: 10px;
@@ -1174,6 +1180,42 @@ button.ping-alert {
 }
 
 /* People on the map */
+.map-home {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  cursor: pointer;
+  z-index: 1;
+}
+
+.map-home-icon {
+  width: 28px;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-panel);
+  border: 1.5px solid var(--c, var(--accent));
+  color: var(--c, var(--accent));
+  box-shadow: 0 0 10px rgba(0, 0, 0, 0.8), 0 0 8px color-mix(in srgb, var(--c, var(--accent)) 45%, transparent);
+}
+
+.map-home-label {
+  position: absolute;
+  top: 31px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 1px 5px;
+  background: var(--bg-panel);
+  border: 1px solid var(--c, var(--accent));
+  color: var(--c, var(--accent));
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
 .map-pin {
   position: relative;
   width: 16px;

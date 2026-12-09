@@ -20,6 +20,7 @@ export interface MapPerson {
   ts: number;
   isMe: boolean;
   simulated: boolean;
+  home?: { lat: number; lon: number; detectedAtMs: number } | null;
 }
 
 export interface MapPingInput {
@@ -552,6 +553,7 @@ export class MapView {
   private edgeZoomEnabled = false;
   private resizeObs: ResizeObserver | null = null;
   private markers = new Map<string, Pin>();
+  private homeMarkers = new Map<string, Pin>();
   private activePings = new Map<
     string,
     { marker: maplibregl.Marker; el: HTMLElement; isMe: boolean; label: string }
@@ -825,6 +827,7 @@ export class MapView {
         this.refreshPinCard();
       }, 10_000);
     }
+    this.syncHomes();
     this.syncMarkers();
     this.maybeFit();
   }
@@ -888,6 +891,13 @@ export class MapView {
     if (pin) pin.el.style.setProperty("--c", hex);
     const ping = this.activePings.get(key);
     if (ping) ping.el.style.setProperty("--c", hex);
+    if (key === "me") {
+      const me = this.people.find((p) => p.isMe);
+      if (me) {
+        const homePin = this.homeMarkers.get(me.userId);
+        if (homePin) homePin.el.style.setProperty("--c", hex);
+      }
+    }
   }
 
   setPingButtonActive(active: boolean) {
@@ -902,6 +912,7 @@ export class MapView {
     this.people = people;
     this.setMyColor(myColor, customColor);
     this.setPingButtonActive(myPingActive);
+    this.syncHomes();
     this.syncMarkers();
     this.syncActivePings(myPingActive);
     this.followFocusedPerson();
@@ -941,6 +952,76 @@ export class MapView {
     }
   }
 
+  private syncHomes() {
+    const map = this.map;
+    if (!map) return;
+
+    // One house icon per user (pick the most recently detected home if a user has multiple devices)
+    const homesByUser = new Map<
+      string,
+      { userId: string; callsign: string; isMe: boolean; color: string; lat: number; lon: number; detectedAtMs: number }
+    >();
+    for (const p of this.people) {
+      if (!p.home) continue;
+      const existing = homesByUser.get(p.userId);
+      if (!existing || p.home.detectedAtMs >= existing.detectedAtMs) {
+        homesByUser.set(p.userId, {
+          userId: p.userId,
+          callsign: p.callsign,
+          isMe: p.isMe,
+          color: p.color,
+          lat: p.home.lat,
+          lon: p.home.lon,
+          detectedAtMs: p.home.detectedAtMs,
+        });
+      }
+    }
+
+    const seen = new Set<string>();
+    for (const [uid, h] of homesByUser) {
+      seen.add(uid);
+      let hp = this.homeMarkers.get(uid);
+      if (!hp) {
+        const el = document.createElement("div");
+        el.className = "map-home";
+        el.innerHTML =
+          '<div class="map-home-icon"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="square" stroke-linejoin="miter"><path d="M3 10.5L12 3l9 7.5"/><path d="M5.5 9.5V20h13V9.5"/><path d="M9.5 20v-6h5v6"/></svg></div><div class="map-home-label"></div>';
+        const label = el.querySelector(".map-home-label") as HTMLElement;
+        const marker = new maplibregl.Marker({ element: el, anchor: "center" })
+          .setLngLat([h.lon, h.lat])
+          .addTo(map);
+        el.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const cur = homesByUser.get(uid) ?? h;
+          this.unlockFocus();
+          this.programmaticMove = true;
+          map.flyTo({
+            center: [cur.lon, cur.lat],
+            zoom: Math.max(map.getZoom(), 15),
+            speed: 1.4,
+            curve: 1.42,
+            essential: true,
+          });
+        });
+        hp = { marker, el, label };
+        this.homeMarkers.set(uid, hp);
+      }
+      hp.marker.setLngLat([h.lon, h.lat]);
+      hp.el.style.setProperty("--c", h.color);
+      hp.label.textContent = h.isMe ? "MY HOME" : `@${h.callsign}'s HOME`;
+      hp.el.title = h.isMe
+        ? `Your detected home (8h+/day)`
+        : `@${h.callsign}'s detected home (8h+/day)`;
+    }
+
+    for (const [uid, hp] of this.homeMarkers) {
+      if (!seen.has(uid)) {
+        hp.marker.remove();
+        this.homeMarkers.delete(uid);
+      }
+    }
+  }
+
   private syncMarkers() {
     const map = this.map;
     if (!map) return;
@@ -968,12 +1049,15 @@ export class MapView {
       }
       const ageSec = Math.max(0, Math.floor((now - p.ts) / 1000));
       const isStale = !p.isMe && ageSec >= 60;
-      const baseLabel = p.simulated ? `${p.label} [SIM]` : p.label;
+      const atHome = Boolean(p.home && approxDistanceM(p.lat, p.lon, p.home.lat, p.home.lon) <= 120);
+      const baseLabel = `${p.simulated ? `${p.label} [SIM]` : p.label}${atHome ? " ⌂" : ""}`;
       pin.marker.setLngLat([p.lon, p.lat]);
       pin.el.style.setProperty("--c", p.color);
       pin.label.textContent = isStale ? `${baseLabel} · ${formatStaleDuration(ageSec)}` : baseLabel;
       pin.el.title = isStale
         ? `${p.title} · Last position (not updated for ${formatStaleDuration(ageSec)})`
+        : atHome
+        ? `${p.title} · At Home`
         : p.title;
       pin.el.classList.toggle("me", p.isMe);
       pin.el.classList.toggle("sim", p.simulated);
@@ -1042,11 +1126,17 @@ export class MapView {
     const ageSec = Math.max(0, Math.floor((Date.now() - p.ts) / 1000));
     const ageTxt = ageSec < 60 ? `${ageSec}s ago` : `${formatStaleDuration(ageSec)} ago`;
     const isStale = !p.isMe && ageSec >= 60;
+    const atHome = Boolean(p.home && approxDistanceM(p.lat, p.lon, p.home.lat, p.home.lon) <= 120);
 
     this.pinCardEl.style.setProperty("--c", p.color);
     const srcHtml = p.simulated
       ? `<span class="src-badge sim">SOURCE: SIMULATED LOCATION</span>`
       : `<span class="src-badge real">SOURCE: REAL GPS</span>`;
+    const homeHtml = atHome
+      ? `<span class="src-badge home-badge">⌂ AT HOME</span>`
+      : p.home
+      ? `<span class="src-badge home-badge">⌂ HOME KNOWN (8H+/DAY)</span>`
+      : "";
     const staleHtml = isStale
       ? `<span class="src-badge stale-warn">⏱ LAST POSITION · GPS NOT UPDATED FOR ${escapeMapHtml(
           formatStaleDuration(ageSec).toUpperCase()
@@ -1063,6 +1153,7 @@ export class MapView {
       </div>
       <div class="map-pin-card-meta">
         ${srcHtml}
+        ${homeHtml}
         ${staleHtml}
         <span>POS ${p.lat.toFixed(5)}, ${p.lon.toFixed(5)}</span>
         <span>${escapeMapHtml(p.detail)} · ${ageTxt}</span>
@@ -1221,6 +1312,16 @@ export class MapView {
       }, 9000);
     }
   }
+}
+
+function approxDistanceM(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const rad = Math.PI / 180;
+  const dLat = (lat2 - lat1) * rad;
+  const dLon = (lon2 - lon1) * rad;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLon / 2) ** 2;
+  return 6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
 function formatStaleDuration(ageSec: number): string {

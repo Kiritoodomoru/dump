@@ -1207,6 +1207,9 @@ class DumpApp {
         ts: t.ts_ms,
         isMe: false,
         simulated: Boolean(t.simulated),
+        home: t.home
+          ? { lat: t.home.lat, lon: t.home.lon, detectedAtMs: t.home.detected_at_ms }
+          : null,
       };
     });
 
@@ -1226,6 +1229,13 @@ class DumpApp {
         ts: snap.my_location.ts_ms,
         isMe: true,
         simulated: isSim,
+        home: snap.my_home
+          ? {
+              lat: snap.my_home.lat,
+              lon: snap.my_home.lon,
+              detectedAtMs: snap.my_home.detected_at_ms,
+            }
+          : null,
       });
     }
     return people;
