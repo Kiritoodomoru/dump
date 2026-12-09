@@ -11,6 +11,7 @@ import {
   type MapPingInput,
 } from "./map";
 import { avatarInitials, contrastInkForHex } from "./cluster";
+import { openAvatarCropper } from "./avatarCropper";
 import type {
   ClientSnapshot,
   GroupSummary,
@@ -2188,7 +2189,8 @@ class DumpApp {
       if (!file) return;
       try {
         this.userModalError = "";
-        const dataUrl = await compressAvatarFile(file);
+        const dataUrl = await openAvatarCropper(file);
+        if (!dataUrl) return;
         await dumpApi.setMyAvatar(dataUrl);
         this.saveLocalAvatar(dataUrl);
         this.pushLog("ok", "Updated your profile photo.");
@@ -3653,42 +3655,6 @@ async function compressImageFile(file: File): Promise<string> {
   }
   if (out.length > 1.9 * 1024 * 1024) {
     throw new Error("Compressed image still exceeds 1.9 MB");
-  }
-  return out;
-}
-
-async function compressAvatarFile(file: File): Promise<string> {
-  const rawUrl = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result ?? ""));
-    reader.onerror = () => reject(new Error("Failed to read photo file"));
-    reader.readAsDataURL(file);
-  });
-
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const el = new Image();
-    el.onload = () => resolve(el);
-    el.onerror = () => reject(new Error("Invalid or unsupported image format"));
-    el.src = rawUrl;
-  });
-
-  const nw = img.naturalWidth || img.width;
-  const nh = img.naturalHeight || img.height;
-  const side = Math.min(nw, nh);
-  const sx = Math.floor((nw - side) / 2);
-  const sy = Math.floor((nh - side) / 2);
-
-  const size = 128;
-  const canvas = document.createElement("canvas");
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("Canvas 2D unavailable");
-  ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
-
-  const out = canvas.toDataURL("image/jpeg", 0.8);
-  if (!isSafeImageDataUrl(out) || out.length > 240_000) {
-    throw new Error("Profile photo could not be compressed");
   }
   return out;
 }
