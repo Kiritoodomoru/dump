@@ -530,6 +530,7 @@ interface Pin {
 
 const WORLD_CENTER: [number, number] = [12, 20];
 const DEFAULT_WORLD_ZOOM = 1.2;
+const PIN_LABEL_MIN_ZOOM = 11;
 
 export class MapView {
   readonly el: HTMLDivElement;
@@ -560,6 +561,7 @@ export class MapView {
   >();
   private people: MapPerson[] = [];
   private focusedKey: string | null = null;
+  private focusedHomeUserId: string | null = null;
   private lockedZoom: number | null = null;
   private lastFollowedPos: { key: string; lat: number; lon: number } | null = null;
   private programmaticMove = false;
@@ -749,17 +751,19 @@ export class MapView {
     map.touchZoomRotate.disableRotation();
     map.addControl(new maplibregl.ScaleControl({ unit: "metric" }), "bottom-left");
     this.lastZoom = map.getZoom();
+    this.syncLabelVisibility();
     map.on("dragstart", (ev) => {
       if (ev.originalEvent) {
         this.userMovedMap = true;
         this.programmaticMove = false;
-        if (this.focusedKey) this.unlockFocus();
+        if (this.focusedKey || this.focusedHomeUserId) this.unlockFocus();
       }
     });
     map.on("zoom", (ev) => {
       const z = map.getZoom();
       const zoomedOut = z < this.lastZoom - 0.001;
       this.lastZoom = z;
+      this.syncLabelVisibility();
       if (ev.originalEvent && this.programmaticMove) {
         this.programmaticMove = false;
       }
@@ -775,6 +779,7 @@ export class MapView {
       }
     });
     map.on("moveend", () => {
+      this.syncLabelVisibility();
       if (this.programmaticMove) {
         this.programmaticMove = false;
         if (this.focusedKey) {
@@ -991,6 +996,8 @@ export class MapView {
           ev.stopPropagation();
           const cur = homesByUser.get(uid) ?? h;
           this.unlockFocus();
+          this.focusedHomeUserId = uid;
+          this.syncFocusedClasses();
           this.programmaticMove = true;
           map.flyTo({
             center: [cur.lon, cur.lat],
@@ -1005,6 +1012,7 @@ export class MapView {
       }
       hp.marker.setLngLat([h.lon, h.lat]);
       hp.el.style.setProperty("--c", h.color);
+      hp.el.classList.toggle("focused", this.focusedHomeUserId === uid);
       hp.label.textContent = h.isMe ? "MY HOME" : `@${h.callsign}'s HOME`;
       hp.el.title = h.isMe
         ? `Your detected home (8h+/day)`
@@ -1060,6 +1068,7 @@ export class MapView {
       pin.el.classList.toggle("me", p.isMe);
       pin.el.classList.toggle("sim", p.simulated);
       pin.el.classList.toggle("stale", isStale);
+      pin.el.classList.toggle("focused", this.focusedKey === p.key);
     }
 
     for (const [key, pin] of this.markers) {
@@ -1070,11 +1079,27 @@ export class MapView {
     }
   }
 
+  private syncLabelVisibility() {
+    if (!this.map) return;
+    this.el.classList.toggle("labels-hidden", this.map.getZoom() < PIN_LABEL_MIN_ZOOM);
+  }
+
+  private syncFocusedClasses() {
+    for (const [key, pin] of this.markers) {
+      pin.el.classList.toggle("focused", this.focusedKey === key);
+    }
+    for (const [uid, hp] of this.homeMarkers) {
+      hp.el.classList.toggle("focused", this.focusedHomeUserId === uid);
+    }
+  }
+
   private unlockFocus() {
     this.focusedKey = null;
+    this.focusedHomeUserId = null;
     this.lockedZoom = null;
     this.lastFollowedPos = null;
     this.pinCardEl.classList.add("hidden");
+    this.syncFocusedClasses();
   }
 
   private followFocusedPerson(force = false) {
@@ -1105,7 +1130,9 @@ export class MapView {
     const p = this.people.find((x) => x.key === key);
     if (!p) return;
     this.focusedKey = key;
+    this.focusedHomeUserId = null;
     this.lastFollowedPos = { key: p.key, lat: p.lat, lon: p.lon };
+    this.syncFocusedClasses();
     this.flyToKey(key, 15);
     this.refreshPinCard();
   }

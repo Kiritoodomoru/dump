@@ -1333,6 +1333,7 @@ button.ping-alert {
   letter-spacing: 0.04em;
   white-space: nowrap;
   pointer-events: none;
+  transition: opacity 0.16s ease;
 }
 
 .map-pin {
@@ -1386,6 +1387,18 @@ button.ping-alert {
   font-size: 11px;
   white-space: nowrap;
   pointer-events: none;
+  transition: opacity 0.16s ease;
+}
+
+.map-pin.focused,
+.map-home.focused {
+  z-index: 4;
+}
+
+.map-view.labels-hidden .map-pin:not(.focused) .map-pin-label,
+.map-view.labels-hidden .map-home:not(.focused) .map-home-label {
+  opacity: 0;
+  visibility: hidden;
 }
 
 /* Ping: flashing rings at the sender's position */
