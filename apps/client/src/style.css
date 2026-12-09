@@ -1298,7 +1298,9 @@ button.ping-alert {
 
 /* People on the map */
 .map-home {
-  position: relative;
+  position: absolute;
+  top: 0;
+  left: 0;
   width: 28px;
   height: 28px;
   cursor: pointer;
@@ -1334,7 +1336,9 @@ button.ping-alert {
 }
 
 .map-pin {
-  position: relative;
+  position: absolute;
+  top: 0;
+  left: 0;
   width: 16px;
   height: 16px;
   cursor: pointer;
@@ -1386,7 +1390,9 @@ button.ping-alert {
 
 /* Ping: flashing rings at the sender's position */
 .map-ping {
-  position: relative;
+  position: absolute;
+  top: 0;
+  left: 0;
   width: 0;
   height: 0;
   pointer-events: none;
