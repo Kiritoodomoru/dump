@@ -1356,7 +1356,18 @@ button.ping-alert {
   display: flex;
   align-items: center;
   justify-content: center;
+  overflow: hidden;
   box-shadow: 0 3px 12px rgba(0, 0, 0, 0.72), 0 0 10px color-mix(in srgb, var(--c) 45%, transparent);
+}
+
+.map-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+  display: block;
+  pointer-events: none;
+  user-select: none;
 }
 
 .map-pin-initials {
@@ -1457,6 +1468,7 @@ button.ping-alert {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  overflow: hidden;
   font-size: 10.5px;
   font-weight: 800;
   line-height: 1;
@@ -1557,6 +1569,7 @@ button.ping-alert {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  overflow: hidden;
   font-size: 10.5px;
   font-weight: 800;
   line-height: 1;
@@ -1838,4 +1851,265 @@ button.ping-alert {
 .friend-modal-actions button {
   flex: 1;
   padding: 8px 10px;
+}
+
+/* Topbar circular user profile icon button */
+.topbar button.topbar-avatar-btn {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 50%;
+  border: 2px solid #ffffff;
+  background: var(--c, var(--accent));
+  color: var(--ink, #050806);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  flex: 0 0 auto;
+  box-shadow: 0 0 8px color-mix(in srgb, var(--c, var(--accent)) 40%, transparent);
+}
+
+.topbar button.topbar-avatar-btn:hover,
+.topbar button.topbar-avatar-btn.active {
+  border-color: var(--accent);
+  background: var(--c, var(--accent));
+  color: var(--ink, #050806);
+  box-shadow: 0 0 12px var(--accent);
+}
+
+.topbar-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+  display: block;
+}
+
+.topbar-avatar-initials {
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: 0.02em;
+}
+
+/* Profile, Settings & Credits Modal */
+.user-modal {
+  max-width: 460px;
+  max-height: 88vh;
+  overflow: hidden;
+}
+
+.user-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.user-profile-hero {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.user-modal-avatar {
+  flex: 0 0 auto;
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  border: 3px solid #ffffff;
+  background: var(--c, var(--accent));
+  color: var(--ink, #050806);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.7);
+}
+
+.user-modal-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+  display: block;
+}
+
+.user-modal-avatar-initials {
+  font-size: 22px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.user-profile-meta {
+  flex: 1 1 0%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.user-profile-name {
+  color: var(--accent);
+  font-size: 15px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.user-profile-sub {
+  color: var(--fg-dim);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.user-profile-sub strong {
+  color: var(--fg);
+}
+
+.user-photo-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.user-photo-actions button {
+  font-size: 11px;
+  padding: 3px 8px;
+}
+
+.user-modal-section {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.user-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.user-section-head button {
+  font-size: 11px;
+  padding: 2px 8px;
+}
+
+.user-section-label {
+  color: var(--warn);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+.user-theme-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.user-theme-grid button {
+  font-size: 11px;
+  padding: 6px 4px;
+  text-align: center;
+}
+
+.user-link-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.user-link-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.user-link-actions button {
+  flex: 0 0 auto;
+  font-size: 11px;
+  padding: 3px 10px;
+}
+
+.user-devices-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.user-device-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.user-device-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+
+.user-dev-plat {
+  color: var(--fg-dim);
+  font-size: 10.5px;
+}
+
+.user-dev-tag {
+  color: var(--fg-dim);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.user-dev-actions {
+  display: flex;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.user-device-row button {
+  font-size: 10.5px;
+  padding: 2px 7px;
+  flex: 0 0 auto;
+}
+
+.user-device-row button.danger-btn {
+  border-color: var(--err);
+  color: var(--err);
+}
+
+.user-device-row button.danger-btn:hover {
+  background: var(--err);
+  color: var(--bg);
+}
+
+.user-hint {
+  color: var(--fg-dim);
+  font-size: 10.5px;
+  line-height: 1.35;
+}
+
+.user-credits-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
 }

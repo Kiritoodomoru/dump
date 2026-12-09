@@ -159,6 +159,9 @@ export const dumpApi = {
 
   setMyColor: (color: string) => invoke<void>("set_my_color", { color }),
 
+  setMyAvatar: (avatarDataUrl: string | null) =>
+    invoke<string | null>("set_my_avatar", { avatarDataUrl }),
+
   setTheme: (theme: string) => invoke<string>("set_theme", { theme }),
 
   onPing: (cb: (ev: PingEvent) => void): Promise<UnlistenFn> =>

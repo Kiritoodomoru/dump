@@ -398,6 +398,9 @@ pub struct LocationPayload {
     /// Automatically detected home position (spent >= 8 hours in a single day at this spot).
     #[serde(default)]
     pub home: Option<HomeLocation>,
+    /// Compact compressed profile photo data URL (`data:image/...`), shown on map pins & cluster pills.
+    #[serde(default)]
+    pub avatar_data_url: Option<String>,
 }
 
 // --- WebSocket Protocol ---

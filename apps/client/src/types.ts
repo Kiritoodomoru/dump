@@ -106,6 +106,7 @@ export interface LiveDeviceTelemetry {
   color?: string | null;
   simulated?: boolean;
   home?: HomeLocation | null;
+  avatar_data_url?: string | null;
 }
 
 export interface PingEvent {
@@ -158,6 +159,7 @@ export interface ClientSnapshot {
   locations: Record<string, LiveDeviceTelemetry>;
   my_location: MyLocation | null;
   my_home?: HomeLocation | null;
+  my_avatar?: string | null;
 }
 
 export interface CreateCodeResponse {

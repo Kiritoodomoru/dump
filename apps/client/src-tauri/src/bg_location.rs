@@ -250,6 +250,7 @@ pub async fn publish_background_location(
                                                 color: sanitize_hex_color(loc.color),
                                                 simulated: loc.simulated,
                                                 home: loc.home,
+                                                avatar_data_url: loc.avatar_data_url,
                                             },
                                         );
                                         profile_dirty = true;
@@ -310,6 +311,7 @@ pub async fn publish_background_location(
             } else {
                 None
             },
+            avatar_data_url: profile.my_avatar.clone(),
         };
         if let Ok(plain) = serde_json::to_vec(&payload) {
             for dev in &peer.devices {
@@ -340,6 +342,7 @@ pub async fn publish_background_location(
         color: sanitize_hex_color(profile.my_color.clone()),
         simulated: false,
         home: profile.my_home.clone(),
+        avatar_data_url: profile.my_avatar.clone(),
     };
     if let Ok(plain) = serde_json::to_vec(&own_payload) {
         for my_dev in &profile.cached_own_devices {

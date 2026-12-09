@@ -247,6 +247,14 @@ async fn set_my_color(engine: State<'_, Arc<ClientEngine>>, color: String) -> Re
 }
 
 #[tauri::command]
+async fn set_my_avatar(
+    engine: State<'_, Arc<ClientEngine>>,
+    avatar_data_url: Option<String>,
+) -> Result<Option<String>, String> {
+    engine.set_my_avatar(avatar_data_url).await
+}
+
+#[tauri::command]
 async fn set_theme(engine: State<'_, Arc<ClientEngine>>, theme: String) -> Result<String, String> {
     engine.set_theme(theme).await
 }
@@ -307,6 +315,7 @@ pub fn run() {
             send_ping,
             get_device_location,
             set_my_color,
+            set_my_avatar,
             set_theme,
         ])
         .run(tauri::generate_context!())

@@ -59,6 +59,8 @@ pub struct LiveDeviceTelemetry {
     pub simulated: bool,
     #[serde(default)]
     pub home: Option<HomeLocation>,
+    #[serde(default)]
+    pub avatar_data_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +96,8 @@ pub struct StoredProfile {
     pub my_home: Option<HomeLocation>,
     #[serde(default)]
     pub dwell_buckets: Vec<DwellBucket>,
+    #[serde(default)]
+    pub my_avatar: Option<String>,
 }
 
 /// Records real GPS dwell time at `(lat, lon)` for the current local calendar day.

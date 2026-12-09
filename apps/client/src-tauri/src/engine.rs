@@ -86,6 +86,8 @@ pub struct ClientSnapshot {
     pub my_location: Option<MyLocation>,
     #[serde(default)]
     pub my_home: Option<HomeLocation>,
+    #[serde(default)]
+    pub my_avatar: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,6 +265,7 @@ impl ClientEngine {
             locations: guard.locations.clone(),
             my_location: guard.my_location.clone(),
             my_home: guard.profile.as_ref().and_then(|p| p.my_home.clone()),
+            my_avatar: guard.profile.as_ref().and_then(|p| p.my_avatar.clone()),
         }
     }
 
@@ -357,6 +360,7 @@ impl ClientEngine {
             cached_own_devices: auth.own_devices.clone(),
             my_home: None,
             dwell_buckets: Vec::new(),
+            my_avatar: None,
         };
         self.store.save(&profile)?;
 
@@ -1020,6 +1024,7 @@ impl ClientEngine {
                         } else {
                             None
                         },
+                        avatar_data_url: profile.my_avatar.clone(),
                     };
                     if let Ok(plain) = serde_json::to_vec(&payload) {
                         for dev in &peer.devices {
@@ -1051,6 +1056,7 @@ impl ClientEngine {
                     color: sanitize_hex_color(profile.my_color.clone()),
                     simulated,
                     home: profile.my_home.clone(),
+                    avatar_data_url: profile.my_avatar.clone(),
                 };
                 if let Ok(plain) = serde_json::to_vec(&own_payload) {
                     for my_dev in &guard.own_devices {
@@ -1283,6 +1289,56 @@ impl ClientEngine {
             }
         }
         Ok(())
+    }
+
+    pub async fn set_my_avatar(
+        &self,
+        avatar_data_url: Option<String>,
+    ) -> Result<Option<String>, String> {
+        let cleaned = match avatar_data_url {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if !trimmed.starts_with("data:image/") {
+                    return Err("Unsupported profile photo format".into());
+                } else if trimmed.len() > 250_000 {
+                    return Err("Profile photo is too large (max 250 KB)".into());
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+        };
+
+        let my_loc = {
+            let mut guard = self.inner.write().await;
+            let p = guard
+                .profile
+                .as_mut()
+                .ok_or_else(|| "Not logged in".to_string())?;
+            p.my_avatar = cleaned.clone();
+            let _ = self.store.save(p);
+            guard.my_location.clone()
+        };
+
+        // Re-publish immediately so friends see the new profile photo on their map
+        if let Some(l) = my_loc {
+            let _ = self
+                .publish_location_with_ts(
+                    l.lat,
+                    l.lon,
+                    l.accuracy_m,
+                    l.heading_deg,
+                    l.speed_mps,
+                    l.simulated,
+                    l.ts_ms,
+                )
+                .await;
+        } else {
+            self.emit_snapshot().await;
+        }
+        Ok(cleaned)
     }
 
     pub async fn get_device_location(&self) -> Result<DeviceLocationFix, String> {
@@ -2125,6 +2181,7 @@ impl ClientEngine {
                                     color: sanitize_hex_color(loc.color.clone()),
                                     simulated: loc.simulated,
                                     home: loc.home,
+                                    avatar_data_url: loc.avatar_data_url,
                                 };
                                 recompute_relative(&mut telem, my_loc.as_ref());
                                 // Only overwrite stored position if incoming timestamp is >= stored timestamp

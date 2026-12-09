@@ -10,6 +10,7 @@ import {
   type MapPerson,
   type MapPingInput,
 } from "./map";
+import { avatarInitials, contrastInkForHex } from "./cluster";
 import type {
   ClientSnapshot,
   GroupSummary,
@@ -78,6 +79,12 @@ class DumpApp {
   private pendingImageDataUrl: string | null = null;
   private pendingImageLabel = "";
   private lightboxSrc: string | null = null;
+  private appVersion = "1.9.9";
+  private showUserModal = false;
+  private userModalLinkCode: string | null = null;
+  private userModalLinkCopied = false;
+  private userModalLinkBusy = false;
+  private userModalError = "";
   private friendModal:
     | { kind: "request"; code: string; copied: boolean }
     | { kind: "add"; value: string; error: string; busy: boolean }
@@ -158,7 +165,8 @@ class DumpApp {
   }
 
   public async init() {
-    const ver = await dumpApi.getAppVersion().catch(() => "1.5.0");
+    const ver = await dumpApi.getAppVersion().catch(() => "1.9.9");
+    this.appVersion = ver;
     this.pushLog("info", `DUMP v${ver} initialized. Type /help for terminal commands.`);
     void this.ensureNotificationPermission();
     await dumpApi.onState((snap) => {
@@ -201,9 +209,14 @@ class DumpApp {
       this.render();
     });
     window.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape" && (this.contextMenu || this.lightboxSrc || this.friendModal)) {
+      if (
+        ev.key === "Escape" &&
+        (this.contextMenu || this.lightboxSrc || this.friendModal || this.showUserModal)
+      ) {
         this.contextMenu = null;
         this.lightboxSrc = null;
+        this.showUserModal = false;
+        this.pendingDeleteDeviceId = null;
         if (this.friendModal && !(this.friendModal.kind === "add" && this.friendModal.busy)) {
           this.friendModal = null;
         }
@@ -653,6 +666,7 @@ class DumpApp {
       !this.contextMenu &&
       !this.lightboxSrc &&
       !this.friendModal &&
+      !this.showUserModal &&
       !this.showGroupCreate &&
       !this.buildUpdateBannerHtml() &&
       !this.root.querySelector(".update-banner")
@@ -721,6 +735,13 @@ class DumpApp {
       this.mobileTab,
       Boolean(this.contextMenu),
       Boolean(this.lightboxSrc),
+      this.showUserModal,
+      this.userModalLinkCode ?? "",
+      this.userModalLinkCopied,
+      this.userModalLinkBusy,
+      this.userModalError,
+      snap.my_avatar ? snap.my_avatar.length : 0,
+      this.themeIdx,
       this.friendModal
         ? `${this.friendModal.kind}:${
             this.friendModal.kind === "request"
@@ -831,7 +852,7 @@ class DumpApp {
             <button id="btn-loc-mode" class="${locModeActive ? "active" : ""}" title="${escapeHtml(locModeTitle)}">${locModeLabel}</button>
             <button id="btn-map" class="${this.showMap ? "active" : ""} ${hasPingAlert ? "ping-alert" : ""}">${mapBtnLabel}</button>
             <button id="btn-info" class="${infoActive ? "active" : ""}">INFO</button>
-            <button id="btn-theme">THEME</button>
+            ${this.buildTopbarAvatarButtonHtml()}
           </div>
         </header>
         ${this.buildUpdateBannerHtml()}
@@ -985,6 +1006,7 @@ class DumpApp {
       ${this.buildContextMenuHtml()}
       ${this.buildLightboxHtml()}
       ${this.buildFriendModalHtml()}
+      ${this.buildUserModalHtml()}
     `;
 
     // Restore prompt text & focus (MainActivity blurs activeElement when Android IME is
@@ -1220,6 +1242,7 @@ class DumpApp {
         home: t.home
           ? { lat: t.home.lat, lon: t.home.lon, detectedAtMs: t.home.detected_at_ms }
           : null,
+        avatarUrl: t.avatar_data_url ?? null,
       };
     });
 
@@ -1246,6 +1269,7 @@ class DumpApp {
               detectedAtMs: snap.my_home.detected_at_ms,
             }
           : null,
+        avatarUrl: this.getMyAvatarUrl(),
       });
     }
     return people;
@@ -2134,9 +2158,115 @@ class DumpApp {
       this.render();
     });
 
-    this.root.querySelector("#btn-theme")?.addEventListener("click", () => {
-      this.setTheme(this.themeIdx + 1);
-      this.pushLog("info", `Switched terminal theme to "${THEMES[this.themeIdx]}".`);
+    this.root.querySelector("#btn-user-menu")?.addEventListener("click", () => {
+      this.showUserModal = !this.showUserModal;
+      this.userModalError = "";
+      this.pendingDeleteDeviceId = null;
+      this.render();
+    });
+
+    this.root.querySelector("#user-modal-backdrop")?.addEventListener("click", (ev) => {
+      if (ev.target !== ev.currentTarget) return;
+      this.showUserModal = false;
+      this.pendingDeleteDeviceId = null;
+      this.render();
+    });
+
+    this.root.querySelector("#btn-user-modal-close")?.addEventListener("click", () => {
+      this.showUserModal = false;
+      this.pendingDeleteDeviceId = null;
+      this.render();
+    });
+
+    const avatarFileInput = this.root.querySelector("#avatar-file-input") as HTMLInputElement | null;
+    this.root.querySelector("#btn-avatar-change")?.addEventListener("click", () => {
+      avatarFileInput?.click();
+    });
+    avatarFileInput?.addEventListener("change", async () => {
+      const file = avatarFileInput.files?.[0];
+      avatarFileInput.value = "";
+      if (!file) return;
+      try {
+        this.userModalError = "";
+        const dataUrl = await compressAvatarFile(file);
+        await dumpApi.setMyAvatar(dataUrl);
+        this.saveLocalAvatar(dataUrl);
+        this.pushLog("ok", "Updated your profile photo.");
+      } catch (err) {
+        this.userModalError = String(err);
+        this.pushLog("err", `Profile photo error: ${String(err)}`);
+      }
+      this.render();
+    });
+
+    this.root.querySelector("#btn-avatar-remove")?.addEventListener("click", async () => {
+      try {
+        this.userModalError = "";
+        await dumpApi.setMyAvatar(null);
+        this.saveLocalAvatar(null);
+        this.pushLog("info", "Removed your profile photo.");
+      } catch (err) {
+        this.userModalError = String(err);
+      }
+      this.render();
+    });
+
+    this.root.querySelectorAll<HTMLElement>("[data-set-theme]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const idx = Number(el.dataset.setTheme);
+        if (!Number.isFinite(idx) || idx < 0 || idx >= THEMES.length) return;
+        this.setTheme(idx);
+        this.pushLog("info", `Switched terminal theme to "${THEMES[this.themeIdx]}".`);
+        this.render();
+      });
+    });
+
+    this.root.querySelector("#btn-user-add-device")?.addEventListener("click", async () => {
+      if (this.userModalLinkBusy) return;
+      this.userModalLinkBusy = true;
+      this.userModalError = "";
+      this.userModalLinkCopied = false;
+      this.render();
+      try {
+        const res = await dumpApi.createRedeemCode("LINK");
+        this.userModalLinkCode = res.code;
+        this.pushLog("code", `DEVICE LINK CODE (single-use, 5m):\n${res.code}`);
+      } catch (err) {
+        this.userModalError = String(err);
+      } finally {
+        this.userModalLinkBusy = false;
+      }
+      this.render();
+    });
+
+    this.root.querySelector("#btn-user-copy-link")?.addEventListener("click", async () => {
+      const code = this.userModalLinkCode;
+      if (!code) return;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(code);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = code;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+        }
+        this.userModalLinkCopied = true;
+        this.pushLog("ok", `Copied link code ${code} to clipboard.`);
+      } catch {
+        this.userModalError = `Copy failed — select manually: ${code}`;
+      }
+      this.render();
+    });
+
+    this.root.querySelector("#btn-user-check-update")?.addEventListener("click", async () => {
+      this.showUserModal = false;
+      this.render();
+      await this.checkUpdates(false);
       this.render();
     });
 
@@ -3242,6 +3372,185 @@ class DumpApp {
       this.render();
     }
   }
+
+  private getMyAvatarUrl(): string | null {
+    const snapAvatar = this.snapshot?.my_avatar;
+    if (snapAvatar && isSafeImageDataUrl(snapAvatar)) return snapAvatar;
+    const uid = this.snapshot?.session?.user_id;
+    if (!uid) return null;
+    try {
+      const cached = localStorage.getItem(`dump_avatar_${uid}`);
+      if (cached && isSafeImageDataUrl(cached)) return cached;
+    } catch {
+      // Ignore storage errors.
+    }
+    return null;
+  }
+
+  private saveLocalAvatar(dataUrl: string | null) {
+    const uid = this.snapshot?.session?.user_id;
+    if (!uid) return;
+    try {
+      if (dataUrl) {
+        localStorage.setItem(`dump_avatar_${uid}`, dataUrl);
+      } else {
+        localStorage.removeItem(`dump_avatar_${uid}`);
+      }
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
+  private buildTopbarAvatarButtonHtml(): string {
+    const snap = this.snapshot;
+    const session = snap?.session;
+    if (!snap || !session) return "";
+    const color = this.myMapColor();
+    const ink = contrastInkForHex(color);
+    const avatar = this.getMyAvatarUrl();
+    const inner = avatar
+      ? `<img class="topbar-avatar-img" src="${avatar}" alt="@${escapeHtml(session.callsign)}" />`
+      : `<span class="topbar-avatar-initials">${escapeHtml(avatarInitials(session.callsign))}</span>`;
+    return `<button type="button" id="btn-user-menu" class="topbar-avatar-btn ${this.showUserModal ? "active" : ""}" style="--c:${color};--ink:${ink}" title="@${escapeHtml(session.callsign)} — Profile, Settings & Credits">${inner}</button>`;
+  }
+
+  private buildUserModalHtml(): string {
+    if (!this.showUserModal || !this.snapshot?.session) return "";
+    const snap = this.snapshot;
+    const session = snap.session!;
+    const color = this.myMapColor();
+    const ink = contrastInkForHex(color);
+    const avatar = this.getMyAvatarUrl();
+    const avatarInner = avatar
+      ? `<img class="user-modal-avatar-img" src="${avatar}" alt="@${escapeHtml(session.callsign)}" />`
+      : `<span class="user-modal-avatar-initials">${escapeHtml(avatarInitials(session.callsign))}</span>`;
+
+    const myBroughtBy = session.invited_by_callsign
+      ? `@${session.invited_by_callsign}`
+      : "ROOT (Founder)";
+    const myInvited = session.invited_count ?? 0;
+
+    const themeButtonsHtml = THEMES.map(
+      (name, idx) =>
+        `<button type="button" data-set-theme="${idx}" class="${this.themeIdx === idx ? "active" : ""}">${name.toUpperCase()}</button>`
+    ).join("");
+
+    const primaryDevice = snap.own_devices[0] ?? null;
+    const isPrimaryDevice =
+      primaryDevice !== null && primaryDevice.device_id === session.device_id;
+
+    const deviceRowsHtml = snap.own_devices
+      .map((d) => {
+        const isFirst = primaryDevice !== null && d.device_id === primaryDevice.device_id;
+        const isThis = d.device_id === session.device_id;
+        const canDelete = isPrimaryDevice && !isThis;
+        const isConfirming = canDelete && this.pendingDeleteDeviceId === d.device_id;
+        const tags = [isFirst ? "FIRST" : "", isThis ? "THIS" : ""].filter(Boolean).join(" · ");
+        const actionHtml = !canDelete
+          ? `<span class="user-dev-tag">${escapeHtml(tags || (d.online ? "ONLINE" : "OFFLINE"))}</span>`
+          : isConfirming
+          ? `<div class="user-dev-actions">
+               <button type="button" data-confirm-del-device="${d.device_id}" class="danger-btn">CONFIRM</button>
+               <button type="button" data-cancel-del-device="1">CANCEL</button>
+             </div>`
+          : `<button type="button" data-del-device="${d.device_id}" class="danger-btn">DELETE</button>`;
+        return `
+          <div class="user-device-row">
+            <div class="user-device-info">
+              <span class="dot ${d.online ? "online" : "offline"}">${d.online ? "●" : "○"}</span>
+              <strong>${escapeHtml(d.label)}</strong>
+              <span class="user-dev-plat">[${escapeHtml(d.platform)}]</span>
+              ${tags && canDelete ? `<span class="user-dev-tag">${escapeHtml(tags)}</span>` : ""}
+            </div>
+            ${actionHtml}
+          </div>
+        `;
+      })
+      .join("");
+
+    const linkCodeHtml = this.userModalLinkCode
+      ? `<div class="user-link-box">
+           <div class="friend-code-box" style="font-size:13px;padding:8px;">${escapeHtml(this.userModalLinkCode)}</div>
+           <div class="user-link-actions">
+             <span class="user-hint">Single-use · expires in 5m · open Dump on another device → Link Device</span>
+             <button type="button" id="btn-user-copy-link" class="active">${this.userModalLinkCopied ? "COPIED ✓" : "COPY"}</button>
+           </div>
+         </div>`
+      : "";
+
+    return `
+      <div class="friend-modal-backdrop" id="user-modal-backdrop">
+        <div class="friend-modal user-modal">
+          <div class="friend-modal-head">
+            <span>PROFILE & SETTINGS</span>
+            <button type="button" id="btn-user-modal-close">[×]</button>
+          </div>
+
+          <div class="user-modal-body">
+            <div class="user-profile-hero">
+              <div class="user-modal-avatar" style="--c:${color};--ink:${ink}">${avatarInner}</div>
+              <div class="user-profile-meta">
+                <div class="user-profile-name">@${escapeHtml(session.callsign)}</div>
+                <div class="user-profile-sub">${escapeHtml(session.device_label)} · ${escapeHtml(session.platform)} · FP ${escapeHtml(session.fingerprint)}</div>
+                <div class="user-profile-sub">Brought by <strong>${escapeHtml(myBroughtBy)}</strong> · ${myInvited} friend${myInvited === 1 ? "" : "s"} invited</div>
+                <div class="user-photo-actions">
+                  <input id="avatar-file-input" type="file" accept="image/*" style="display:none" />
+                  <button type="button" id="btn-avatar-change" class="active">CHANGE PHOTO</button>
+                  ${avatar ? `<button type="button" id="btn-avatar-remove">REMOVE</button>` : ""}
+                </div>
+              </div>
+            </div>
+
+            ${this.userModalError ? `<div class="friend-modal-err">${escapeHtml(this.userModalError)}</div>` : ""}
+
+            <div class="user-modal-section">
+              <div class="user-section-label">THEME</div>
+              <div class="user-theme-grid">${themeButtonsHtml}</div>
+            </div>
+
+            <div class="user-modal-section">
+              <div class="user-section-head">
+                <span class="user-section-label">DEVICE CONTROL (${snap.own_devices.length})</span>
+                <button type="button" id="btn-user-add-device" ${this.userModalLinkBusy ? "disabled" : ""}>${this.userModalLinkBusy ? "MINTING..." : "+ ADD DEVICE"}</button>
+              </div>
+              ${linkCodeHtml}
+              <div class="user-devices-list">${deviceRowsHtml}</div>
+              ${
+                !isPrimaryDevice && snap.own_devices.length > 1 && primaryDevice
+                  ? `<div class="user-hint">Only your first logged device (<strong>${escapeHtml(primaryDevice.label)}</strong>) can delete linked devices.</div>`
+                  : ""
+              }
+            </div>
+
+            <div class="user-modal-section user-credits-section">
+              <div class="user-section-head">
+                <span class="user-section-label">CREDITS & ABOUT</span>
+                <button type="button" id="btn-user-check-update">CHECK UPDATE</button>
+              </div>
+              <div class="user-credits-grid">
+                <div class="profile-row">
+                  <span class="profile-label">APPLICATION</span>
+                  <span class="profile-val"><strong>DUMP</strong> // Terminal Relay</span>
+                </div>
+                <div class="profile-row">
+                  <span class="profile-label">VERSION</span>
+                  <span class="profile-val"><strong>v${escapeHtml(this.appVersion)}</strong></span>
+                </div>
+                <div class="profile-row">
+                  <span class="profile-label">CREATED BY</span>
+                  <span class="profile-val"><strong>Kiritoodomoru</strong></span>
+                </div>
+                <div class="profile-row">
+                  <span class="profile-label">TECH STACK</span>
+                  <span class="profile-val">Rust · Tauri 2 · X25519 E2EE · MapLibre</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
 }
 
 function detectDefaultDeviceLabel(): string {
@@ -3344,6 +3653,42 @@ async function compressImageFile(file: File): Promise<string> {
   }
   if (out.length > 1.9 * 1024 * 1024) {
     throw new Error("Compressed image still exceeds 1.9 MB");
+  }
+  return out;
+}
+
+async function compressAvatarFile(file: File): Promise<string> {
+  const rawUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ""));
+    reader.onerror = () => reject(new Error("Failed to read photo file"));
+    reader.readAsDataURL(file);
+  });
+
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error("Invalid or unsupported image format"));
+    el.src = rawUrl;
+  });
+
+  const nw = img.naturalWidth || img.width;
+  const nh = img.naturalHeight || img.height;
+  const side = Math.min(nw, nh);
+  const sx = Math.floor((nw - side) / 2);
+  const sy = Math.floor((nh - side) / 2);
+
+  const size = 128;
+  const canvas = document.createElement("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Canvas 2D unavailable");
+  ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+
+  const out = canvas.toDataURL("image/jpeg", 0.8);
+  if (!isSafeImageDataUrl(out) || out.length > 240_000) {
+    throw new Error("Profile photo could not be compressed");
   }
   return out;
 }

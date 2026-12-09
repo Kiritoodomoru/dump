@@ -27,6 +27,7 @@ export interface MapPerson {
   isMe: boolean;
   simulated: boolean;
   home?: { lat: number; lon: number; detectedAtMs: number } | null;
+  avatarUrl?: string | null;
 }
 
 export interface MapPingInput {
@@ -1134,8 +1135,25 @@ export class MapView {
         const isStale = !p.isMe && ageSec >= 60;
         const atHome = Boolean(p.home && approxDistanceM(p.lat, p.lon, p.home.lat, p.home.lon) <= 120);
         const baseLabel = `${p.simulated ? `${p.label} [SIM]` : p.label}${atHome ? " ⌂" : ""}`;
-        const initialsEl = pin.el.querySelector(".map-pin-initials") as HTMLElement | null;
-        if (initialsEl) initialsEl.textContent = avatarInitials(p.callsign);
+        const dotEl = pin.el.querySelector(".map-pin-dot") as HTMLElement | null;
+        if (dotEl) {
+          const safePhoto = isSafeAvatarUrl(p.avatarUrl) ? p.avatarUrl! : "";
+          const prevPhoto = dotEl.dataset.avatar ?? "";
+          if (safePhoto) {
+            if (prevPhoto !== safePhoto) {
+              dotEl.dataset.avatar = safePhoto;
+              dotEl.innerHTML = `<img class="map-avatar-img" src="${safePhoto}" alt="" />`;
+            }
+          } else {
+            if (prevPhoto !== "" || !dotEl.querySelector(".map-pin-initials")) {
+              dotEl.dataset.avatar = "";
+              dotEl.innerHTML = `<span class="map-pin-initials">${escapeMapHtml(avatarInitials(p.callsign))}</span>`;
+            } else {
+              const initialsEl = dotEl.querySelector(".map-pin-initials") as HTMLElement | null;
+              if (initialsEl) initialsEl.textContent = avatarInitials(p.callsign);
+            }
+          }
+        }
         pin.marker.setLngLat([p.lon, p.lat]);
         pin.el.style.setProperty("--c", p.color);
         pin.el.style.setProperty("--ink", contrastInkForHex(p.color));
@@ -1153,7 +1171,7 @@ export class MapView {
         seenClusters.add(c.id);
         const preview = c.members.slice(0, 3);
         const sig = `${c.members.length}|${preview
-          .map((m) => `${m.userId}:${m.color}:${m.callsign}`)
+          .map((m) => `${m.userId}:${m.color}:${m.callsign}:${m.avatarUrl ? m.avatarUrl.length : 0}`)
           .join(",")}`;
         let entry = this.clusterMarkers.get(c.id);
         if (!entry) {
@@ -1178,8 +1196,10 @@ export class MapView {
           const avatarsHtml = preview
             .map((m, idx) => {
               const ink = contrastInkForHex(m.color);
-              const init = escapeMapHtml(avatarInitials(m.callsign));
-              return `<span class="map-cluster-avatar" data-avatar-key="${escapeMapHtml(m.key)}" style="--c:${m.color};--ink:${ink};z-index:${3 - idx}">${init}</span>`;
+              const inner = isSafeAvatarUrl(m.avatarUrl)
+                ? `<img class="map-avatar-img" src="${m.avatarUrl}" alt="" />`
+                : escapeMapHtml(avatarInitials(m.callsign));
+              return `<span class="map-cluster-avatar" data-avatar-key="${escapeMapHtml(m.key)}" style="--c:${m.color};--ink:${ink};z-index:${3 - idx}">${inner}</span>`;
             })
             .join("");
           entry.el.innerHTML = `
@@ -1274,7 +1294,9 @@ export class MapView {
     const rowsHtml = members
       .map((p) => {
         const ink = contrastInkForHex(p.color);
-        const init = escapeMapHtml(avatarInitials(p.callsign));
+        const rowAvatarInner = isSafeAvatarUrl(p.avatarUrl)
+          ? `<img class="map-avatar-img" src="${p.avatarUrl}" alt="" />`
+          : escapeMapHtml(avatarInitials(p.callsign));
         const ageSec = Math.max(0, Math.floor((now - p.ts) / 1000));
         const ageTxt = ageSec < 60 ? `${ageSec}s ago` : `${formatStaleDuration(ageSec)} ago`;
         const isStale = !p.isMe && ageSec >= 60;
@@ -1288,7 +1310,7 @@ export class MapView {
           .join(" · ");
         return `
           <div class="map-cluster-row" data-cluster-person="${escapeMapHtml(p.key)}">
-            <span class="map-cluster-row-avatar" style="--c:${p.color};--ink:${ink}">${init}</span>
+            <span class="map-cluster-row-avatar" style="--c:${p.color};--ink:${ink}">${rowAvatarInner}</span>
             <div class="map-cluster-row-info">
               <div class="map-cluster-row-name">
                 <strong style="color:${p.color}">@${escapeMapHtml(p.callsign)}</strong>
@@ -1585,6 +1607,10 @@ export class MapView {
       }, 9000);
     }
   }
+}
+
+function isSafeAvatarUrl(src?: string | null): boolean {
+  return Boolean(src && src.startsWith("data:image/"));
 }
 
 function approxDistanceM(lat1: number, lon1: number, lat2: number, lon2: number): number {
