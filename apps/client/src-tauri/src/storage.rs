@@ -1,5 +1,7 @@
 use dump_crypto::DeviceKeyBundle;
-use dump_protocol::{ChatPayload, GroupChatPayload, LocationPrecision};
+use dump_protocol::{
+    ChatPayload, DeviceInfo, GroupChatPayload, LocationPrecision, PeerSummary,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -14,6 +16,30 @@ pub struct MyLocation {
     pub heading_deg: Option<f32>,
     pub speed_mps: Option<f32>,
     pub ts_ms: i64,
+    #[serde(default)]
+    pub simulated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveDeviceTelemetry {
+    pub user_id: Uuid,
+    pub device_id: Uuid,
+    pub callsign: String,
+    pub device_label: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub accuracy_m: f32,
+    pub heading_deg: Option<f32>,
+    pub speed_mps: Option<f32>,
+    pub precision: LocationPrecision,
+    pub ts_ms: i64,
+    pub distance_m: Option<f64>,
+    pub distance_label: Option<String>,
+    pub bearing_deg: Option<f64>,
+    pub cardinal: Option<String>,
+    pub arrow: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
     #[serde(default)]
     pub simulated: bool,
 }
@@ -41,6 +67,12 @@ pub struct StoredProfile {
     pub theme: Option<String>,
     #[serde(default)]
     pub last_location: Option<MyLocation>,
+    #[serde(default)]
+    pub peer_locations: HashMap<Uuid, LiveDeviceTelemetry>,
+    #[serde(default)]
+    pub cached_peers: Vec<PeerSummary>,
+    #[serde(default)]
+    pub cached_own_devices: Vec<DeviceInfo>,
 }
 
 pub struct ProfileStore {

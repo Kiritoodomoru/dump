@@ -1,5 +1,5 @@
 use crate::location::{resolve_device_location, DeviceLocationFix};
-pub use crate::storage::MyLocation;
+pub use crate::storage::{LiveDeviceTelemetry, MyLocation};
 use crate::storage::{ProfileStore, StoredProfile};
 use chrono::Utc;
 use dump_crypto::{safety_fingerprint, DeviceKeyBundle, CONTEXT_CHAT, CONTEXT_LOCATION};
@@ -29,30 +29,6 @@ use uuid::Uuid;
 
 fn default_true() -> bool {
     true
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LiveDeviceTelemetry {
-    pub user_id: Uuid,
-    pub device_id: Uuid,
-    pub callsign: String,
-    pub device_label: String,
-    pub lat: f64,
-    pub lon: f64,
-    pub accuracy_m: f32,
-    pub heading_deg: Option<f32>,
-    pub speed_mps: Option<f32>,
-    pub precision: LocationPrecision,
-    pub ts_ms: i64,
-    pub distance_m: Option<f64>,
-    pub distance_label: Option<String>,
-    pub bearing_deg: Option<f64>,
-    pub cardinal: Option<String>,
-    pub arrow: Option<String>,
-    #[serde(default)]
-    pub color: Option<String>,
-    #[serde(default)]
-    pub simulated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,16 +138,31 @@ impl ClientEngine {
             }
         }
         let restored_loc = loaded.as_ref().and_then(|p| p.last_location.clone());
+        let mut restored_peer_locs = loaded
+            .as_ref()
+            .map(|p| p.peer_locations.clone())
+            .unwrap_or_default();
+        for telem in restored_peer_locs.values_mut() {
+            recompute_relative(telem, restored_loc.as_ref());
+        }
+        let restored_peers = loaded
+            .as_ref()
+            .map(|p| p.cached_peers.clone())
+            .unwrap_or_default();
+        let restored_own_devices = loaded
+            .as_ref()
+            .map(|p| p.cached_own_devices.clone())
+            .unwrap_or_default();
         let engine = Arc::new(Self {
             app,
             store,
             http: reqwest::Client::new(),
             inner: RwLock::new(InnerState {
                 profile: loaded,
-                peers: Vec::new(),
+                peers: restored_peers,
                 groups: Vec::new(),
-                own_devices: Vec::new(),
-                locations: HashMap::new(),
+                own_devices: restored_own_devices,
+                locations: restored_peer_locs,
                 my_location: restored_loc,
                 my_ping_active: false,
                 invited_by_callsign: None,
@@ -357,6 +348,9 @@ impl ClientEngine {
             my_color: None,
             theme: sanitize_theme(auth.theme),
             last_location: None,
+            peer_locations: HashMap::new(),
+            cached_peers: auth.peers.clone(),
+            cached_own_devices: auth.own_devices.clone(),
         };
         self.store.save(&profile)?;
 
@@ -851,6 +845,28 @@ impl ClientEngine {
         speed_mps: Option<f32>,
         simulated: bool,
     ) -> Result<MyLocation, String> {
+        self.publish_location_with_ts(
+            lat,
+            lon,
+            accuracy_m,
+            heading_deg,
+            speed_mps,
+            simulated,
+            Utc::now().timestamp_millis(),
+        )
+        .await
+    }
+
+    pub async fn publish_location_with_ts(
+        &self,
+        lat: f64,
+        lon: f64,
+        accuracy_m: f32,
+        heading_deg: Option<f32>,
+        speed_mps: Option<f32>,
+        simulated: bool,
+        ts_ms: i64,
+    ) -> Result<MyLocation, String> {
         #[cfg(any(target_os = "android", target_os = "ios"))]
         if simulated {
             return Err(
@@ -859,7 +875,7 @@ impl ClientEngine {
             );
         }
 
-        let now = Utc::now().timestamp_millis();
+        let now = ts_ms;
         let my_loc = MyLocation {
             lat,
             lon,
@@ -1609,34 +1625,35 @@ impl ClientEngine {
             } => {
                 let saved_loc = {
                     let mut g = self.inner.write().await;
-                    g.peers = peers;
-                    g.own_devices = own_devices;
+                    g.peers = peers.clone();
+                    g.own_devices = own_devices.clone();
                     g.groups = groups;
                     g.invited_by_callsign = invited_by_callsign;
                     g.invited_count = invited_count;
                     g.joined_at_ms = joined_at_ms;
-                    if let Some(t) = sanitize_theme(theme) {
-                        if let Some(p) = g.profile.as_mut() {
-                            if p.theme.as_deref() != Some(t.as_str()) {
-                                p.theme = Some(t);
-                                let _ = self.store.save(p);
-                            }
+                    if let Some(p) = g.profile.as_mut() {
+                        if let Some(t) = sanitize_theme(theme) {
+                            p.theme = Some(t);
                         }
+                        p.cached_peers = peers;
+                        p.cached_own_devices = own_devices;
+                        let _ = self.store.save(p);
                     }
                     g.connected = true;
                     g.my_location.clone()
                 };
                 self.emit_snapshot().await;
-                // Re-broadcast saved last location on reconnect so friends see it immediately
+                // Re-broadcast saved last location on reconnect preserving its original timestamp
                 if let Some(loc) = saved_loc {
                     let _ = self
-                        .publish_location(
+                        .publish_location_with_ts(
                             loc.lat,
                             loc.lon,
                             loc.accuracy_m,
                             loc.heading_deg,
                             loc.speed_mps,
                             loc.simulated,
+                            loc.ts_ms,
                         )
                         .await;
                 }
@@ -1986,8 +2003,22 @@ impl ClientEngine {
                                     simulated: loc.simulated,
                                 };
                                 recompute_relative(&mut telem, my_loc.as_ref());
-                                g.locations.insert(telem.device_id, telem.clone());
-                                Some(telem)
+                                // Only overwrite stored position if incoming timestamp is >= stored timestamp
+                                let should_update = g
+                                    .locations
+                                    .get(&telem.device_id)
+                                    .map(|existing| telem.ts_ms >= existing.ts_ms)
+                                    .unwrap_or(true);
+                                if should_update {
+                                    g.locations.insert(telem.device_id, telem.clone());
+                                    if let Some(p_mut) = g.profile.as_mut() {
+                                        p_mut.peer_locations.insert(telem.device_id, telem.clone());
+                                        let _ = self.store.save(p_mut);
+                                    }
+                                    Some(telem)
+                                } else {
+                                    None
+                                }
                             }
                             Err(_) => None,
                         },
@@ -2014,6 +2045,11 @@ impl ClientEngine {
                 {
                     let mut g = self.inner.write().await;
                     g.locations.remove(&sender_device_id);
+                    if let Some(p_mut) = g.profile.as_mut() {
+                        if p_mut.peer_locations.remove(&sender_device_id).is_some() {
+                            let _ = self.store.save(p_mut);
+                        }
+                    }
                 }
                 self.emit_snapshot().await;
             }
@@ -2021,6 +2057,11 @@ impl ClientEngine {
                 {
                     let mut g = self.inner.write().await;
                     upsert_peer(&mut g.peers, peer);
+                    let peers_clone = g.peers.clone();
+                    if let Some(p_mut) = g.profile.as_mut() {
+                        p_mut.cached_peers = peers_clone;
+                        let _ = self.store.save(p_mut);
+                    }
                 }
                 self.emit_snapshot().await;
             }
@@ -2029,6 +2070,12 @@ impl ClientEngine {
                     let mut g = self.inner.write().await;
                     g.peers.retain(|p| p.user_id != peer_user_id);
                     g.locations.retain(|_, l| l.user_id != peer_user_id);
+                    let peers_clone = g.peers.clone();
+                    if let Some(p_mut) = g.profile.as_mut() {
+                        p_mut.cached_peers = peers_clone;
+                        p_mut.peer_locations.retain(|_, l| l.user_id != peer_user_id);
+                        let _ = self.store.save(p_mut);
+                    }
                 }
                 self.emit_snapshot().await;
             }
@@ -2049,7 +2096,11 @@ impl ClientEngine {
             ServerWsMessage::OwnDevicesUpdated { devices } => {
                 {
                     let mut g = self.inner.write().await;
-                    g.own_devices = devices;
+                    g.own_devices = devices.clone();
+                    if let Some(p_mut) = g.profile.as_mut() {
+                        p_mut.cached_own_devices = devices;
+                        let _ = self.store.save(p_mut);
+                    }
                 }
                 self.emit_snapshot().await;
             }

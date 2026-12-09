@@ -35,6 +35,8 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import app.dump.terminal.location.BackgroundLocationBridge
+import app.dump.terminal.location.BackgroundLocationService
 import app.dump.terminal.updater.ApkInstaller
 import app.dump.terminal.updater.ApkUpdateNotifier
 import app.dump.terminal.updater.DeltaUpdateProgress
@@ -50,9 +52,8 @@ import java.io.File
 class MainActivity : TauriActivity() {
   var pendingApkPath: String? = null
   private var appWebView: WebView? = null
-  private var locationManager: LocationManager? = null
-  private var locationListener: LocationListener? = null
   private var pendingStartLocation: Boolean = false
+  private var askedBackgroundPermission: Boolean = false
   private var updateBannerView: View? = null
   private var dismissedUpdateVersionCode: Int? = null
   private var imeWasVisible: Boolean = false
@@ -111,6 +112,20 @@ class MainActivity : TauriActivity() {
     UpdateRepository.enqueueBackgroundUpdate(this)
     observeReadyUpdates()
     handleInstallIntent(intent)
+
+    // Wire UI callbacks for the persistent background GPS service
+    BackgroundLocationService.onLocationCallback = { loc ->
+      dispatchLocationToWebView(loc)
+    }
+    BackgroundLocationService.onErrorCallback = { msg ->
+      dispatchLocationErrorToWebView(msg)
+    }
+    BackgroundLocationService.onStoppedCallback = {
+      dispatchLocationStoppedToWebView()
+    }
+    if (BackgroundLocationBridge.isEnabled(this) && hasLocationPermission()) {
+      BackgroundLocationBridge.startServiceAndWorker(this)
+    }
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -121,6 +136,7 @@ class MainActivity : TauriActivity() {
 
   override fun onResume() {
     super.onResume()
+    BackgroundLocationService.isUiActive = true
     val pending = UpdateRepository.pendingInstallApkPath ?: pendingApkPath
     if (pending != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {
       UpdateRepository.pendingInstallApkPath = null
@@ -129,8 +145,17 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  override fun onPause() {
+    BackgroundLocationService.isUiActive = false
+    super.onPause()
+  }
+
   override fun onDestroy() {
-    stopLocationUpdatesInternal()
+    BackgroundLocationService.isUiActive = false
+    BackgroundLocationService.onLocationCallback = null
+    BackgroundLocationService.onErrorCallback = null
+    BackgroundLocationService.onStoppedCallback = null
+    // Intentionally keep BackgroundLocationService running so GPS continues updating when closed!
     super.onDestroy()
   }
 
@@ -181,97 +206,51 @@ class MainActivity : TauriActivity() {
       return
     }
 
-    stopLocationUpdatesInternal()
+    // Start the persistent foreground location service + WorkManager backup immediately
+    BackgroundLocationService.onLocationCallback = { loc ->
+      dispatchLocationToWebView(loc)
+    }
+    BackgroundLocationService.onErrorCallback = { msg ->
+      dispatchLocationErrorToWebView(msg)
+    }
+    BackgroundLocationService.onStoppedCallback = {
+      dispatchLocationStoppedToWebView()
+    }
+    BackgroundLocationBridge.startServiceAndWorker(this)
 
-    val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-    if (lm == null) {
-      dispatchLocationErrorToWebView("Android LocationManager is unavailable on this device.")
-      return
-    }
-    locationManager = lm
-
-    val listener = object : LocationListener {
-      override fun onLocationChanged(location: Location) {
-        dispatchLocationToWebView(location)
-      }
-
-      override fun onProviderDisabled(provider: String) {
-        val anyEnabled = try {
-          lm.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
-            lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
-        } catch (_: Exception) {
-          false
-        }
-        if (!anyEnabled) {
-          dispatchLocationErrorToWebView("Location (GPS) was turned off in Android settings.")
-        }
-      }
-    }
-    locationListener = listener
-
-    val providersToTry = mutableListOf<String>()
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && lm.allProviders.contains(LocationManager.FUSED_PROVIDER)) {
-      providersToTry.add(LocationManager.FUSED_PROVIDER)
-    }
-    if (lm.allProviders.contains(LocationManager.GPS_PROVIDER) && lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-      providersToTry.add(LocationManager.GPS_PROVIDER)
-    }
-    if (lm.allProviders.contains(LocationManager.NETWORK_PROVIDER) && lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-      providersToTry.add(LocationManager.NETWORK_PROVIDER)
-    }
-
-    var registered = 0
-    for (p in providersToTry) {
-      try {
-        lm.requestLocationUpdates(p, 3000L, 1f, listener, Looper.getMainLooper())
-        registered++
-      } catch (_: Exception) {
-      }
-    }
-
-    if (registered == 0) {
-      stopLocationUpdatesInternal()
-      dispatchLocationErrorToWebView("Turn on Location (GPS) in Android Quick Settings.")
-      return
-    }
-
-    // Immediately emit the freshest cached fix so the user gets an instant lock
-    val lastKnownProviders = buildList {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
-      add(LocationManager.GPS_PROVIDER)
-      add(LocationManager.NETWORK_PROVIDER)
-      add(LocationManager.PASSIVE_PROVIDER)
-    }
-    var bestLast: Location? = null
-    for (p in lastKnownProviders) {
-      try {
-        val loc = lm.getLastKnownLocation(p)
-        if (loc != null && (bestLast == null || loc.time > bestLast!!.time)) {
-          bestLast = loc
-        }
-      } catch (_: Exception) {
-      }
-    }
-    if (bestLast != null) {
-      dispatchLocationToWebView(bestLast!!)
+    // On Android 10+, prompt once for "Allow all the time" so background GPS survives OEM kills & reboots
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+      !BackgroundLocationBridge.hasBackgroundLocationPermission(this) &&
+      !askedBackgroundPermission
+    ) {
+      askedBackgroundPermission = true
+      Toast.makeText(
+        this,
+        "Select 'Allow all the time' so Dump GPS keeps updating even when closed.",
+        Toast.LENGTH_LONG,
+      ).show()
+      ActivityCompat.requestPermissions(
+        this,
+        arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION),
+        1002,
+      )
     }
   }
 
   fun stopLocationUpdates() {
     pendingStartLocation = false
-    stopLocationUpdatesInternal()
+    BackgroundLocationBridge.stopServiceAndWorker(this)
   }
 
-  private fun stopLocationUpdatesInternal() {
-    val lm = locationManager
-    val listener = locationListener
-    if (lm != null && listener != null) {
-      try {
-        lm.removeUpdates(listener)
-      } catch (_: Exception) {
-      }
+  fun isBackgroundLocationRunning(): Boolean =
+    BackgroundLocationService.isRunning || BackgroundLocationBridge.isEnabled(this)
+
+  private fun dispatchLocationStoppedToWebView() {
+    val webView = appWebView ?: return
+    val js = "window.__dumpAndroidLocationStopped && window.__dumpAndroidLocationStopped();"
+    webView.post {
+      webView.evaluateJavascript(js, null)
     }
-    locationListener = null
   }
 
   private fun dispatchLocationToWebView(location: Location) {
@@ -507,6 +486,9 @@ class AndroidLocationBridge(private val activity: MainActivity) {
       activity.stopLocationUpdates()
     }
   }
+
+  @JavascriptInterface
+  fun isRunning(): Boolean = activity.isBackgroundLocationRunning()
 }
 
 class AndroidHapticsBridge(

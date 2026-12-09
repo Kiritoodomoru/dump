@@ -570,6 +570,7 @@ export class MapView {
   private colorTimer: number | null = null;
   private statusTimer: number | null = null;
   private pingToastTimer: number | null = null;
+  private staleTickTimer: number | null = null;
   private pingToastKey: string | null = null;
   private lastErrorAt = 0;
   private lastPingTarget: { lat: number; lon: number } | null = null;
@@ -817,6 +818,13 @@ export class MapView {
       });
       this.resizeObs.observe(this.canvasEl);
     }
+    if (this.staleTickTimer === null) {
+      this.staleTickTimer = window.setInterval(() => {
+        if (!this.map) return;
+        this.syncMarkers();
+        this.refreshPinCard();
+      }, 10_000);
+    }
     this.syncMarkers();
     this.maybeFit();
   }
@@ -958,13 +966,18 @@ export class MapView {
         pin = { marker, el, label };
         this.markers.set(p.key, pin);
       }
+      const ageSec = Math.max(0, Math.floor((now - p.ts) / 1000));
+      const isStale = !p.isMe && ageSec >= 60;
+      const baseLabel = p.simulated ? `${p.label} [SIM]` : p.label;
       pin.marker.setLngLat([p.lon, p.lat]);
       pin.el.style.setProperty("--c", p.color);
-      pin.label.textContent = p.simulated ? `${p.label} [SIM]` : p.label;
-      pin.el.title = p.title;
+      pin.label.textContent = isStale ? `${baseLabel} · ${formatStaleDuration(ageSec)}` : baseLabel;
+      pin.el.title = isStale
+        ? `${p.title} · Last position (not updated for ${formatStaleDuration(ageSec)})`
+        : p.title;
       pin.el.classList.toggle("me", p.isMe);
       pin.el.classList.toggle("sim", p.simulated);
-      pin.el.classList.toggle("stale", !p.isMe && now - p.ts > 120000);
+      pin.el.classList.toggle("stale", isStale);
     }
 
     for (const [key, pin] of this.markers) {
@@ -1027,17 +1040,18 @@ export class MapView {
       return;
     }
     const ageSec = Math.max(0, Math.floor((Date.now() - p.ts) / 1000));
-    const ageTxt =
-      ageSec < 60
-        ? `${ageSec}s ago`
-        : ageSec < 3600
-        ? `${Math.floor(ageSec / 60)}m ago`
-        : `${Math.floor(ageSec / 3600)}h ago`;
+    const ageTxt = ageSec < 60 ? `${ageSec}s ago` : `${formatStaleDuration(ageSec)} ago`;
+    const isStale = !p.isMe && ageSec >= 60;
 
     this.pinCardEl.style.setProperty("--c", p.color);
     const srcHtml = p.simulated
       ? `<span class="src-badge sim">SOURCE: SIMULATED LOCATION</span>`
       : `<span class="src-badge real">SOURCE: REAL GPS</span>`;
+    const staleHtml = isStale
+      ? `<span class="src-badge stale-warn">⏱ LAST POSITION · GPS NOT UPDATED FOR ${escapeMapHtml(
+          formatStaleDuration(ageSec).toUpperCase()
+        )}</span>`
+      : "";
     this.pinCardEl.innerHTML = `
       <div class="map-pin-card-head">
         <span class="map-pin-card-title">
@@ -1049,6 +1063,7 @@ export class MapView {
       </div>
       <div class="map-pin-card-meta">
         ${srcHtml}
+        ${staleHtml}
         <span>POS ${p.lat.toFixed(5)}, ${p.lon.toFixed(5)}</span>
         <span>${escapeMapHtml(p.detail)} · ${ageTxt}</span>
         <span>HEX ${p.color.toUpperCase()}</span>
@@ -1206,6 +1221,18 @@ export class MapView {
       }, 9000);
     }
   }
+}
+
+function formatStaleDuration(ageSec: number): string {
+  if (ageSec < 60) return `${ageSec}s`;
+  const mins = Math.floor(ageSec / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hours < 24) return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
 }
 
 function escapeMapHtml(s: string): string {

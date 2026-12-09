@@ -1,3 +1,4 @@
+mod bg_location;
 mod engine;
 mod location;
 mod storage;
@@ -274,6 +275,7 @@ pub fn run() {
                 .unwrap_or_else(|_| std::env::temp_dir().join("dump_client"));
             let store = ProfileStore::new(&data_dir);
             let engine = ClientEngine::new(app.handle().clone(), store);
+            bg_location::register_global_engine(engine.clone());
             app.manage(engine);
             Ok(())
         })

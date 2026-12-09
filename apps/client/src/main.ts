@@ -251,6 +251,8 @@ class DumpApp {
       this.render();
     }
 
+    this.restoreAndroidBackgroundGps();
+
     window.setTimeout(() => void this.checkUpdates(true), 3000);
     window.setInterval(() => void this.checkUpdates(true), 30 * 60 * 1000);
   }
@@ -1059,15 +1061,80 @@ class DumpApp {
   private getAndroidLocationBridge(): {
     startLocationUpdates(): void;
     stopLocationUpdates(): void;
+    isRunning?(): boolean;
   } | undefined {
     return (
       window as unknown as {
         DumpAndroidLocation?: {
           startLocationUpdates(): void;
           stopLocationUpdates(): void;
+          isRunning?(): boolean;
         };
       }
     ).DumpAndroidLocation;
+  }
+
+  private bindAndroidLocationCallbacks(announceFirstFix: boolean) {
+    let announced = !announceFirstFix;
+    const win = window as unknown as {
+      __dumpAndroidLocation?: (fix: {
+        lat: number;
+        lon: number;
+        accuracy: number;
+        heading: number | null;
+        speed: number | null;
+        provider: string;
+      }) => void;
+      __dumpAndroidLocationError?: (msg: string) => void;
+      __dumpAndroidLocationStopped?: () => void;
+    };
+    win.__dumpAndroidLocation = (fix) => {
+      if (!this.androidGpsActive) return;
+      if (typeof fix.lat !== "number" || typeof fix.lon !== "number") return;
+      void dumpApi.publishLocation(
+        fix.lat,
+        fix.lon,
+        typeof fix.accuracy === "number" && Number.isFinite(fix.accuracy) ? fix.accuracy : 20,
+        typeof fix.heading === "number" && Number.isFinite(fix.heading) ? fix.heading : null,
+        typeof fix.speed === "number" && Number.isFinite(fix.speed) ? fix.speed : null,
+        false
+      );
+      if (!announced) {
+        announced = true;
+        const acc = Math.round(fix.accuracy ?? 20);
+        this.pushLog(
+          "ok",
+          `Android background GPS active (${fix.lat.toFixed(5)}, ${fix.lon.toFixed(5)}, ±${acc}m, ${fix.provider}).`
+        );
+        this.mapView?.notify(`BACKGROUND GPS ACTIVE (±${acc}m)`);
+        this.render();
+      }
+    };
+    win.__dumpAndroidLocationError = (msg) => {
+      this.androidGpsActive = false;
+      this.pushLog("err", `Android GPS error: ${msg}`);
+      this.mapView?.notify(`GPS ERROR: ${msg}`);
+      this.render();
+    };
+    win.__dumpAndroidLocationStopped = () => {
+      this.androidGpsActive = false;
+      this.pushLog("info", "Background GPS sharing stopped.");
+      this.render();
+    };
+  }
+
+  private restoreAndroidBackgroundGps() {
+    const androidLoc = this.getAndroidLocationBridge();
+    if (!androidLoc) return;
+    this.bindAndroidLocationCallbacks(false);
+    try {
+      if (androidLoc.isRunning?.()) {
+        this.androidGpsActive = true;
+        this.render();
+      }
+    } catch {
+      // Ignore bridge errors.
+    }
   }
 
   private isDesktopPlatform(): boolean {
@@ -2641,53 +2708,13 @@ class DumpApp {
       return;
     }
 
-    // On Android, use native LocationManager bridge exposed by MainActivity
+    // On Android, use persistent background LocationManager foreground service
     const androidLoc = this.getAndroidLocationBridge();
     if (androidLoc) {
-      let announced = false;
-      const win = window as unknown as {
-        __dumpAndroidLocation?: (fix: {
-          lat: number;
-          lon: number;
-          accuracy: number;
-          heading: number | null;
-          speed: number | null;
-          provider: string;
-        }) => void;
-        __dumpAndroidLocationError?: (msg: string) => void;
-      };
-      win.__dumpAndroidLocation = (fix) => {
-        if (!this.androidGpsActive) return;
-        if (typeof fix.lat !== "number" || typeof fix.lon !== "number") return;
-        void dumpApi.publishLocation(
-          fix.lat,
-          fix.lon,
-          typeof fix.accuracy === "number" && Number.isFinite(fix.accuracy) ? fix.accuracy : 20,
-          typeof fix.heading === "number" && Number.isFinite(fix.heading) ? fix.heading : null,
-          typeof fix.speed === "number" && Number.isFinite(fix.speed) ? fix.speed : null,
-          false
-        );
-        if (!announced) {
-          announced = true;
-          const acc = Math.round(fix.accuracy ?? 20);
-          this.pushLog(
-            "ok",
-            `Android native GPS active (${fix.lat.toFixed(5)}, ${fix.lon.toFixed(5)}, ±${acc}m, ${fix.provider}).`
-          );
-          this.mapView?.notify(`REAL GPS LOCKED (±${acc}m)`);
-          this.render();
-        }
-      };
-      win.__dumpAndroidLocationError = (msg) => {
-        this.androidGpsActive = false;
-        this.pushLog("err", `Android GPS error: ${msg}`);
-        this.mapView?.notify(`GPS ERROR: ${msg}`);
-        this.render();
-      };
-
+      this.bindAndroidLocationCallbacks(true);
       this.androidGpsActive = true;
-      this.pushLog("info", "Starting native Android GPS...");
-      this.mapView?.notify("ACQUIRING REAL GPS...");
+      this.pushLog("info", "Starting persistent Android background GPS...");
+      this.mapView?.notify("STARTING BACKGROUND GPS...");
       androidLoc.startLocationUpdates();
       this.render();
       return;

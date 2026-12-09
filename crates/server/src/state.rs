@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-pub const LOCATION_TTL_MS: i64 = 5 * 60 * 1000;
+pub const LOCATION_TTL_MS: i64 = 30 * 24 * 3600 * 1000;
 pub const ACCOUNT_UPDATE_TTL_MS: i64 = 24 * 3600 * 1000;
 
 #[derive(Debug, Clone)]

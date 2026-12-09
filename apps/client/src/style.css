@@ -1045,6 +1045,12 @@ button.active {
   color: var(--accent);
 }
 
+.src-badge.stale-warn {
+  border: 1px solid var(--warn);
+  color: var(--warn);
+  background: rgba(255, 190, 50, 0.08);
+}
+
 .loc-src-tag {
   display: inline-block;
   font-size: 10px;
@@ -1198,7 +1204,11 @@ button.ping-alert {
 }
 
 .map-pin.stale {
-  opacity: 0.45;
+  opacity: 0.82;
+}
+
+.map-pin.stale .map-pin-label {
+  border-style: dashed;
 }
 
 .map-pin-label {
