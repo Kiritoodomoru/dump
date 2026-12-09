@@ -138,7 +138,12 @@ impl ClientEngine {
     pub fn new(app: AppHandle, store: ProfileStore) -> Arc<Self> {
         let mut loaded = store.load();
         if let Some(p) = loaded.as_mut() {
-            if prune_expired_messages(p, Utc::now().timestamp_millis()) {
+            let mut dirty = prune_expired_messages(p, Utc::now().timestamp_millis());
+            if p.my_avatar.is_some() && p.my_avatar_updated_at_ms == 0 {
+                p.my_avatar_updated_at_ms = 1;
+                dirty = true;
+            }
+            if dirty {
                 let _ = store.save(p);
             }
         }
@@ -1315,7 +1320,7 @@ impl ClientEngine {
         };
 
         let now_ms = Utc::now().timestamp_millis();
-        let (profile, own_devices, first_peer_id, ws_tx, my_loc) = {
+        let my_loc = {
             let mut guard = self.inner.write().await;
             let my_uid = guard
                 .profile
@@ -1338,22 +1343,58 @@ impl ClientEngine {
                     loc.avatar_data_url = cleaned.clone();
                 }
             }
-            (
-                guard.profile.clone().unwrap(),
-                guard.own_devices.clone(),
-                guard.peers.first().map(|p| p.user_id),
-                guard.ws_tx.clone(),
-                guard.my_location.clone(),
-            )
+            guard.my_location.clone()
         };
 
         // Sync profile photo to all other linked devices on this account (also queued offline by relay).
+        self.broadcast_avatar_sync().await;
+
+        // Re-publish immediately so friends & own devices also get the new profile photo via LocationEnvelope
+        if let Some(l) = my_loc {
+            let _ = self
+                .publish_location_with_ts(
+                    l.lat,
+                    l.lon,
+                    l.accuracy_m,
+                    l.heading_deg,
+                    l.speed_mps,
+                    l.simulated,
+                    l.ts_ms,
+                )
+                .await;
+        } else {
+            self.emit_snapshot().await;
+        }
+        Ok(cleaned)
+    }
+
+    async fn broadcast_avatar_sync(&self) {
+        let (profile, own_devices, first_peer_id, ws_tx) = {
+            let guard = self.inner.read().await;
+            let Some(profile) = guard.profile.clone() else {
+                return;
+            };
+            (
+                profile,
+                guard.own_devices.clone(),
+                guard.peers.first().map(|p| p.user_id),
+                guard.ws_tx.clone(),
+            )
+        };
+
         if let (Some(tx), Some(anchor_peer_id)) = (ws_tx, first_peer_id) {
             let other_devs: Vec<&DeviceInfo> = own_devices
                 .iter()
                 .filter(|d| d.device_id != profile.device_id)
                 .collect();
             if !other_devs.is_empty() {
+                let updated_at_ms = if profile.my_avatar_updated_at_ms > 0 {
+                    profile.my_avatar_updated_at_ms
+                } else if profile.my_avatar.is_some() {
+                    1
+                } else {
+                    Utc::now().timestamp_millis()
+                };
                 let msg_id = Uuid::now_v7();
                 let sync_payload = ChatPayload {
                     msg_id,
@@ -1363,12 +1404,12 @@ impl ClientEngine {
                     sender_callsign: profile.callsign.clone(),
                     sender_device_label: profile.device_label.clone(),
                     body: String::new(),
-                    sent_at_ms: now_ms,
+                    sent_at_ms: Utc::now().timestamp_millis(),
                     image_data_url: None,
                     expires_at_ms: None,
                     control: Some(ChatControl::SyncAvatar {
-                        avatar_data_url: cleaned.clone(),
-                        updated_at_ms: now_ms,
+                        avatar_data_url: profile.my_avatar.clone(),
+                        updated_at_ms,
                     }),
                 };
                 if let Ok(plain) = serde_json::to_vec(&sync_payload) {
@@ -1393,24 +1434,6 @@ impl ClientEngine {
                 }
             }
         }
-
-        // Re-publish immediately so friends & own devices also get the new profile photo via LocationEnvelope
-        if let Some(l) = my_loc {
-            let _ = self
-                .publish_location_with_ts(
-                    l.lat,
-                    l.lon,
-                    l.accuracy_m,
-                    l.heading_deg,
-                    l.speed_mps,
-                    l.simulated,
-                    l.ts_ms,
-                )
-                .await;
-        } else {
-            self.emit_snapshot().await;
-        }
-        Ok(cleaned)
     }
 
     pub async fn get_device_location(&self) -> Result<DeviceLocationFix, String> {
@@ -1874,7 +1897,7 @@ impl ClientEngine {
                 theme,
                 ..
             } => {
-                let saved_loc = {
+                let (saved_loc, has_avatar) = {
                     let mut g = self.inner.write().await;
                     g.peers = peers.clone();
                     g.own_devices = own_devices.clone();
@@ -1891,9 +1914,18 @@ impl ClientEngine {
                         let _ = self.store.save(p);
                     }
                     g.connected = true;
-                    g.my_location.clone()
+                    let has_avatar = g
+                        .profile
+                        .as_ref()
+                        .map(|p| p.my_avatar.is_some())
+                        .unwrap_or(false);
+                    (g.my_location.clone(), has_avatar)
                 };
                 self.emit_snapshot().await;
+                // Sync our profile photo to other linked devices on reconnect so newly linked/upgraded devices get it immediately
+                if has_avatar {
+                    self.broadcast_avatar_sync().await;
+                }
                 // Re-broadcast saved last location on reconnect preserving its original timestamp
                 if let Some(loc) = saved_loc {
                     let _ = self
@@ -2049,9 +2081,20 @@ impl ClientEngine {
                                             });
                                             let mut synced = false;
                                             if let Some(p_mut) = g.profile.as_mut() {
-                                                if updated_at_ms >= p_mut.my_avatar_updated_at_ms {
+                                                let effective_ts = if updated_at_ms > 0 {
+                                                    updated_at_ms
+                                                } else if valid_avatar.is_some() {
+                                                    1
+                                                } else {
+                                                    0
+                                                };
+                                                let should_apply = effective_ts > p_mut.my_avatar_updated_at_ms
+                                                    || (effective_ts == p_mut.my_avatar_updated_at_ms
+                                                        && p_mut.my_avatar.is_none()
+                                                        && valid_avatar.is_some());
+                                                if should_apply {
                                                     p_mut.my_avatar = valid_avatar.clone();
-                                                    p_mut.my_avatar_updated_at_ms = updated_at_ms;
+                                                    p_mut.my_avatar_updated_at_ms = effective_ts;
                                                     for loc in p_mut.peer_locations.values_mut() {
                                                         if loc.user_id == my_user_id {
                                                             loc.avatar_data_url = valid_avatar.clone();
@@ -2295,27 +2338,40 @@ impl ClientEngine {
                                         None
                                     }
                                 });
-                                if loc.sender_user_id == my_user_id && loc.avatar_updated_at_ms > 0 {
-                                    if let Some(p_mut) = g.profile.as_mut() {
-                                        if loc.avatar_updated_at_ms > p_mut.my_avatar_updated_at_ms {
-                                            p_mut.my_avatar = incoming_avatar.clone();
-                                            p_mut.my_avatar_updated_at_ms = loc.avatar_updated_at_ms;
-                                            for existing in p_mut.peer_locations.values_mut() {
+                                if loc.sender_user_id == my_user_id {
+                                    let incoming_ts = if loc.avatar_updated_at_ms > 0 {
+                                        loc.avatar_updated_at_ms
+                                    } else if incoming_avatar.is_some() {
+                                        1
+                                    } else {
+                                        0
+                                    };
+                                    if incoming_ts > 0 {
+                                        if let Some(p_mut) = g.profile.as_mut() {
+                                            if incoming_ts > p_mut.my_avatar_updated_at_ms
+                                                || (incoming_ts == p_mut.my_avatar_updated_at_ms
+                                                    && p_mut.my_avatar.is_none()
+                                                    && incoming_avatar.is_some())
+                                            {
+                                                p_mut.my_avatar = incoming_avatar.clone();
+                                                p_mut.my_avatar_updated_at_ms = incoming_ts;
+                                                for existing in p_mut.peer_locations.values_mut() {
+                                                    if existing.user_id == my_user_id {
+                                                        existing.avatar_data_url = incoming_avatar.clone();
+                                                    }
+                                                }
+                                                let _ = self.store.save(p_mut);
+                                                avatar_synced = true;
+                                            }
+                                        }
+                                        if avatar_synced {
+                                            for existing in g.locations.values_mut() {
                                                 if existing.user_id == my_user_id {
                                                     existing.avatar_data_url = incoming_avatar.clone();
                                                 }
                                             }
-                                            let _ = self.store.save(p_mut);
-                                            avatar_synced = true;
+                                            avatar_synced_republish = g.my_location.clone();
                                         }
-                                    }
-                                    if avatar_synced {
-                                        for existing in g.locations.values_mut() {
-                                            if existing.user_id == my_user_id {
-                                                existing.avatar_data_url = incoming_avatar.clone();
-                                            }
-                                        }
-                                        avatar_synced_republish = g.my_location.clone();
                                     }
                                 }
                                 let effective_avatar = if loc.sender_user_id == my_user_id {

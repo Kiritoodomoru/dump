@@ -685,6 +685,20 @@ class DumpApp {
         locBtn.title = locModeTitle;
         locBtn.classList.toggle("active", locModeActive);
       }
+      const userMenuBtn = this.root.querySelector("#btn-user-menu") as HTMLButtonElement | null;
+      if (userMenuBtn) {
+        const color = this.myMapColor();
+        const ink = contrastInkForHex(color);
+        const avatar = this.getMyAvatarUrl();
+        userMenuBtn.style.setProperty("--c", color);
+        userMenuBtn.style.setProperty("--ink", ink);
+        const desiredInner = avatar
+          ? `<img class="topbar-avatar-img" src="${avatar}" alt="@${escapeHtml(session.callsign)}" />`
+          : `<span class="topbar-avatar-initials">${escapeHtml(avatarInitials(session.callsign))}</span>`;
+        if (userMenuBtn.innerHTML !== desiredInner) {
+          userMenuBtn.innerHTML = desiredInner;
+        }
+      }
 
       const peersHead = this.root.querySelector(".workspace > section.pane:first-child .pane-header strong");
       if (peersHead && peersHead.parentElement) {
@@ -780,6 +794,20 @@ class DumpApp {
         locBtn.textContent = locModeLabel;
         locBtn.title = locModeTitle;
         locBtn.classList.toggle("active", locModeActive);
+      }
+      const userMenuBtn = this.root.querySelector("#btn-user-menu") as HTMLButtonElement | null;
+      if (userMenuBtn) {
+        const color = this.myMapColor();
+        const ink = contrastInkForHex(color);
+        const avatar = this.getMyAvatarUrl();
+        userMenuBtn.style.setProperty("--c", color);
+        userMenuBtn.style.setProperty("--ink", ink);
+        const desiredInner = avatar
+          ? `<img class="topbar-avatar-img" src="${avatar}" alt="@${escapeHtml(session.callsign)}" />`
+          : `<span class="topbar-avatar-initials">${escapeHtml(avatarInitials(session.callsign))}</span>`;
+        if (userMenuBtn.innerHTML !== desiredInner) {
+          userMenuBtn.innerHTML = desiredInner;
+        }
       }
 
       const streamEl = this.root.querySelector("#terminal-stream") as HTMLElement | null;
