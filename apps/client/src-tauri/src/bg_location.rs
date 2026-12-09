@@ -1,7 +1,9 @@
 #![allow(dead_code)]
 
 use crate::engine::ClientEngine;
-use crate::storage::{record_location_dwell, MyLocation, ProfileStore, StoredProfile};
+use crate::storage::{
+    record_location_dwell, LiveDeviceTelemetry, MyLocation, ProfileStore, StoredProfile,
+};
 use chrono::Utc;
 use dump_crypto::CONTEXT_LOCATION;
 use dump_geo::fuzz_coordinates;
@@ -105,29 +107,50 @@ pub async fn publish_background_location(
     heading_deg: Option<f32>,
     speed_mps: Option<f32>,
 ) -> Result<String, String> {
-    // Case 1: Tauri ClientEngine is alive in this process -> publish via its live WebSocket!
-    if let Some(engine) = GLOBAL_ENGINE.get() {
-        engine
-            .publish_location(lat, lon, accuracy_m, heading_deg, speed_mps, false)
-            .await?;
-        return Ok("ok:engine".to_string());
+    if !lat.is_finite() || !lon.is_finite() {
+        return Err("non_finite_coords".to_string());
     }
+    let accuracy_m = if accuracy_m.is_finite() && accuracy_m >= 0.0 {
+        accuracy_m
+    } else {
+        25.0
+    };
+    let heading_deg = heading_deg.filter(|v| v.is_finite());
+    let speed_mps = speed_mps.filter(|v| v.is_finite() && *v >= 0.0);
 
-    // Case 2: App UI / process was closed and restarted in background -> standalone E2EE publish!
-    let mut store = ProfileStore::new(data_dir);
-    let mut profile = match store.load() {
-        Some(p) => p,
-        None => {
-            if let Some(parent) = data_dir.parent() {
-                store = ProfileStore::new(parent);
-                match store.load() {
-                    Some(p) => p,
-                    None => return Ok("skip:no_profile".to_string()),
-                }
-            } else {
-                return Ok("skip:no_profile".to_string());
+    // Case 1: Tauri ClientEngine is alive in this process -> publish via its live WebSocket!
+    // If the engine's WebSocket is currently disconnected (e.g. app backgrounded), fall through
+    // to standalone one-shot WebSocket publish so the fix still reaches the server.
+    let mut updated_via_engine = false;
+    if let Some(engine) = GLOBAL_ENGINE.get() {
+        if let Ok((_, sent_over_ws)) = engine
+            .publish_location_checked(lat, lon, accuracy_m, heading_deg, speed_mps, false)
+            .await
+        {
+            updated_via_engine = true;
+            if sent_over_ws {
+                return Ok("ok:engine".to_string());
             }
         }
+    }
+
+    // Case 2: App UI / process was closed (or foreground WS is currently down) -> standalone E2EE publish!
+    let mut candidate_dirs = vec![data_dir.to_path_buf()];
+    if let Some(parent) = data_dir.parent() {
+        candidate_dirs.push(parent.to_path_buf());
+    }
+    candidate_dirs.push(data_dir.join("files"));
+
+    let mut found: Option<(ProfileStore, StoredProfile)> = None;
+    for dir in candidate_dirs {
+        let s = ProfileStore::new(&dir);
+        if let Some(p) = s.load() {
+            found = Some((s, p));
+            break;
+        }
+    }
+    let Some((store, mut profile)) = found else {
+        return Ok("skip:no_profile".to_string());
     };
 
     if profile.precision == LocationPrecision::Ghost {
@@ -135,17 +158,19 @@ pub async fn publish_background_location(
     }
 
     let now = Utc::now().timestamp_millis();
-    profile.last_location = Some(MyLocation {
-        lat,
-        lon,
-        accuracy_m,
-        heading_deg,
-        speed_mps,
-        ts_ms: now,
-        simulated: false,
-    });
-    let _ = record_location_dwell(&mut profile, lat, lon, now, false);
-    let _ = store.save(&profile);
+    if !updated_via_engine {
+        profile.last_location = Some(MyLocation {
+            lat,
+            lon,
+            accuracy_m,
+            heading_deg,
+            speed_mps,
+            ts_ms: now,
+            simulated: false,
+        });
+        let _ = record_location_dwell(&mut profile, lat, lon, now, false);
+        let _ = store.save(&profile);
+    }
 
     // Connect one-shot TLS WebSocket to relay server (re-authenticating via Ed25519 if token expired)
     let ws_base = http_to_ws_url(&profile.server_url);
@@ -173,18 +198,74 @@ pub async fn publish_background_location(
 
     let (mut write, mut read) = ws_stream.split();
 
-    // Read initial Ready frame briefly so we encrypt with the freshest peer device public keys
-    if let Ok(Some(Ok(Message::Text(text)))) =
-        tokio::time::timeout(Duration::from_secs(4), read.next()).await
-    {
-        if let Ok(ServerWsMessage::Ready {
-            peers, own_devices, ..
-        }) = serde_json::from_str::<ServerWsMessage>(&text)
-        {
-            profile.cached_peers = peers;
-            profile.cached_own_devices = own_devices;
-            let _ = store.save(&profile);
+    // Drain initial frames (server sends OwnDevicesUpdated before Ready, followed by cached LocationEnvelopes)
+    // so we encrypt with the freshest peer device public keys and cache any peer locations while closed.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut got_ready = false;
+    let mut profile_dirty = false;
+    while tokio::time::Instant::now() < deadline {
+        let wait_ms = if got_ready { 200 } else { 3500 };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let step = remaining.min(Duration::from_millis(wait_ms));
+        match tokio::time::timeout(step, read.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                if let Ok(msg) = serde_json::from_str::<ServerWsMessage>(&text) {
+                    match msg {
+                        ServerWsMessage::Ready {
+                            peers, own_devices, ..
+                        } => {
+                            profile.cached_peers = peers;
+                            profile.cached_own_devices = own_devices;
+                            profile_dirty = true;
+                            got_ready = true;
+                        }
+                        ServerWsMessage::LocationEnvelope { envelope, .. } => {
+                            if let Ok(bytes) = profile.keys.decrypt(&envelope, CONTEXT_LOCATION) {
+                                if let Ok(loc) = serde_json::from_slice::<LocationPayload>(&bytes) {
+                                    let should_update = profile
+                                        .peer_locations
+                                        .get(&loc.sender_device_id)
+                                        .map(|existing| loc.ts_ms >= existing.ts_ms)
+                                        .unwrap_or(true);
+                                    if should_update {
+                                        profile.peer_locations.insert(
+                                            loc.sender_device_id,
+                                            LiveDeviceTelemetry {
+                                                user_id: loc.sender_user_id,
+                                                device_id: loc.sender_device_id,
+                                                callsign: loc.sender_callsign,
+                                                device_label: loc.sender_device_label,
+                                                lat: loc.lat,
+                                                lon: loc.lon,
+                                                accuracy_m: loc.accuracy_m,
+                                                heading_deg: loc.heading_deg,
+                                                speed_mps: loc.speed_mps,
+                                                precision: loc.precision,
+                                                ts_ms: loc.ts_ms,
+                                                distance_m: None,
+                                                distance_label: None,
+                                                bearing_deg: None,
+                                                cardinal: None,
+                                                arrow: None,
+                                                color: sanitize_hex_color(loc.color),
+                                                simulated: loc.simulated,
+                                                home: loc.home,
+                                            },
+                                        );
+                                        profile_dirty = true;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => break,
         }
+    }
+    if profile_dirty && !updated_via_engine {
+        let _ = store.save(&profile);
     }
 
     let mut envelopes = Vec::new();

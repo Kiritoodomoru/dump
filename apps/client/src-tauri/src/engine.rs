@@ -851,7 +851,30 @@ impl ClientEngine {
         speed_mps: Option<f32>,
         simulated: bool,
     ) -> Result<MyLocation, String> {
-        self.publish_location_with_ts(
+        let (loc, _) = self
+            .publish_location_with_ts_checked(
+                lat,
+                lon,
+                accuracy_m,
+                heading_deg,
+                speed_mps,
+                simulated,
+                Utc::now().timestamp_millis(),
+            )
+            .await?;
+        Ok(loc)
+    }
+
+    pub async fn publish_location_checked(
+        &self,
+        lat: f64,
+        lon: f64,
+        accuracy_m: f32,
+        heading_deg: Option<f32>,
+        speed_mps: Option<f32>,
+        simulated: bool,
+    ) -> Result<(MyLocation, bool), String> {
+        self.publish_location_with_ts_checked(
             lat,
             lon,
             accuracy_m,
@@ -873,6 +896,30 @@ impl ClientEngine {
         simulated: bool,
         ts_ms: i64,
     ) -> Result<MyLocation, String> {
+        let (loc, _) = self
+            .publish_location_with_ts_checked(
+                lat,
+                lon,
+                accuracy_m,
+                heading_deg,
+                speed_mps,
+                simulated,
+                ts_ms,
+            )
+            .await?;
+        Ok(loc)
+    }
+
+    pub async fn publish_location_with_ts_checked(
+        &self,
+        lat: f64,
+        lon: f64,
+        accuracy_m: f32,
+        heading_deg: Option<f32>,
+        speed_mps: Option<f32>,
+        simulated: bool,
+        ts_ms: i64,
+    ) -> Result<(MyLocation, bool), String> {
         #[cfg(any(target_os = "android", target_os = "ios"))]
         if simulated {
             return Err(
@@ -880,6 +927,17 @@ impl ClientEngine {
                     .into(),
             );
         }
+
+        if !lat.is_finite() || !lon.is_finite() {
+            return Err("Invalid non-finite GPS coordinates".into());
+        }
+        let accuracy_m = if accuracy_m.is_finite() && accuracy_m >= 0.0 {
+            accuracy_m
+        } else {
+            25.0
+        };
+        let heading_deg = heading_deg.filter(|v| v.is_finite());
+        let speed_mps = speed_mps.filter(|v| v.is_finite() && *v >= 0.0);
 
         let now = ts_ms;
         let my_loc = MyLocation {
@@ -1030,14 +1088,16 @@ impl ClientEngine {
                 }),
             );
         }
-        if let (Some(msg), Some(tx)) = (ws_msg_opt, ws_tx) {
-            let _ = tx.send(msg);
-        }
+        let sent_over_ws = match (ws_msg_opt, ws_tx) {
+            (Some(msg), Some(tx)) => tx.send(msg).is_ok(),
+            (None, Some(_)) => true,
+            _ => false,
+        };
         self.emit_snapshot().await;
         if ping_active {
             let _ = self.send_ping(Some(true)).await;
         }
-        Ok(my_loc)
+        Ok((my_loc, sent_over_ws))
     }
 
     pub async fn set_location_precision(
@@ -1562,6 +1622,7 @@ impl ClientEngine {
                         let (mut write, mut read) = ws_stream.split();
                         let (tx, mut rx) = mpsc::unbounded_channel::<ClientWsMessage>();
 
+                        let tx_ping = tx.clone();
                         {
                             let mut g = eng.inner.write().await;
                             g.ws_tx = Some(tx);
@@ -1579,15 +1640,54 @@ impl ClientEngine {
                             }
                         });
 
-                        while let Some(Ok(frame)) = read.next().await {
-                            if let Message::Text(txt) = frame {
-                                if let Ok(server_msg) = serde_json::from_str::<ServerWsMessage>(&txt)
+                        // Periodic keepalive ping so mobile NAT / half-open TCP sockets are detected promptly
+                        let pinger = tokio::spawn(async move {
+                            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(25));
+                            ticker.tick().await;
+                            loop {
+                                ticker.tick().await;
+                                if tx_ping
+                                    .send(ClientWsMessage::Ping {
+                                        ts_ms: Utc::now().timestamp_millis(),
+                                    })
+                                    .is_err()
                                 {
-                                    eng.handle_server_ws(server_msg).await;
+                                    break;
+                                }
+                            }
+                        });
+
+                        loop {
+                            match tokio::time::timeout(
+                                std::time::Duration::from_secs(65),
+                                read.next(),
+                            )
+                            .await
+                            {
+                                Ok(Some(Ok(frame))) => {
+                                    if let Message::Text(txt) = frame {
+                                        if let Ok(server_msg) =
+                                            serde_json::from_str::<ServerWsMessage>(&txt)
+                                        {
+                                            eng.handle_server_ws(server_msg).await;
+                                        }
+                                    } else if matches!(frame, Message::Close(_)) {
+                                        break;
+                                    }
+                                }
+                                Ok(Some(Err(e))) => {
+                                    warn!("WebSocket read error: {}", e);
+                                    break;
+                                }
+                                Ok(None) => break,
+                                Err(_) => {
+                                    warn!("WebSocket keepalive timeout (65s); reconnecting...");
+                                    break;
                                 }
                             }
                         }
 
+                        pinger.abort();
                         writer.abort();
                         {
                             let mut g = eng.inner.write().await;
@@ -2028,10 +2128,15 @@ impl ClientEngine {
                                 };
                                 recompute_relative(&mut telem, my_loc.as_ref());
                                 // Only overwrite stored position if incoming timestamp is >= stored timestamp
+                                // (or if the stored timestamp was erroneously in the future due to clock skew)
+                                let now_ms = Utc::now().timestamp_millis();
                                 let should_update = g
                                     .locations
                                     .get(&telem.device_id)
-                                    .map(|existing| telem.ts_ms >= existing.ts_ms)
+                                    .map(|existing| {
+                                        telem.ts_ms >= existing.ts_ms
+                                            || existing.ts_ms > now_ms + 60_000
+                                    })
                                     .unwrap_or(true);
                                 if should_update {
                                     g.locations.insert(telem.device_id, telem.clone());
@@ -2078,16 +2183,52 @@ impl ClientEngine {
                 self.emit_snapshot().await;
             }
             ServerWsMessage::PeerUpdated { peer } => {
-                {
+                let rebroadcast_loc = {
                     let mut g = self.inner.write().await;
+                    let prev_online_ids: std::collections::HashSet<Uuid> = g
+                        .peers
+                        .iter()
+                        .find(|p| p.user_id == peer.user_id)
+                        .map(|p| {
+                            p.devices
+                                .iter()
+                                .filter(|d| d.online)
+                                .map(|d| d.device_id)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let newly_online = peer
+                        .devices
+                        .iter()
+                        .any(|d| d.online && !prev_online_ids.contains(&d.device_id));
                     upsert_peer(&mut g.peers, peer);
                     let peers_clone = g.peers.clone();
                     if let Some(p_mut) = g.profile.as_mut() {
                         p_mut.cached_peers = peers_clone;
                         let _ = self.store.save(p_mut);
                     }
-                }
+                    if newly_online {
+                        g.my_location.clone()
+                    } else {
+                        None
+                    }
+                };
                 self.emit_snapshot().await;
+                // When a friend's device comes online, re-share our last saved position so
+                // they immediately see us even if the server restarted or its cache expired.
+                if let Some(loc) = rebroadcast_loc {
+                    let _ = self
+                        .publish_location_with_ts(
+                            loc.lat,
+                            loc.lon,
+                            loc.accuracy_m,
+                            loc.heading_deg,
+                            loc.speed_mps,
+                            loc.simulated,
+                            loc.ts_ms,
+                        )
+                        .await;
+                }
             }
             ServerWsMessage::PeerRemoved { peer_user_id } => {
                 {

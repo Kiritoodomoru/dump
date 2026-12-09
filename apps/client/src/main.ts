@@ -803,6 +803,19 @@ class DumpApp {
         profilePanel.innerHTML = profilePanelHtml;
       }
 
+      if (this.showMap && this.mapView) {
+        this.mapView.setSimAllowed(simAllowed);
+        this.mapView.update(
+          this.buildMapPeople(),
+          this.myMapColor(),
+          validHex(snap.my_color) !== null,
+          Boolean(snap.my_ping_active)
+        );
+        for (const p of this.activePeerPings.values()) {
+          this.mapView.setPingState(p);
+        }
+      }
+
       return;
     }
 
@@ -1094,14 +1107,8 @@ class DumpApp {
     win.__dumpAndroidLocation = (fix) => {
       if (!this.androidGpsActive) return;
       if (typeof fix.lat !== "number" || typeof fix.lon !== "number") return;
-      void dumpApi.publishLocation(
-        fix.lat,
-        fix.lon,
-        typeof fix.accuracy === "number" && Number.isFinite(fix.accuracy) ? fix.accuracy : 20,
-        typeof fix.heading === "number" && Number.isFinite(fix.heading) ? fix.heading : null,
-        typeof fix.speed === "number" && Number.isFinite(fix.speed) ? fix.speed : null,
-        false
-      );
+      // BackgroundLocationService / MainActivity already publishes directly via Rust JNI
+      // so we only surface the first-fix confirmation toast/log here without double-publishing.
       if (!announced) {
         announced = true;
         const acc = Math.round(fix.accuracy ?? 20);

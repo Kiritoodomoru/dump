@@ -59,12 +59,22 @@ object BackgroundLocationBridge {
         return "err:lib_load:${t.message}"
       }
     }
-    val dataDir = context.filesDir.absolutePath
-    val acc = if (location.hasAccuracy()) location.accuracy else 25f
-    val hasHeading = location.hasBearing()
-    val heading = if (hasHeading) location.bearing else 0f
-    val hasSpeed = location.hasSpeed()
-    val speed = if (hasSpeed) location.speed else 0f
+    if (!location.latitude.isFinite() || !location.longitude.isFinite()) {
+      return "err:non_finite_coords"
+    }
+    val dataDir = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+      context.dataDir.absolutePath
+    } else {
+      context.applicationInfo.dataDir
+    }
+    val rawAcc = if (location.hasAccuracy()) location.accuracy else 25f
+    val acc = if (rawAcc.isFinite() && rawAcc >= 0f) rawAcc else 25f
+    val rawHeading = if (location.hasBearing()) location.bearing else Float.NaN
+    val hasHeading = rawHeading.isFinite()
+    val heading = if (hasHeading) rawHeading else 0f
+    val rawSpeed = if (location.hasSpeed()) location.speed else Float.NaN
+    val hasSpeed = rawSpeed.isFinite() && rawSpeed >= 0f
+    val speed = if (hasSpeed) rawSpeed else 0f
     val now = System.currentTimeMillis()
     setLastFixMs(context, now)
     val res = try {

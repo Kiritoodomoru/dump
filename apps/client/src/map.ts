@@ -565,6 +565,8 @@ export class MapView {
   private programmaticMove = false;
   private lastZoom = 0;
   private fitted = false;
+  private fittedWithPeers = false;
+  private userMovedMap = false;
   private simAllowed = false;
   private pickingSim = false;
   private lastW = 0;
@@ -755,6 +757,7 @@ export class MapView {
     this.lastZoom = map.getZoom();
     map.on("dragstart", (ev) => {
       if (ev.originalEvent) {
+        this.userMovedMap = true;
         this.programmaticMove = false;
         if (this.focusedKey) this.unlockFocus();
       }
@@ -962,7 +965,7 @@ export class MapView {
       { userId: string; callsign: string; isMe: boolean; color: string; lat: number; lon: number; detectedAtMs: number }
     >();
     for (const p of this.people) {
-      if (!p.home) continue;
+      if (!p.home || !Number.isFinite(p.home.lat) || !Number.isFinite(p.home.lon)) continue;
       const existing = homesByUser.get(p.userId);
       if (!existing || p.home.detectedAtMs >= existing.detectedAtMs) {
         homesByUser.set(p.userId, {
@@ -1029,6 +1032,7 @@ export class MapView {
     const seen = new Set<string>();
 
     for (const p of this.people) {
+      if (!Number.isFinite(p.lat) || !Number.isFinite(p.lon)) continue;
       seen.add(p.key);
       let pin = this.markers.get(p.key);
       if (!pin) {
@@ -1169,9 +1173,20 @@ export class MapView {
   }
 
   private maybeFit() {
-    if (this.fitted || !this.map || this.people.length === 0) return;
-    this.fitted = true;
-    this.fitAll(false);
+    if (!this.map || this.people.length === 0) return;
+    const hasPeers = this.people.some((p) => !p.isMe);
+    if (!this.fitted) {
+      this.fitted = true;
+      this.fittedWithPeers = hasPeers;
+      this.fitAll(false);
+      return;
+    }
+    // If initial auto-fit only framed our own pin before friends' locations arrived,
+    // automatically re-frame once the first friend pin arrives (unless user already moved/locked).
+    if (!this.fittedWithPeers && hasPeers && !this.userMovedMap && !this.focusedKey) {
+      this.fittedWithPeers = true;
+      this.fitAll(true);
+    }
   }
 
   fitWorld(animate: boolean) {

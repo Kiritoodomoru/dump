@@ -14,6 +14,7 @@ import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.util.TypedValue
@@ -52,6 +53,8 @@ import java.io.File
 class MainActivity : TauriActivity() {
   var pendingApkPath: String? = null
   private var appWebView: WebView? = null
+  private var fallbackLocationManager: LocationManager? = null
+  private var fallbackLocationListener: LocationListener? = null
   private var pendingStartLocation: Boolean = false
   private var askedBackgroundPermission: Boolean = false
   private var updateBannerView: View? = null
@@ -123,9 +126,6 @@ class MainActivity : TauriActivity() {
     BackgroundLocationService.onStoppedCallback = {
       dispatchLocationStoppedToWebView()
     }
-    if (BackgroundLocationBridge.isEnabled(this) && hasLocationPermission()) {
-      BackgroundLocationBridge.startServiceAndWorker(this)
-    }
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -137,6 +137,15 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     BackgroundLocationService.isUiActive = true
+    // Start/revive background GPS safely once the Activity is actually in the foreground
+    if (BackgroundLocationBridge.isEnabled(this) && hasLocationPermission()) {
+      BackgroundLocationBridge.startServiceAndWorker(this)
+      Handler(Looper.getMainLooper()).postDelayed({
+        if (BackgroundLocationBridge.isEnabled(this) && !BackgroundLocationService.isRunning) {
+          startForegroundFallbackLocation()
+        }
+      }, 1500L)
+    }
     val pending = UpdateRepository.pendingInstallApkPath ?: pendingApkPath
     if (pending != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {
       UpdateRepository.pendingInstallApkPath = null
@@ -147,11 +156,13 @@ class MainActivity : TauriActivity() {
 
   override fun onPause() {
     BackgroundLocationService.isUiActive = false
+    stopForegroundFallbackLocation()
     super.onPause()
   }
 
   override fun onDestroy() {
     BackgroundLocationService.isUiActive = false
+    stopForegroundFallbackLocation()
     BackgroundLocationService.onLocationCallback = null
     BackgroundLocationService.onErrorCallback = null
     BackgroundLocationService.onStoppedCallback = null
@@ -218,27 +229,106 @@ class MainActivity : TauriActivity() {
     }
     BackgroundLocationBridge.startServiceAndWorker(this)
 
-    // On Android 10+, prompt once for "Allow all the time" so background GPS survives OEM kills & reboots
+    // Fallback: if OEM battery/FGS restrictions block BackgroundLocationService, keep live GPS running in foreground
+    Handler(Looper.getMainLooper()).postDelayed({
+      if (BackgroundLocationBridge.isEnabled(this) && !BackgroundLocationService.isRunning) {
+        startForegroundFallbackLocation()
+      }
+    }, 1500L)
+
+    // On Android 10+, prompt once (after service starts) for "Allow all the time" so background GPS survives OEM kills
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
       !BackgroundLocationBridge.hasBackgroundLocationPermission(this) &&
       !askedBackgroundPermission
     ) {
       askedBackgroundPermission = true
-      Toast.makeText(
-        this,
-        "Select 'Allow all the time' so Dump GPS keeps updating even when closed.",
-        Toast.LENGTH_LONG,
-      ).show()
-      ActivityCompat.requestPermissions(
-        this,
-        arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION),
-        1002,
-      )
+      Handler(Looper.getMainLooper()).postDelayed({
+        if (!isFinishing && !isDestroyed && !BackgroundLocationBridge.hasBackgroundLocationPermission(this)) {
+          Toast.makeText(
+            this,
+            "Select 'Allow all the time' so Dump GPS keeps updating even when closed.",
+            Toast.LENGTH_LONG,
+          ).show()
+          ActivityCompat.requestPermissions(
+            this,
+            arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION),
+            1002,
+          )
+        }
+      }, 2500L)
     }
+  }
+
+  @SuppressLint("MissingPermission")
+  private fun startForegroundFallbackLocation() {
+    if (!hasLocationPermission()) return
+    stopForegroundFallbackLocation()
+    val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
+    fallbackLocationManager = lm
+    val listener = object : LocationListener {
+      override fun onLocationChanged(location: Location) {
+        lifecycleScope.launch(Dispatchers.IO) {
+          BackgroundLocationBridge.publish(applicationContext, location)
+        }
+        dispatchLocationToWebView(location)
+      }
+    }
+    fallbackLocationListener = listener
+    val providers = mutableListOf<String>()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && lm.allProviders.contains(LocationManager.FUSED_PROVIDER)) {
+      providers.add(LocationManager.FUSED_PROVIDER)
+    }
+    if (lm.allProviders.contains(LocationManager.GPS_PROVIDER) && lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+      providers.add(LocationManager.GPS_PROVIDER)
+    }
+    if (lm.allProviders.contains(LocationManager.NETWORK_PROVIDER) && lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+      providers.add(LocationManager.NETWORK_PROVIDER)
+    }
+    for (p in providers) {
+      try {
+        lm.requestLocationUpdates(p, 5_000L, 0f, listener, Looper.getMainLooper())
+      } catch (_: Throwable) {
+      }
+    }
+    val candidates = buildList {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
+      add(LocationManager.GPS_PROVIDER)
+      add(LocationManager.NETWORK_PROVIDER)
+      add(LocationManager.PASSIVE_PROVIDER)
+    }
+    var best: Location? = null
+    for (p in candidates) {
+      try {
+        val loc = lm.getLastKnownLocation(p)
+        if (loc != null && (best == null || loc.time > best!!.time)) {
+          best = loc
+        }
+      } catch (_: Exception) {
+      }
+    }
+    best?.let { loc ->
+      lifecycleScope.launch(Dispatchers.IO) {
+        BackgroundLocationBridge.publish(applicationContext, loc)
+      }
+      dispatchLocationToWebView(loc)
+    }
+  }
+
+  private fun stopForegroundFallbackLocation() {
+    val lm = fallbackLocationManager
+    val listener = fallbackLocationListener
+    if (lm != null && listener != null) {
+      try {
+        lm.removeUpdates(listener)
+      } catch (_: Exception) {
+      }
+    }
+    fallbackLocationListener = null
   }
 
   fun stopLocationUpdates() {
     pendingStartLocation = false
+    stopForegroundFallbackLocation()
     BackgroundLocationBridge.stopServiceAndWorker(this)
   }
 

@@ -88,7 +88,16 @@ class BackgroundLocationService : Service() {
       return START_NOT_STICKY
     }
 
-    startForegroundCompat(buildNotification())
+    try {
+      startForegroundCompat(buildNotification())
+    } catch (t: Throwable) {
+      Log.w(TAG, "Unable to enter foreground location mode (continuing with WorkManager fallback): ${t.message}")
+      isRunning = false
+      BackgroundLocationBridge.schedulePeriodicWorker(applicationContext)
+      BackgroundLocationBridge.enqueueImmediateWorker(applicationContext)
+      stopSelf()
+      return START_NOT_STICKY
+    }
     isRunning = true
     startLocationTracking()
     startHeartbeat()
@@ -178,7 +187,7 @@ class BackgroundLocationService : Service() {
     var registered = 0
     for (p in providers) {
       try {
-        lm.requestLocationUpdates(p, 5_000L, 2f, listener, Looper.getMainLooper())
+        lm.requestLocationUpdates(p, 5_000L, 0f, listener, Looper.getMainLooper())
         registered++
       } catch (t: Throwable) {
         Log.w(TAG, "Failed registering provider $p: ${t.message}")
@@ -231,29 +240,24 @@ class BackgroundLocationService : Service() {
     val now = System.currentTimeMillis()
     BackgroundLocationBridge.setLastFixMs(applicationContext, now)
 
-    val uiCb = onLocationCallback
-    if (isUiActive && uiCb != null) {
-      // MainActivity WebView is foregrounded: forward directly so the UI & live engine publish it
-      uiCb(location)
-      BackgroundLocationBridge.setLastSyncMs(applicationContext, now)
-      lastPublishedMs = now
-      lastPublishedLoc = location
-      updateNotification()
-      return
-    }
-
-    // App is backgrounded or closed: publish E2EE location directly via Rust JNI
     val movedMeters = lastPublishedLoc?.distanceTo(location) ?: Float.MAX_VALUE
     val elapsed = now - lastPublishedMs
-    if (!forceBgPublish && elapsed < 12_000L && movedMeters < 15f) {
+    val minIntervalMs = if (isUiActive) 4_000L else 12_000L
+    if (!forceBgPublish && elapsed < minIntervalMs && (isUiActive || movedMeters < 15f)) {
       return
     }
     lastPublishedMs = now
     lastPublishedLoc = location
 
+    // Always publish directly via Rust JNI (works whether WebView is ready, backgrounded, or closed)
     scope.launch {
       BackgroundLocationBridge.publish(applicationContext, location)
       updateNotification()
+    }
+
+    val uiCb = onLocationCallback
+    if (isUiActive && uiCb != null) {
+      uiCb(location)
     }
   }
 
@@ -261,10 +265,11 @@ class BackgroundLocationService : Service() {
     heartbeatJob?.cancel()
     heartbeatJob = scope.launch {
       while (isActive) {
-        delay(60_000L)
+        delay(30_000L)
         val now = System.currentTimeMillis()
         val lastSync = BackgroundLocationBridge.getLastSyncMs(applicationContext)
-        if (!isUiActive && now - lastSync >= 120_000L) {
+        val staleThreshold = if (isUiActive) 45_000L else 120_000L
+        if (now - lastSync >= staleThreshold) {
           locationManager?.let { lm ->
             bestLastKnown(lm)?.let { loc ->
               BackgroundLocationBridge.publish(applicationContext, loc)
