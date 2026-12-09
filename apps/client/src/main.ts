@@ -670,7 +670,9 @@ class DumpApp {
       !this.showUserModal &&
       !this.showGroupCreate &&
       !this.buildUpdateBannerHtml() &&
-      !this.root.querySelector(".update-banner")
+      !this.root.querySelector(
+        ".update-banner, #user-modal-backdrop, #friend-modal-backdrop, #lightbox-overlay, #ctx-backdrop, .context-menu, #group-create-form"
+      )
     ) {
       const wsPill = this.root.querySelector("#ws-status-pill");
       if (wsPill) {
@@ -3526,7 +3528,7 @@ class DumpApp {
               <div class="user-credits-grid">
                 <div class="profile-row">
                   <span class="profile-label">APPLICATION</span>
-                  <span class="profile-val"><strong>dump</strong></span>
+                  <span class="profile-val"><strong>DUMP</strong></span>
                 </div>
                 <div class="profile-row">
                   <span class="profile-label">VERSION</span>
