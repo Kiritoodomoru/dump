@@ -1250,12 +1250,16 @@ class DumpApp {
 
     const people: MapPerson[] = telems.map((t) => {
       const own = t.user_id === session.user_id;
+      const peer = own ? null : snap.peers.find((p) => p.user_id === t.user_id) ?? null;
       const multi = (perUser.get(t.user_id) ?? 0) > 1;
       const detailParts = [t.simulated ? "SIMULATED" : "REAL GPS", t.precision.toUpperCase()];
       if (t.distance_label) detailParts.push(`${t.distance_label} ${t.arrow ?? ""}`.trim());
-      if (t.speed_mps !== null && t.speed_mps > 0.3) {
-        detailParts.push(`${(t.speed_mps * 3.6).toFixed(1)} km/h`);
+      const speedKmh = t.speed_mps !== null && t.speed_mps > 0.3 ? t.speed_mps * 3.6 : null;
+      if (speedKmh !== null) {
+        detailParts.push(`${speedKmh.toFixed(1)} km/h`);
       }
+      const rawDevices = own ? snap.own_devices : peer?.devices ?? [];
+      const anyOnline = rawDevices.some((d) => d.online);
       return {
         key: t.device_id,
         userId: t.user_id,
@@ -1269,16 +1273,39 @@ class DumpApp {
         color: validHex(t.color) ?? defaultColorFor(t.user_id),
         ts: t.ts_ms,
         isMe: false,
+        isOwnAccount: own,
         simulated: Boolean(t.simulated),
         home: t.home
           ? { lat: t.home.lat, lon: t.home.lon, detectedAtMs: t.home.detected_at_ms }
           : null,
-        avatarUrl: t.avatar_data_url ?? null,
+        avatarUrl: t.avatar_data_url ?? (own ? this.getMyAvatarUrl() : null),
+        online: anyOnline,
+        accuracyM: t.accuracy_m,
+        speedKmh,
+        distanceLabel: t.distance_label,
+        cardinal: t.cardinal,
+        arrow: t.arrow,
+        precision: t.precision,
+        devices: rawDevices.map((d) => ({
+          label: d.label,
+          platform: d.platform,
+          online: d.online,
+          lastSeenMs: d.last_seen_ms,
+        })),
+        shareModeFromMe: peer?.share_mode_from_me ?? null,
+        linkedAtMs: peer?.linked_at_ms ?? null,
+        joinedAtMs: own ? session.joined_at_ms ?? null : peer?.joined_at_ms ?? null,
+        invitedByCallsign: own ? session.invited_by_callsign ?? null : peer?.invited_by_callsign ?? null,
+        invitedCount: own ? session.invited_count ?? null : peer?.invited_count ?? null,
       };
     });
 
     if (snap.my_location) {
       const isSim = Boolean(snap.my_location.simulated);
+      const mySpeedKmh =
+        snap.my_location.speed_mps !== null && snap.my_location.speed_mps > 0.3
+          ? snap.my_location.speed_mps * 3.6
+          : null;
       people.push({
         key: "me",
         userId: session.user_id,
@@ -1292,6 +1319,7 @@ class DumpApp {
         color: this.myMapColor(),
         ts: snap.my_location.ts_ms,
         isMe: true,
+        isOwnAccount: true,
         simulated: isSim,
         home: snap.my_home
           ? {
@@ -1301,6 +1329,19 @@ class DumpApp {
             }
           : null,
         avatarUrl: this.getMyAvatarUrl(),
+        online: snap.connected,
+        accuracyM: snap.my_location.accuracy_m,
+        speedKmh: mySpeedKmh,
+        precision: snap.precision,
+        devices: snap.own_devices.map((d) => ({
+          label: d.label,
+          platform: d.platform,
+          online: d.online,
+          lastSeenMs: d.last_seen_ms,
+        })),
+        joinedAtMs: session.joined_at_ms ?? null,
+        invitedByCallsign: session.invited_by_callsign ?? null,
+        invitedCount: session.invited_count ?? null,
       });
     }
     return people;

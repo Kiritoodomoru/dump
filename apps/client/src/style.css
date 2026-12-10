@@ -1212,36 +1212,98 @@ button.active {
   left: 10px;
   bottom: 42px;
   z-index: 6;
-  min-width: 230px;
-  max-width: 300px;
-  padding: 8px 10px;
+  width: min(310px, calc(100% - 20px));
+  max-height: calc(100% - 96px);
+  padding: 12px 12px 10px;
   background: var(--bg-panel);
   border: 1px solid var(--c, var(--accent));
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.72);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.78);
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 8px;
 }
 
 .map-pin-card.hidden {
   display: none;
 }
 
-.map-pin-card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  border-bottom: 1px solid var(--border);
-  padding-bottom: 4px;
+.map-pin-card-close-abs {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
 }
 
-.map-pin-card-title {
+.map-pin-card-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 7px;
+  padding-top: 2px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.map-pin-card-avatar {
+  width: 68px;
+  height: 68px;
+  border-radius: 50%;
+  background: var(--c, var(--accent));
+  border: 1.5px solid #ffffff;
+  box-shadow: 0 0 16px color-mix(in srgb, var(--c, var(--accent)) 55%, transparent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.map-pin-card-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+  display: block;
+}
+
+.map-pin-card-avatar-initials {
+  font-size: 22px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: var(--ink, #050806);
+  line-height: 1;
+}
+
+.map-pin-card-identity {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.map-pin-card-callsign {
+  color: var(--c, var(--accent));
+  font-size: 13.5px;
+  letter-spacing: 0.03em;
+}
+
+.map-pin-card-sub {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  color: var(--c, var(--accent));
-  font-size: 12px;
+  gap: 7px;
+  font-size: 11px;
+}
+
+.map-pin-status.online {
+  color: var(--accent);
+  font-weight: 700;
+  font-size: 10px;
+}
+
+.map-pin-status.offline {
+  color: var(--fg-dim);
+  font-size: 10px;
 }
 
 .map-pin-card-dev {
@@ -1254,16 +1316,105 @@ button.active {
   font-size: 12px;
 }
 
-.map-pin-card-meta {
+.map-pin-card-body {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 7px;
+  overflow-y: auto;
+  min-height: 0;
+  padding-right: 2px;
+}
+
+.map-pin-card-badges {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.map-pin-info-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
   font-size: 11px;
+}
+
+.map-pin-info-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.map-pin-info-k {
   color: var(--fg-dim);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
+
+.map-pin-info-v {
+  color: var(--fg);
+  text-align: right;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  word-break: break-all;
+}
+
+.map-pin-devices {
+  border-top: 1px solid var(--border);
+  padding-top: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.map-pin-devices-head {
+  font-size: 10px;
+  color: var(--fg-dim);
+  letter-spacing: 0.05em;
+  font-weight: 700;
+}
+
+.map-pin-device-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.map-pin-device-dot.online {
+  color: var(--accent);
+  font-size: 9px;
+}
+
+.map-pin-device-dot.offline {
+  color: var(--fg-dim);
+  font-size: 9px;
+}
+
+.map-pin-device-name {
+  color: var(--fg);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.map-pin-device-plat {
+  color: var(--fg-dim);
+  font-size: 10px;
+  text-transform: uppercase;
 }
 
 .map-pin-card-actions {
   margin-top: 2px;
+  display: flex;
+}
+
+.map-pin-card-actions .map-btn {
+  width: 100%;
 }
 
 .map-ping-toast {

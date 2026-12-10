@@ -12,6 +12,13 @@ import {
 // Use a static same-origin worker asset instead of a blob: worker (required for Tauri WKWebView).
 maplibregl.setWorkerUrl(workerUrl);
 
+export interface MapPersonDevice {
+  label: string;
+  platform: string;
+  online: boolean;
+  lastSeenMs: number;
+}
+
 export interface MapPerson {
   key: string;
   userId: string;
@@ -25,9 +32,23 @@ export interface MapPerson {
   color: string;
   ts: number;
   isMe: boolean;
+  isOwnAccount?: boolean;
   simulated: boolean;
   home?: { lat: number; lon: number; detectedAtMs: number } | null;
   avatarUrl?: string | null;
+  online?: boolean;
+  accuracyM?: number | null;
+  speedKmh?: number | null;
+  distanceLabel?: string | null;
+  cardinal?: string | null;
+  arrow?: string | null;
+  precision?: string;
+  devices?: MapPersonDevice[];
+  shareModeFromMe?: string | null;
+  linkedAtMs?: number | null;
+  joinedAtMs?: number | null;
+  invitedByCallsign?: string | null;
+  invitedCount?: number | null;
 }
 
 export interface MapPingInput {
@@ -1411,8 +1432,34 @@ export class MapView {
     const ageTxt = ageSec < 60 ? `${ageSec}s ago` : `${formatStaleDuration(ageSec)} ago`;
     const isStale = !p.isMe && ageSec >= 60;
     const atHome = Boolean(p.home && approxDistanceM(p.lat, p.lon, p.home.lat, p.home.lon) <= 120);
+    const ink = contrastInkForHex(p.color);
+    const hasAvatar = Boolean(p.avatarUrl && p.avatarUrl.startsWith("data:image/"));
+    const avatarInner = hasAvatar
+      ? `<img class="map-pin-card-avatar-img" src="${p.avatarUrl}" alt="@${escapeMapHtml(p.callsign)}" />`
+      : `<span class="map-pin-card-avatar-initials">${escapeMapHtml(avatarInitials(p.callsign))}</span>`;
+
+    const fmtDate = (ms?: number | null): string | null => {
+      if (!ms || ms <= 0) return null;
+      try {
+        return new Date(ms).toLocaleDateString(undefined, {
+          year: "numeric",
+          month: "short",
+          day: "numeric",
+        });
+      } catch {
+        return null;
+      }
+    };
+
+    const statusBadge =
+      typeof p.online === "boolean"
+        ? p.online
+          ? `<span class="map-pin-status online">● ONLINE</span>`
+          : `<span class="map-pin-status offline">○ OFFLINE</span>`
+        : "";
 
     this.pinCardEl.style.setProperty("--c", p.color);
+    this.pinCardEl.style.setProperty("--ink", ink);
     const srcHtml = p.simulated
       ? `<span class="src-badge sim">SOURCE: SIMULATED LOCATION</span>`
       : `<span class="src-badge real">SOURCE: REAL GPS</span>`;
@@ -1426,25 +1473,100 @@ export class MapView {
           formatStaleDuration(ageSec).toUpperCase()
         )}</span>`
       : "";
+
+    const infoRows: string[] = [];
+    if (p.distanceLabel) {
+      const distVal = [p.distanceLabel, p.cardinal ?? "", p.arrow ?? ""].filter(Boolean).join(" ");
+      infoRows.push(
+        `<div class="map-pin-info-row"><span class="map-pin-info-k">DISTANCE</span><span class="map-pin-info-v">${escapeMapHtml(distVal)}</span></div>`
+      );
+    }
+    const accTxt = typeof p.accuracyM === "number" && p.accuracyM > 0 ? ` (±${Math.round(p.accuracyM)}m)` : "";
+    infoRows.push(
+      `<div class="map-pin-info-row"><span class="map-pin-info-k">POSITION</span><span class="map-pin-info-v">${p.lat.toFixed(5)}, ${p.lon.toFixed(5)}${accTxt}</span></div>`
+    );
+    if (typeof p.speedKmh === "number" && p.speedKmh > 0.5) {
+      infoRows.push(
+        `<div class="map-pin-info-row"><span class="map-pin-info-k">SPEED</span><span class="map-pin-info-v">${p.speedKmh.toFixed(1)} km/h</span></div>`
+      );
+    }
+    const updatedVal = [ageTxt, p.precision ? p.precision.toUpperCase() : ""].filter(Boolean).join(" · ");
+    infoRows.push(
+      `<div class="map-pin-info-row"><span class="map-pin-info-k">UPDATED</span><span class="map-pin-info-v">${escapeMapHtml(updatedVal)}</span></div>`
+    );
+    if (!p.isMe && !p.isOwnAccount && p.shareModeFromMe) {
+      infoRows.push(
+        `<div class="map-pin-info-row"><span class="map-pin-info-k">SHARING</span><span class="map-pin-info-v">${escapeMapHtml(p.shareModeFromMe.toUpperCase())}</span></div>`
+      );
+    }
+    const joinedStr = fmtDate(p.joinedAtMs);
+    if (joinedStr) {
+      infoRows.push(
+        `<div class="map-pin-info-row"><span class="map-pin-info-k">JOINED</span><span class="map-pin-info-v">${escapeMapHtml(joinedStr)}</span></div>`
+      );
+    }
+    const linkedStr = !p.isMe && !p.isOwnAccount ? fmtDate(p.linkedAtMs) : null;
+    if (linkedStr) {
+      infoRows.push(
+        `<div class="map-pin-info-row"><span class="map-pin-info-k">PAIRED</span><span class="map-pin-info-v">${escapeMapHtml(linkedStr)}</span></div>`
+      );
+    }
+    if (p.invitedByCallsign) {
+      infoRows.push(
+        `<div class="map-pin-info-row"><span class="map-pin-info-k">INVITED BY</span><span class="map-pin-info-v">@${escapeMapHtml(p.invitedByCallsign)}</span></div>`
+      );
+    }
+    if (typeof p.invitedCount === "number" && p.invitedCount > 0) {
+      infoRows.push(
+        `<div class="map-pin-info-row"><span class="map-pin-info-k">INVITES</span><span class="map-pin-info-v">${p.invitedCount}</span></div>`
+      );
+    }
+    infoRows.push(
+      `<div class="map-pin-info-row"><span class="map-pin-info-k">COLOR</span><span class="map-pin-info-v"><span class="peer-swatch" style="--c:${p.color}"></span> ${p.color.toUpperCase()}</span></div>`
+    );
+
+    const devicesHtml =
+      p.devices && p.devices.length > 0
+        ? `<div class="map-pin-devices">
+            <div class="map-pin-devices-head">DEVICES (${p.devices.length})</div>
+            ${p.devices
+              .map(
+                (d) =>
+                  `<div class="map-pin-device-row">
+                    <span class="map-pin-device-dot ${d.online ? "online" : "offline"}">${d.online ? "●" : "○"}</span>
+                    <span class="map-pin-device-name">${escapeMapHtml(d.label)}</span>
+                    <span class="map-pin-device-plat">${escapeMapHtml(d.platform)}</span>
+                  </div>`
+              )
+              .join("")}
+          </div>`
+        : "";
+
     this.pinCardEl.innerHTML = `
-      <div class="map-pin-card-head">
-        <span class="map-pin-card-title">
-          <span class="peer-swatch" style="--c:${p.color}"></span>
-          <strong>@${escapeMapHtml(p.callsign)}</strong>
-          <span class="map-pin-card-dev">(${escapeMapHtml(p.deviceLabel)})</span>
-        </span>
-        <button type="button" data-card-close="1" class="map-card-x">×</button>
+      <button type="button" data-card-close="1" class="map-card-x map-pin-card-close-abs">×</button>
+      <div class="map-pin-card-hero">
+        <div class="map-pin-card-avatar" style="--c:${p.color};--ink:${ink}">${avatarInner}</div>
+        <div class="map-pin-card-identity">
+          <strong class="map-pin-card-callsign">@${escapeMapHtml(p.callsign)}</strong>
+          <div class="map-pin-card-sub">
+            <span class="map-pin-card-dev">${escapeMapHtml(p.deviceLabel)}</span>
+            ${statusBadge}
+          </div>
+        </div>
       </div>
-      <div class="map-pin-card-meta">
-        ${srcHtml}
-        ${homeHtml}
-        ${staleHtml}
-        <span>POS ${p.lat.toFixed(5)}, ${p.lon.toFixed(5)}</span>
-        <span>${escapeMapHtml(p.detail)} · ${ageTxt}</span>
-        <span>HEX ${p.color.toUpperCase()}</span>
+      <div class="map-pin-card-body">
+        <div class="map-pin-card-badges">
+          ${srcHtml}
+          ${homeHtml}
+          ${staleHtml}
+        </div>
+        <div class="map-pin-info-grid">
+          ${infoRows.join("")}
+        </div>
+        ${devicesHtml}
       </div>
       ${
-        !p.isMe
+        !p.isMe && !p.isOwnAccount
           ? `<div class="map-pin-card-actions"><button type="button" class="map-btn primary" data-card-chat="${escapeMapHtml(p.userId)}">OPEN CHAT</button></div>`
           : ""
       }
