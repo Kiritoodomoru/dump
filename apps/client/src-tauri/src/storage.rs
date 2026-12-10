@@ -6,9 +6,19 @@ use dump_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
+
+static STORE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn store_lock() -> &'static Mutex<()> {
+    STORE_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 pub const HOME_CLUSTER_RADIUS_M: f64 = 120.0;
 pub const HOME_DWELL_THRESHOLD_MS: i64 = 8 * 3600 * 1000;
@@ -194,22 +204,68 @@ impl ProfileStore {
         Self { path }
     }
 
+    fn backup_path(&self) -> PathBuf {
+        self.path.with_extension("json.bak")
+    }
+
+    fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+        if let Some(parent) = dest.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = dest.with_extension(format!("tmp.{}.{}", std::process::id(), seq));
+        let write_res = (|| -> Result<(), String> {
+            let mut file = File::create(&tmp).map_err(|e| e.to_string())?;
+            file.write_all(bytes).map_err(|e| e.to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(e) = fs::rename(&tmp, dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+        Ok(())
+    }
+
     pub fn load(&self) -> Option<StoredProfile> {
-        let data = fs::read_to_string(&self.path).ok()?;
-        serde_json::from_str(&data).ok()
+        let _guard = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(data) = fs::read_to_string(&self.path) {
+            if let Ok(profile) = serde_json::from_str::<StoredProfile>(&data) {
+                return Some(profile);
+            }
+        }
+        // Fallback to backup copy if primary file was truncated or corrupted by an OS kill/crash.
+        let bak = self.backup_path();
+        if let Ok(data) = fs::read_to_string(&bak) {
+            if let Ok(profile) = serde_json::from_str::<StoredProfile>(&data) {
+                let _ = Self::write_atomic(&self.path, data.as_bytes());
+                return Some(profile);
+            }
+        }
+        None
     }
 
     pub fn save(&self, profile: &StoredProfile) -> Result<(), String> {
         let json = serde_json::to_string_pretty(profile).map_err(|e| e.to_string())?;
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, json).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, &self.path).map_err(|e| e.to_string())?;
+        let bytes = json.as_bytes();
+        let _guard = store_lock().lock().unwrap_or_else(|e| e.into_inner());
+        Self::write_atomic(&self.path, bytes)?;
+        let _ = Self::write_atomic(&self.backup_path(), bytes);
         Ok(())
     }
 
     pub fn clear(&self) -> Result<(), String> {
+        let _guard = store_lock().lock().unwrap_or_else(|e| e.into_inner());
         if self.path.exists() {
             fs::remove_file(&self.path).map_err(|e| e.to_string())?;
+        }
+        let bak = self.backup_path();
+        if bak.exists() {
+            let _ = fs::remove_file(&bak);
         }
         Ok(())
     }

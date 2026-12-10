@@ -186,7 +186,9 @@ pub async fn publish_background_location(
         Ok(Ok((stream, _))) => stream,
         _ => {
             let fresh_token = refresh_token_standalone(&mut profile).await?;
-            let _ = store.save(&profile);
+            if !updated_via_engine {
+                let _ = store.save(&profile);
+            }
             let retry_url = format!("{}/v1/ws?token={}", ws_base, urlencoding::encode(&fresh_token));
             tokio::time::timeout(Duration::from_secs(10), connect_async(&retry_url))
                 .await
