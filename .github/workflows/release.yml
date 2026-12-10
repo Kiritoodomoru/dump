@@ -112,7 +112,10 @@ jobs:
 
       - name: Install Android NDK, CMake, and SDK platform
         run: |
-          SDKMANAGER="$(ls -d "${ANDROID_HOME}"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n1)"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          SDKMANAGER="$(ls -d "${SDK_ROOT}"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n1)"
           yes | "${SDKMANAGER}" --licenses >/dev/null || true
           "${SDKMANAGER}" "platforms;android-36" "ndk;27.2.12479018" "cmake;3.22.1"
 
@@ -130,9 +133,6 @@ jobs:
 
       - name: Initialize Tauri Android project & apply overlay
         working-directory: apps/client
-        env:
-          ANDROID_HOME: ${{ env.ANDROID_HOME }}
-          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
         run: |
           npx tauri android init
           cp -r android-overlay/* src-tauri/gen/android/app/
@@ -140,9 +140,6 @@ jobs:
 
       - name: Build Android APK
         working-directory: apps/client
-        env:
-          ANDROID_HOME: ${{ env.ANDROID_HOME }}
-          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
         run: |
           npx tauri android build --apk --target aarch64
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
