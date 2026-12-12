@@ -139,9 +139,40 @@ impl ClientEngine {
         let mut loaded = store.load();
         if let Some(p) = loaded.as_mut() {
             let mut dirty = prune_expired_messages(p, Utc::now().timestamp_millis());
+            if p.my_avatar.is_none() && p.my_avatar_updated_at_ms == 0 {
+                let own_uid = p.user_id;
+                if let Some(cached_av) = p.peer_locations.values().find_map(|loc| {
+                    if loc.user_id == own_uid {
+                        loc.avatar_data_url.as_ref().and_then(|raw| {
+                            let t = raw.trim();
+                            if t.starts_with("data:image/") && t.len() <= 250_000 {
+                                Some(t.to_string())
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    }
+                }) {
+                    p.my_avatar = Some(cached_av);
+                    p.my_avatar_updated_at_ms = 1;
+                    dirty = true;
+                }
+            }
             if p.my_avatar.is_some() && p.my_avatar_updated_at_ms == 0 {
                 p.my_avatar_updated_at_ms = 1;
                 dirty = true;
+            }
+            if p.my_avatar.is_some() {
+                let own_uid = p.user_id;
+                let av = p.my_avatar.clone();
+                for loc in p.peer_locations.values_mut() {
+                    if loc.user_id == own_uid && loc.avatar_data_url != av {
+                        loc.avatar_data_url = av.clone();
+                        dirty = true;
+                    }
+                }
             }
             if dirty {
                 let _ = store.save(p);
@@ -2549,15 +2580,52 @@ impl ClientEngine {
                 self.emit_snapshot().await;
             }
             ServerWsMessage::OwnDevicesUpdated { devices } => {
-                {
+                let (other_device_came_online, has_avatar, saved_loc) = {
                     let mut g = self.inner.write().await;
+                    let my_device_id = g.profile.as_ref().map(|p| p.device_id);
+                    let prev_online: std::collections::HashSet<Uuid> = g
+                        .own_devices
+                        .iter()
+                        .filter(|d| d.online)
+                        .map(|d| d.device_id)
+                        .collect();
+                    let newly_online = devices.iter().any(|d| {
+                        Some(d.device_id) != my_device_id
+                            && d.online
+                            && !prev_online.contains(&d.device_id)
+                    });
                     g.own_devices = devices.clone();
                     if let Some(p_mut) = g.profile.as_mut() {
                         p_mut.cached_own_devices = devices;
                         let _ = self.store.save(p_mut);
                     }
-                }
+                    let has_avatar = g
+                        .profile
+                        .as_ref()
+                        .map(|p| p.my_avatar.is_some() || p.my_avatar_updated_at_ms > 0)
+                        .unwrap_or(false);
+                    (newly_online, has_avatar, g.my_location.clone())
+                };
                 self.emit_snapshot().await;
+                // Push our current profile photo & location whenever another device on our account comes online
+                if other_device_came_online {
+                    if has_avatar {
+                        self.broadcast_avatar_sync().await;
+                    }
+                    if let Some(loc) = saved_loc {
+                        let _ = self
+                            .publish_location_with_ts(
+                                loc.lat,
+                                loc.lon,
+                                loc.accuracy_m,
+                                loc.heading_deg,
+                                loc.speed_mps,
+                                loc.simulated,
+                                loc.ts_ms,
+                            )
+                            .await;
+                    }
+                }
             }
             ServerWsMessage::ThemeUpdated { theme } => {
                 if let Some(t) = sanitize_theme(Some(theme)) {

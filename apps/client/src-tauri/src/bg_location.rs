@@ -5,11 +5,12 @@ use crate::storage::{
     record_location_dwell, LiveDeviceTelemetry, MyLocation, ProfileStore, StoredProfile,
 };
 use chrono::Utc;
-use dump_crypto::CONTEXT_LOCATION;
+use dump_crypto::{CONTEXT_CHAT, CONTEXT_LOCATION};
 use dump_geo::fuzz_coordinates;
 use dump_protocol::{
-    AuthSessionResponse, ChallengeRequest, ChallengeResponse, ClientWsMessage, LocationPayload,
-    LocationPrecision, ServerWsMessage, VerifyChallengeRequest,
+    AuthSessionResponse, ChallengeRequest, ChallengeResponse, ChatControl, ChatPayload,
+    ClientWsMessage, GroupChatPayload, LocationPayload, LocationPrecision, ServerWsMessage,
+    VerifyChallengeRequest,
 };
 use futures_util::{SinkExt, StreamExt};
 use std::path::Path;
@@ -54,6 +55,17 @@ fn sanitize_hex_color(opt: Option<String>) -> Option<String> {
     } else {
         None
     }
+}
+
+fn sanitize_avatar_url(opt: Option<String>) -> Option<String> {
+    opt.and_then(|raw| {
+        let t = raw.trim();
+        if t.starts_with("data:image/") && t.len() <= 250_000 {
+            Some(t.to_string())
+        } else {
+            None
+        }
+    })
 }
 
 async fn refresh_token_standalone(profile: &mut StoredProfile) -> Result<String, String> {
@@ -221,9 +233,150 @@ pub async fn publish_background_location(
                             profile_dirty = true;
                             got_ready = true;
                         }
+                        ServerWsMessage::ChatEnvelope {
+                            envelope,
+                            server_ts_ms,
+                            ..
+                        } => {
+                            if let Ok(bytes) = profile.keys.decrypt(&envelope, CONTEXT_CHAT) {
+                                if let Ok(mut payload) = serde_json::from_slice::<ChatPayload>(&bytes)
+                                {
+                                    if server_ts_ms > 0 {
+                                        payload.sent_at_ms = server_ts_ms;
+                                    }
+                                    match payload.control.clone() {
+                                        Some(ChatControl::SyncAvatar {
+                                            avatar_data_url,
+                                            updated_at_ms,
+                                        }) => {
+                                            if payload.sender_user_id == profile.user_id {
+                                                let valid_avatar =
+                                                    sanitize_avatar_url(avatar_data_url);
+                                                let effective_ts = if updated_at_ms > 0 {
+                                                    updated_at_ms
+                                                } else if valid_avatar.is_some() {
+                                                    1
+                                                } else {
+                                                    0
+                                                };
+                                                let should_apply = effective_ts
+                                                    > profile.my_avatar_updated_at_ms
+                                                    || (effective_ts
+                                                        == profile.my_avatar_updated_at_ms
+                                                        && profile.my_avatar.is_none()
+                                                        && valid_avatar.is_some());
+                                                if should_apply {
+                                                    profile.my_avatar = valid_avatar.clone();
+                                                    profile.my_avatar_updated_at_ms = effective_ts;
+                                                    let my_uid = profile.user_id;
+                                                    for existing in profile.peer_locations.values_mut()
+                                                    {
+                                                        if existing.user_id == my_uid {
+                                                            existing.avatar_data_url =
+                                                                valid_avatar.clone();
+                                                        }
+                                                    }
+                                                    profile_dirty = true;
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            let now_ms = Utc::now().timestamp_millis();
+                                            let still_valid = payload
+                                                .expires_at_ms
+                                                .map_or(true, |exp| exp > now_ms);
+                                            if still_valid {
+                                                let thread_peer_id = if payload.sender_user_id
+                                                    == profile.user_id
+                                                {
+                                                    payload.conversation_peer_id
+                                                } else {
+                                                    payload.sender_user_id
+                                                };
+                                                let list = profile
+                                                    .messages
+                                                    .entry(thread_peer_id)
+                                                    .or_default();
+                                                if !list.iter().any(|m| m.msg_id == payload.msg_id)
+                                                {
+                                                    list.push(payload);
+                                                    profile_dirty = true;
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        ServerWsMessage::GroupChatEnvelope {
+                            group_id,
+                            envelope,
+                            server_ts_ms,
+                            ..
+                        } => {
+                            if let Ok(bytes) = profile.keys.decrypt(&envelope, CONTEXT_CHAT) {
+                                if let Ok(mut payload) =
+                                    serde_json::from_slice::<GroupChatPayload>(&bytes)
+                                {
+                                    if server_ts_ms > 0 {
+                                        payload.sent_at_ms = server_ts_ms;
+                                    }
+                                    if payload.control.is_none() {
+                                        let now_ms = Utc::now().timestamp_millis();
+                                        let still_valid = payload
+                                            .expires_at_ms
+                                            .map_or(true, |exp| exp > now_ms);
+                                        if still_valid {
+                                            let list = profile
+                                                .group_messages
+                                                .entry(group_id)
+                                                .or_default();
+                                            if !list.iter().any(|m| m.msg_id == payload.msg_id) {
+                                                list.push(payload);
+                                                profile_dirty = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         ServerWsMessage::LocationEnvelope { envelope, .. } => {
                             if let Ok(bytes) = profile.keys.decrypt(&envelope, CONTEXT_LOCATION) {
                                 if let Ok(loc) = serde_json::from_slice::<LocationPayload>(&bytes) {
+                                    let incoming_avatar = sanitize_avatar_url(loc.avatar_data_url);
+                                    if loc.sender_user_id == profile.user_id {
+                                        let incoming_ts = if loc.avatar_updated_at_ms > 0 {
+                                            loc.avatar_updated_at_ms
+                                        } else if incoming_avatar.is_some() {
+                                            1
+                                        } else {
+                                            0
+                                        };
+                                        if incoming_ts > 0
+                                            && (incoming_ts > profile.my_avatar_updated_at_ms
+                                                || (incoming_ts == profile.my_avatar_updated_at_ms
+                                                    && profile.my_avatar.is_none()
+                                                    && incoming_avatar.is_some()))
+                                        {
+                                            profile.my_avatar = incoming_avatar.clone();
+                                            profile.my_avatar_updated_at_ms = incoming_ts;
+                                            let my_uid = profile.user_id;
+                                            for existing in profile.peer_locations.values_mut() {
+                                                if existing.user_id == my_uid {
+                                                    existing.avatar_data_url =
+                                                        incoming_avatar.clone();
+                                                }
+                                            }
+                                            profile_dirty = true;
+                                        }
+                                    }
+                                    let effective_avatar = if loc.sender_user_id == profile.user_id
+                                    {
+                                        profile.my_avatar.clone()
+                                    } else {
+                                        incoming_avatar
+                                    };
                                     let should_update = profile
                                         .peer_locations
                                         .get(&loc.sender_device_id)
@@ -252,7 +405,7 @@ pub async fn publish_background_location(
                                                 color: sanitize_hex_color(loc.color),
                                                 simulated: loc.simulated,
                                                 home: loc.home,
-                                                avatar_data_url: loc.avatar_data_url,
+                                                avatar_data_url: effective_avatar,
                                             },
                                         );
                                         profile_dirty = true;
