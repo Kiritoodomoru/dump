@@ -1,7 +1,9 @@
 package app.dump.terminal.location
 
 import android.annotation.SuppressLint
+import android.app.AlarmManager
 import android.app.Notification
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -16,6 +18,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -152,9 +155,30 @@ class BackgroundLocationService : Service() {
     // User swiped Dump away from Recents: keep background relay & GPS alive!
     if (BackgroundLocationBridge.shouldRunBackground(applicationContext)) {
       BackgroundLocationBridge.setUiActive(applicationContext, false)
-      BackgroundLocationBridge.startRelay(applicationContext)
+      BackgroundLocationBridge.ensureConnected(applicationContext)
       BackgroundLocationBridge.schedulePeriodicWorker(applicationContext)
       BackgroundLocationBridge.enqueueImmediateWorker(applicationContext)
+      scheduleAlarmRestart()
+    }
+  }
+
+  private fun scheduleAlarmRestart() {
+    try {
+      val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+      val intent = Intent(applicationContext, ServiceRestartReceiver::class.java)
+      val pi = PendingIntent.getBroadcast(
+        applicationContext,
+        42079,
+        intent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+      am.set(
+        AlarmManager.ELAPSED_REALTIME_WAKEUP,
+        SystemClock.elapsedRealtime() + 1_500L,
+        pi,
+      )
+    } catch (t: Throwable) {
+      Log.w(TAG, "Failed to schedule service restart alarm: ${t.message}")
     }
   }
 
@@ -236,32 +260,38 @@ class BackgroundLocationService : Service() {
     val canStartLocFromBg = isUiActive || BackgroundLocationBridge.hasBackgroundLocationPermission(this)
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-      val type = if (wantLoc && canStartLocFromBg) {
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING or
-          ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-      } else {
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+      if (wantLoc && canStartLocFromBg) {
+        try {
+          startForeground(
+            DumpNotificationHelper.BG_SILENT_NOTIF_ID,
+            notification,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING or
+              ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION,
+          )
+          return
+        } catch (t: Throwable) {
+          Log.w(TAG, "Combined remoteMessaging|location FGS start denied (${t.javaClass.simpleName}: ${t.message}); falling back to remoteMessaging only")
+        }
       }
-      try {
-        startForeground(DumpNotificationHelper.BG_SILENT_NOTIF_ID, notification, type)
-      } catch (se: SecurityException) {
-        // Fallback to remoteMessaging-only if Android denies background location FGS start
-        startForeground(
-          DumpNotificationHelper.BG_SILENT_NOTIF_ID,
-          notification,
-          ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING,
-        )
-      }
+      startForeground(
+        DumpNotificationHelper.BG_SILENT_NOTIF_ID,
+        notification,
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING,
+      )
     } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       if (wantLoc && canStartLocFromBg) {
-        startForeground(
-          DumpNotificationHelper.BG_SILENT_NOTIF_ID,
-          notification,
-          ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION,
-        )
-      } else {
-        startForeground(DumpNotificationHelper.BG_SILENT_NOTIF_ID, notification)
+        try {
+          startForeground(
+            DumpNotificationHelper.BG_SILENT_NOTIF_ID,
+            notification,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION,
+          )
+          return
+        } catch (t: Throwable) {
+          Log.w(TAG, "Location FGS start denied (${t.javaClass.simpleName}: ${t.message}); falling back to default FGS")
+        }
       }
+      startForeground(DumpNotificationHelper.BG_SILENT_NOTIF_ID, notification)
     } else {
       startForeground(DumpNotificationHelper.BG_SILENT_NOTIF_ID, notification)
     }

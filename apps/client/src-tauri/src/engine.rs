@@ -19,6 +19,7 @@ use dump_protocol::{
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::NotificationExt;
@@ -175,6 +176,9 @@ struct InnerState {
     joined_at_ms: i64,
     connected: bool,
     ws_tx: Option<mpsc::UnboundedSender<ClientWsMessage>>,
+    #[cfg(target_os = "android")]
+    ws_task: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(not(target_os = "android"))]
     ws_task: Option<tauri::async_runtime::JoinHandle<()>>,
 }
 
@@ -184,6 +188,8 @@ pub struct ClientEngine {
     http: reqwest::Client,
     inner: RwLock<InnerState>,
     address_cache: RwLock<HashMap<(i64, i64), String>>,
+    last_ws_activity_ms: AtomicI64,
+    last_ws_start_ms: AtomicI64,
 }
 
 impl ClientEngine {
@@ -266,6 +272,8 @@ impl ClientEngine {
                 ws_task: None,
             }),
             address_cache: RwLock::new(HashMap::new()),
+            last_ws_activity_ms: AtomicI64::new(0),
+            last_ws_start_ms: AtomicI64::new(0),
         });
 
         let eng_clone = engine.clone();
@@ -1453,13 +1461,35 @@ impl ClientEngine {
         Ok(cleaned)
     }
 
-    /// Ensures the relay WebSocket loop is active if logged in (called by Android background watchdog).
+    /// Ensures the relay WebSocket loop is active and healthy if logged in (called by Android background watchdog).
     pub async fn ensure_ws_connected(self: &Arc<Self>) {
-        let should_reconnect = {
+        let (has_profile, connected, ws_tx) = {
             let g = self.inner.read().await;
-            g.profile.is_some() && !g.connected
+            (g.profile.is_some(), g.connected, g.ws_tx.clone())
         };
-        if should_reconnect {
+        if !has_profile {
+            return;
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let last_act = self.last_ws_activity_ms.load(Ordering::SeqCst);
+        let last_start = self.last_ws_start_ms.load(Ordering::SeqCst);
+
+        if connected {
+            let stale = last_act > 0 && now_ms.saturating_sub(last_act) > 55_000;
+            if !stale {
+                if let Some(tx) = ws_tx {
+                    if tx.send(ClientWsMessage::Ping { ts_ms: now_ms }).is_ok() {
+                        return;
+                    }
+                }
+            }
+            // Socket is stale/zombie -> cleanly restart WS loop
+            self.start_ws_loop().await;
+            return;
+        }
+
+        // Only restart if we haven't already started a reconnect within the last 12s
+        if now_ms.saturating_sub(last_start) >= 12_000 {
             self.start_ws_loop().await;
         }
     }
@@ -2034,8 +2064,29 @@ impl ClientEngine {
     }
 
     async fn start_ws_loop(self: &Arc<Self>) {
+        let had_old = {
+            let mut g = self.inner.write().await;
+            let old = g.ws_task.take();
+            g.ws_tx = None;
+            g.connected = false;
+            if let Some(task) = old {
+                task.abort();
+                true
+            } else {
+                false
+            }
+        };
+        self.last_ws_start_ms
+            .store(Utc::now().timestamp_millis(), Ordering::SeqCst);
+        self.last_ws_activity_ms.store(0, Ordering::SeqCst);
+
         let eng = self.clone();
-        let handle = tauri::async_runtime::spawn(async move {
+        let ws_fut = async move {
+            // Let any aborted previous socket close cleanly before opening a new one so the
+            // server never evicts the new connection when the old TCP stream tears down.
+            if had_old {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
             loop {
                 let Some((server_url, token)) = ({
                     let g = eng.inner.read().await;
@@ -2052,13 +2103,21 @@ impl ClientEngine {
                     urlencoding::encode(&token)
                 );
 
-                match connect_async(&ws_url).await {
-                    Ok((ws_stream, _)) => {
+                let connect_outcome = tokio::time::timeout(
+                    std::time::Duration::from_secs(12),
+                    connect_async(&ws_url),
+                )
+                .await;
+
+                match connect_outcome {
+                    Ok(Ok((ws_stream, _))) => {
                         info!("Connected to Dump relay WebSocket");
                         let (mut write, mut read) = ws_stream.split();
                         let (tx, mut rx) = mpsc::unbounded_channel::<ClientWsMessage>();
 
                         let tx_ping = tx.clone();
+                        eng.last_ws_activity_ms
+                            .store(Utc::now().timestamp_millis(), Ordering::SeqCst);
                         {
                             let mut g = eng.inner.write().await;
                             g.ws_tx = Some(tx);
@@ -2101,6 +2160,8 @@ impl ClientEngine {
                             .await
                             {
                                 Ok(Some(Ok(frame))) => {
+                                    eng.last_ws_activity_ms
+                                        .store(Utc::now().timestamp_millis(), Ordering::SeqCst);
                                     if let Message::Text(txt) = frame {
                                         if let Ok(server_msg) =
                                             serde_json::from_str::<ServerWsMessage>(&txt)
@@ -2132,7 +2193,7 @@ impl ClientEngine {
                         }
                         eng.emit_snapshot().await;
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         warn!("WebSocket connect error: {}", e);
                         // Attempt Ed25519 challenge-response re-auth if token was rejected
                         if e.to_string().contains("401") {
@@ -2157,11 +2218,25 @@ impl ClientEngine {
                         }
                         eng.emit_snapshot().await;
                     }
+                    Err(_) => {
+                        warn!("WebSocket connect timeout (12s); retrying...");
+                        {
+                            let mut g = eng.inner.write().await;
+                            g.connected = false;
+                            g.ws_tx = None;
+                        }
+                        eng.emit_snapshot().await;
+                    }
                 }
 
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }
-        });
+        };
+
+        #[cfg(target_os = "android")]
+        let handle = crate::bg_location::bg_runtime().spawn(ws_fut);
+        #[cfg(not(target_os = "android"))]
+        let handle = tauri::async_runtime::spawn(ws_fut);
 
         let mut g = self.inner.write().await;
         if let Some(old) = g.ws_task.replace(handle) {
@@ -2419,7 +2494,7 @@ impl ClientEngine {
                                         target_device_id,
                                     }) => {
                                         let fresh =
-                                            now_ms.saturating_sub(payload.sent_at_ms) <= 60_000;
+                                            now_ms.saturating_sub(payload.sent_at_ms) <= 90_000;
                                         let matches_target = payload.sender_user_id == my_user_id
                                             || target_device_id
                                                 .map_or(true, |tid| tid == my_device_id);

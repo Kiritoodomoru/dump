@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
 import android.media.AudioAttributes
 import android.media.AudioManager
@@ -20,7 +21,11 @@ import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.Person
+import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.IconCompat
 import app.dump.terminal.MainActivity
 import app.dump.terminal.R
 
@@ -33,14 +38,16 @@ import app.dump.terminal.R
  *   and Answer / Decline action buttons.
  */
 object DumpNotificationHelper {
+  private const val TAG = "DumpNotifHelper"
   private const val LEGACY_GPS_CHANNEL_ID = "dump_bg_gps_channel"
   private const val LEGACY_GPS_NOTIF_ID = 42071
+  private const val LEGACY_CALL_CHANNEL_ID = "dump_incoming_calls"
 
   const val BG_SILENT_CHANNEL_ID = "dump_bg_service_silent"
   const val BG_SILENT_NOTIF_ID = 42072
 
   const val CHAT_CHANNEL_ID = "dump_chat_messages"
-  const val CALL_CHANNEL_ID = "dump_incoming_calls"
+  const val CALL_CHANNEL_ID = "dump_incoming_calls_v2"
   const val CALL_NOTIF_ID = 42090
 
   const val ACTION_OPEN_CALL = "app.dump.terminal.action.OPEN_CALL"
@@ -155,8 +162,20 @@ object DumpNotificationHelper {
       else -> R.mipmap.ic_launcher
     }
     return try {
-      BitmapFactory.decodeResource(context.resources, resId)
-    } catch (_: Throwable) {
+      // On API 26+, mipmap/ic_launcher* is an AdaptiveIconDrawable XML where BitmapFactory returns null.
+      val drawable = ContextCompat.getDrawable(context, resId)
+      if (drawable != null) {
+        val size = 128
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        drawable.setBounds(0, 0, size, size)
+        drawable.draw(canvas)
+        bmp
+      } else {
+        BitmapFactory.decodeResource(context.resources, resId)
+      }
+    } catch (t: Throwable) {
+      Log.w(TAG, "Failed rendering themed launcher bitmap: ${t.message}")
       null
     }
   }
@@ -208,6 +227,11 @@ object DumpNotificationHelper {
     nm.createNotificationChannel(chatChannel)
 
     // 3. High-priority Incoming Call channel with system ringtone & phone vibration
+    // Delete legacy v1 channel if present so devices get fresh IMPORTANCE_HIGH + ringtone settings
+    try {
+      nm.deleteNotificationChannel(LEGACY_CALL_CHANNEL_ID)
+    } catch (_: Throwable) {
+    }
     val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
     val ringAttrs = AudioAttributes.Builder()
       .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
@@ -307,7 +331,8 @@ object DumpNotificationHelper {
         .build()
 
       nm.notify(reqCode, notif)
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+      Log.e(TAG, "showChatNotification failed: ${t.message}", t)
     }
   }
 
@@ -319,13 +344,14 @@ object DumpNotificationHelper {
     fromCallsign: String,
     fromDeviceLabel: String,
     isVideo: Boolean,
-  ) {
-    try {
+  ): Boolean {
+    return try {
       ensureAllChannels(context)
       acquireBriefWakeLock(context)
       activeCallNotifId = callId
 
-      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        ?: return false
 
       val openIntent = Intent(context, MainActivity::class.java).apply {
         action = ACTION_OPEN_CALL
@@ -379,10 +405,10 @@ object DumpNotificationHelper {
       }
       val subtitle = if (isVideo) "Incoming video call · E2EE" else "Incoming voice call · E2EE"
       val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+      val themedBmp = themedLauncherBitmap(context)
 
-      val notif = NotificationCompat.Builder(context, CALL_CHANNEL_ID)
+      val builder = NotificationCompat.Builder(context, CALL_CHANNEL_ID)
         .setSmallIcon(R.drawable.ic_stat_dump)
-        .setLargeIcon(themedLauncherBitmap(context))
         .setColor(themedAccentColor(context))
         .setContentTitle(who)
         .setContentText(subtitle)
@@ -396,14 +422,62 @@ object DumpNotificationHelper {
         .setTimeoutAfter(50_000L)
         .setContentIntent(openPi)
         .setFullScreenIntent(openPi, true)
-        .addAction(android.R.drawable.ic_menu_call, "ANSWER", answerPi)
-        .addAction(android.R.drawable.ic_menu_close_clear_cancel, "DECLINE", declinePi)
-        .build()
 
+      if (themedBmp != null) {
+        builder.setLargeIcon(themedBmp)
+      }
+
+      // Use native Android CallStyle on API 31+ for guaranteed high-priority call heads-up & lockscreen UI
+      val appliedCallStyle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        try {
+          val personBuilder = Person.Builder()
+            .setName(who)
+            .setImportant(true)
+          if (themedBmp != null) {
+            personBuilder.setIcon(IconCompat.createWithBitmap(themedBmp))
+          }
+          val style = NotificationCompat.CallStyle.forIncomingCall(
+            personBuilder.build(),
+            declinePi,
+            answerPi,
+          ).setIsVideo(isVideo)
+          builder.setStyle(style)
+          true
+        } catch (t: Throwable) {
+          Log.w(TAG, "CallStyle setup failed, using standard call actions: ${t.message}")
+          false
+        }
+      } else {
+        false
+      }
+
+      if (!appliedCallStyle) {
+        builder
+          .addAction(android.R.drawable.ic_menu_call, "ANSWER", answerPi)
+          .addAction(android.R.drawable.ic_menu_close_clear_cancel, "DECLINE", declinePi)
+      }
+
+      val notif = builder.build()
       // Keep ringing until answered, declined, cancelled, or timed out
       notif.flags = notif.flags or Notification.FLAG_INSISTENT
       nm.notify(CALL_NOTIF_ID, notif)
-    } catch (_: Throwable) {
+      Log.i(TAG, "Posted incoming call notification for call=$callId from=$who (callStyle=$appliedCallStyle)")
+
+      val enabled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        nm.areNotificationsEnabled()
+      } else {
+        true
+      }
+      val channelAllowed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val ch = nm.getNotificationChannel(CALL_CHANNEL_ID)
+        ch == null || ch.importance != NotificationManager.IMPORTANCE_NONE
+      } else {
+        true
+      }
+      enabled && channelAllowed
+    } catch (t: Throwable) {
+      Log.e(TAG, "showIncomingCallNotification failed: ${t.message}", t)
+      false
     }
   }
 
@@ -416,7 +490,8 @@ object DumpNotificationHelper {
       ringHandler.post { stopRingingInternal() }
       val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
       nm.cancel(CALL_NOTIF_ID)
-    } catch (_: Throwable) {
+    } catch (t: Throwable) {
+      Log.w(TAG, "cancelIncomingCallNotification failed: ${t.message}")
     }
   }
 
@@ -424,13 +499,20 @@ object DumpNotificationHelper {
   private fun acquireBriefWakeLock(context: Context) {
     try {
       val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-      val wl = pm.newWakeLock(
-        PowerManager.PARTIAL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
-        "dump:incoming_call_wake",
-      )
+      val wl = try {
+        pm.newWakeLock(
+          PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+            PowerManager.ACQUIRE_CAUSES_WAKEUP or
+            PowerManager.ON_AFTER_RELEASE,
+          "dump:incoming_call_wake",
+        )
+      } catch (_: Throwable) {
+        pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dump:incoming_call_wake_partial")
+      }
       wl.setReferenceCounted(false)
-      wl.acquire(5_000L)
-    } catch (_: Throwable) {
+      wl.acquire(6_000L)
+    } catch (t: Throwable) {
+      Log.w(TAG, "acquireBriefWakeLock failed: ${t.message}")
     }
   }
 }

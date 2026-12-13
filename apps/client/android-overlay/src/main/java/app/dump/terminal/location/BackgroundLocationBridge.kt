@@ -1,11 +1,13 @@
 package app.dump.terminal.location
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.Location
 import android.os.Build
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.work.Constraints
@@ -109,10 +111,22 @@ object BackgroundLocationBridge {
     isVideo: Boolean,
     showNotification: Boolean,
   ) {
-    DumpNotificationHelper.startRinging(context, callId)
-    if (showNotification) {
-      DumpNotificationHelper.showIncomingCallNotification(
-        context,
+    val appCtx = context.applicationContext
+    val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    val km = appCtx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+    val isScreenOn = pm?.isInteractive ?: true
+    val isLocked = km?.isKeyguardLocked ?: false
+    val shouldShowNotif = showNotification || !BackgroundLocationService.isUiActive || !isScreenOn || isLocked
+
+    Log.i(
+      TAG,
+      "onNativeIncomingCall call=$callId from=@$fromCallsign showNotif=$showNotification " +
+        "uiActive=${BackgroundLocationService.isUiActive} screenOn=$isScreenOn locked=$isLocked -> post=$shouldShowNotif",
+    )
+
+    if (shouldShowNotif) {
+      val posted = DumpNotificationHelper.showIncomingCallNotification(
+        appCtx,
         callId,
         fromUserId,
         fromDeviceId,
@@ -120,6 +134,11 @@ object BackgroundLocationBridge {
         fromDeviceLabel,
         isVideo,
       )
+      if (!posted) {
+        DumpNotificationHelper.startRinging(appCtx, callId)
+      }
+    } else {
+      DumpNotificationHelper.startRinging(appCtx, callId)
     }
   }
 

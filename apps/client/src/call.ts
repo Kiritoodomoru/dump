@@ -148,6 +148,7 @@ export class CallManager {
   private remoteDeviceId: string | null = null;
   private remoteDeviceLabel: string | null = null;
   private pendingOfferSdp: string | null = null;
+  private incomingOfferReceivedAtMs = 0;
 
   // Media & WebRTC state
   private pc: RTCPeerConnection | null = null;
@@ -407,23 +408,35 @@ export class CallManager {
     if (ev.kind === "offer") {
       if (this.isBusy()) {
         if (this.callId === ev.call_id) return;
-        void dumpApi
-          .sendCallSignal({
-            peer_user_id: ev.from_user_id,
-            target_device_id: ev.from_device_id,
-            sync_own_devices: false,
-            call_id: ev.call_id,
-            kind: "busy",
-            reason: "busy",
-          })
-          .catch(() => {});
-        return;
+        // If a previous incoming call expired while Android WebView was frozen in background,
+        // clear the stale ringing state instead of falsely replying "busy" to a new call.
+        if (
+          this.phase === "incoming" &&
+          this.incomingOfferReceivedAtMs > 0 &&
+          Date.now() - this.incomingOfferReceivedAtMs > 55_000
+        ) {
+          this.cleanupResources();
+          this.phase = "idle";
+        } else {
+          void dumpApi
+            .sendCallSignal({
+              peer_user_id: ev.from_user_id,
+              target_device_id: ev.from_device_id,
+              sync_own_devices: false,
+              call_id: ev.call_id,
+              kind: "busy",
+              reason: "busy",
+            })
+            .catch(() => {});
+          return;
+        }
       }
 
       this.clearDismissTimer();
       this.resetSessionState();
 
       this.callId = ev.call_id;
+      this.incomingOfferReceivedAtMs = Date.now();
       this.callKind = ev.call_kind === "video" ? "video" : "audio";
       this.isCaller = false;
       this.peer = this.callbacks.getPeerInfo(ev.from_user_id, ev.from_callsign);
@@ -2085,6 +2098,7 @@ export class CallManager {
 
   private resetSessionState(): void {
     this.callId = null;
+    this.incomingOfferReceivedAtMs = 0;
     this.remoteDeviceId = null;
     this.remoteDeviceLabel = null;
     this.pendingOfferSdp = null;

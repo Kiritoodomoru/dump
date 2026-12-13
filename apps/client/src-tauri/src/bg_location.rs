@@ -145,7 +145,7 @@ pub fn clear_pending_incoming_call(call_id: Option<Uuid>) {
     }
 }
 
-fn bg_runtime() -> &'static tokio::runtime::Runtime {
+pub(crate) fn bg_runtime() -> &'static tokio::runtime::Runtime {
     BG_RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -504,7 +504,7 @@ fn process_standalone_server_msg(
                             reason,
                             target_device_id,
                         }) => {
-                            let fresh = now_ms.saturating_sub(payload.sent_at_ms) <= 60_000;
+                            let fresh = now_ms.saturating_sub(payload.sent_at_ms) <= 90_000;
                             let matches_target = payload.sender_user_id == profile.user_id
                                 || target_device_id
                                     .map_or(true, |tid| tid == profile.device_id);
@@ -1127,17 +1127,20 @@ pub async fn publish_background_location(
     let speed_mps = speed_mps.filter(|v| v.is_finite() && *v >= 0.0);
 
     // Case 1: Tauri ClientEngine is alive in this process -> publish via its live WebSocket!
-    let mut updated_via_engine = false;
+    // Never fall through to a competing one-shot WS when ClientEngine owns this device_id,
+    // because closing a second WS can race with server connection tracking and mark the device offline.
     if let Some(engine) = GLOBAL_ENGINE.get() {
-        if let Ok((_, sent_over_ws)) = engine
+        return match engine
             .publish_location_checked(lat, lon, accuracy_m, heading_deg, speed_mps, false)
             .await
         {
-            updated_via_engine = true;
-            if sent_over_ws {
-                return Ok("ok:engine".to_string());
+            Ok((_, true)) => Ok("ok:engine".to_string()),
+            Ok((_, false)) => {
+                engine.ensure_ws_connected().await;
+                Ok("ok:engine_reconnecting".to_string())
             }
-        }
+            Err(e) => Err(e),
+        };
     }
 
     let Some((store, mut profile)) = find_profile_store(data_dir) else {
@@ -1149,19 +1152,17 @@ pub async fn publish_background_location(
     }
 
     let now = Utc::now().timestamp_millis();
-    if !updated_via_engine {
-        profile.last_location = Some(MyLocation {
-            lat,
-            lon,
-            accuracy_m,
-            heading_deg,
-            speed_mps,
-            ts_ms: now,
-            simulated: false,
-        });
-        let _ = record_location_dwell(&mut profile, lat, lon, now, false);
-        let _ = store.save(&profile);
-    }
+    profile.last_location = Some(MyLocation {
+        lat,
+        lon,
+        accuracy_m,
+        heading_deg,
+        speed_mps,
+        ts_ms: now,
+        simulated: false,
+    });
+    let _ = record_location_dwell(&mut profile, lat, lon, now, false);
+    let _ = store.save(&profile);
 
     // Case 2: Persistent standalone background relay WebSocket is already open -> send instantly!
     let bg_tx_opt = {
@@ -1192,6 +1193,13 @@ pub async fn publish_background_location(
         }
     }
 
+    // If the persistent standalone relay loop is running & reconnecting, wake it instead of
+    // opening a competing one-shot socket (saved last_location will be flushed on Ready).
+    if BG_RELAY_RUNNING.load(Ordering::SeqCst) {
+        bg_wake_notify().notify_waiters();
+        return Ok("ok:bg_relay_reconnecting".to_string());
+    }
+
     // Case 3: Neither engine nor persistent BG relay is connected -> one-shot WebSocket publish
     let ws_base = http_to_ws_url(&profile.server_url);
     let first_url = format!(
@@ -1206,9 +1214,7 @@ pub async fn publish_background_location(
         Ok(Ok((stream, _))) => stream,
         _ => {
             let fresh_token = refresh_token_standalone(&mut profile).await?;
-            if !updated_via_engine {
-                let _ = store.save(&profile);
-            }
+            let _ = store.save(&profile);
             let retry_url = format!("{}/v1/ws?token={}", ws_base, urlencoding::encode(&fresh_token));
             tokio::time::timeout(Duration::from_secs(10), connect_async(&retry_url))
                 .await
@@ -1245,7 +1251,7 @@ pub async fn publish_background_location(
             _ => break,
         }
     }
-    if profile_dirty && !updated_via_engine {
+    if profile_dirty {
         let _ = store.save(&profile);
     }
 

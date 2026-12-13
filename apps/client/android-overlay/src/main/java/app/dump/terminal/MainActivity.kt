@@ -223,6 +223,7 @@ class MainActivity : TauriActivity() {
     // Start/revive persistent background relay & GPS service safely in foreground
     if (BackgroundLocationBridge.shouldRunBackground(this)) {
       BackgroundLocationBridge.startBackgroundService(this)
+      BackgroundLocationBridge.ensureConnected(applicationContext)
       if (BackgroundLocationBridge.isEnabled(this) && hasLocationPermission()) {
         Handler(Looper.getMainLooper()).postDelayed({
           if (BackgroundLocationBridge.isEnabled(this) && !BackgroundLocationService.isGpsTracking) {

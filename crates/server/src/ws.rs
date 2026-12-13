@@ -163,10 +163,16 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, auth: AuthContex
         }
     }
 
-    // Clean up on disconnect
-    state.connections.remove(&auth.device_id);
-    let _ = state.db.touch_device_last_seen(auth.device_id);
-    state.notify_user_and_peers_updated(auth.user_id);
+    // Clean up on disconnect ONLY if this socket is still the active registration for this device
+    // (prevents a closing stale socket from evicting a newer live WebSocket and marking the device offline).
+    let removed = state
+        .connections
+        .remove_if(&auth.device_id, |_, current_tx| current_tx.same_channel(&tx))
+        .is_some();
+    if removed {
+        let _ = state.db.touch_device_last_seen(auth.device_id);
+        state.notify_user_and_peers_updated(auth.user_id);
+    }
     write_task.abort();
 }
 

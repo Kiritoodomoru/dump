@@ -108,7 +108,12 @@
         <service
           android:name=".location.BackgroundLocationService"
           android:exported="false"
+          android:stopWithTask="false"
           android:foregroundServiceType="remoteMessaging|location" />
+
+        <receiver
+          android:name=".location.ServiceRestartReceiver"
+          android:exported="false" />
 
         <receiver
           android:name=".location.CallActionReceiver"
