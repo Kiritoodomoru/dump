@@ -1,12 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::AppHandle;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use tauri::Emitter;
 
 static REMOTE_CONTROL_ALLOWED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
 static MACOS_SCREEN_RUNNING: AtomicBool = AtomicBool::new(false);
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+static EMERGENCY_WATCH_RUNNING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScreenFrameEvent {
@@ -53,9 +55,56 @@ pub struct RemoteInputEvent {
 }
 
 /// Explicitly enables or revokes OS input injection on this device.
-/// Must ONLY be set to `true` after the local user clicks "ALLOW CONTROL".
-pub fn set_remote_control_consent(allowed: bool) {
+/// When enabled, shows a native always-on-top floating notification banner and starts a
+/// global ESC key watcher so the host can kill remote control anytime, in any app.
+pub fn set_remote_control_consent(app: AppHandle, allowed: bool, peer_label: Option<String>) {
     REMOTE_CONTROL_ALLOWED.store(allowed, Ordering::SeqCst);
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        if allowed {
+            let label = peer_label.unwrap_or_else(|| "peer".to_string());
+            let cstr = CString::new(label).unwrap_or_default();
+            unsafe { macos_ffi::dump_macos_show_remote_banner(cstr.as_ptr()) };
+            if !EMERGENCY_WATCH_RUNNING.swap(true, Ordering::SeqCst) {
+                let app_clone = app.clone();
+                tokio::spawn(async move {
+                    while REMOTE_CONTROL_ALLOWED.load(Ordering::SeqCst) {
+                        if unsafe { macos_ffi::dump_macos_poll_emergency_stop() } != 0 {
+                            REMOTE_CONTROL_ALLOWED.store(false, Ordering::SeqCst);
+                            unsafe { macos_ffi::dump_macos_hide_remote_banner() };
+                            let _ = app_clone.emit("dump://remote-emergency-stop", "esc");
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    }
+                    EMERGENCY_WATCH_RUNNING.store(false, Ordering::SeqCst);
+                });
+            }
+        } else {
+            unsafe { macos_ffi::dump_macos_hide_remote_banner() };
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if allowed {
+            let label = peer_label.unwrap_or_else(|| "peer".to_string());
+            if !EMERGENCY_WATCH_RUNNING.swap(true, Ordering::SeqCst) {
+                let app_clone = app.clone();
+                std::thread::spawn(move || {
+                    run_windows_remote_banner_and_esc_watch(app_clone, label);
+                    EMERGENCY_WATCH_RUNNING.store(false, Ordering::SeqCst);
+                });
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app, peer_label);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -95,6 +144,9 @@ mod macos_ffi {
             shift: i32,
             meta: i32,
         ) -> i32;
+        pub fn dump_macos_show_remote_banner(peer_cstr: *const c_char);
+        pub fn dump_macos_hide_remote_banner();
+        pub fn dump_macos_poll_emergency_stop() -> i32;
     }
 }
 
@@ -274,6 +326,10 @@ fn inject_macos(ev: RemoteInputEvent) -> Result<(), String> {
             macos_ffi::dump_macos_inject_mouse(6, nx, ny, 0, 0.0, 0.0, end_nx, end_ny)
         },
         "key" => {
+            // Never allow remote peer to spoof the local Escape kill-switch
+            if ev.key.as_deref() == Some("Escape") {
+                return Ok(());
+            }
             let act = match ev.action.as_deref() {
                 Some("down") => 0,
                 Some("up") => 1,
@@ -562,6 +618,10 @@ fn inject_windows(ev: RemoteInputEvent) -> Result<(), String> {
         }
         "key" => {
             let key_str = ev.key.unwrap_or_default();
+            // Never allow remote peer to spoof the local Escape kill-switch
+            if key_str == "Escape" {
+                return Ok(());
+            }
             let act = ev.action.as_deref().unwrap_or("press");
             let use_mods = ev.ctrl.unwrap_or(false)
                 || ev.alt.unwrap_or(false)
@@ -612,4 +672,250 @@ fn inject_windows(ev: RemoteInputEvent) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_remote_banner_and_esc_watch(app: AppHandle, peer_label: String) {
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+
+    const VK_ESCAPE: i32 = 0x1B;
+    const SM_CXSCREEN: i32 = 0;
+    const WS_POPUP: u32 = 0x80000000;
+    const WS_VISIBLE: u32 = 0x10000000;
+    const WS_EX_TOPMOST: u32 = 0x00000008;
+    const WS_EX_TOOLWINDOW: u32 = 0x00000080;
+    const WS_EX_NOACTIVATE: u32 = 0x08000000;
+    const WM_PAINT: u32 = 0x000F;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const PM_REMOVE: u32 = 0x0001;
+    const TRANSPARENT: i32 = 1;
+    const DT_CENTER: u32 = 0x00000001;
+    const DT_VCENTER: u32 = 0x00000004;
+    const DT_SINGLELINE: u32 = 0x00000020;
+
+    static WIN_BANNER_STOP: AtomicBool = AtomicBool::new(false);
+    static WIN_BANNER_TEXT: Mutex<Option<Vec<u16>>> = Mutex::new(None);
+    static WIN_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct PaintStruct {
+        hdc: isize,
+        f_erase: i32,
+        rc_paint: Rect,
+        f_restore: i32,
+        f_inc_update: i32,
+        rgb_reserved: [u8; 32],
+    }
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: isize,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt: Point,
+        l_private: u32,
+    }
+
+    #[repr(C)]
+    struct WndClassW {
+        style: u32,
+        lpfn_wnd_proc: Option<unsafe extern "system" fn(isize, u32, usize, isize) -> isize>,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: isize,
+        h_icon: isize,
+        h_cursor: isize,
+        hbr_background: isize,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(v_key: i32) -> i16;
+        fn GetSystemMetrics(n_index: i32) -> i32;
+        fn RegisterClassW(lp_wnd_class: *const WndClassW) -> u16;
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            h_wnd_parent: isize,
+            h_menu: isize,
+            h_instance: isize,
+            lp_param: *mut c_void,
+        ) -> isize;
+        fn DefWindowProcW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn PeekMessageW(
+            lp_msg: *mut Msg,
+            h_wnd: isize,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+            w_remove_msg: u32,
+        ) -> i32;
+        fn TranslateMessage(lp_msg: *const Msg) -> i32;
+        fn DispatchMessageW(lp_msg: *const Msg) -> isize;
+        fn DestroyWindow(h_wnd: isize) -> i32;
+        fn BeginPaint(h_wnd: isize, lp_paint: *mut PaintStruct) -> isize;
+        fn EndPaint(h_wnd: isize, lp_paint: *const PaintStruct) -> i32;
+        fn GetClientRect(h_wnd: isize, lp_rect: *mut Rect) -> i32;
+        fn FillRect(h_dc: isize, lprc: *const Rect, hbr: isize) -> i32;
+        fn DrawTextW(
+            hdc: isize,
+            lpch_text: *const u16,
+            cch_text: i32,
+            lprc: *mut Rect,
+            format: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateSolidBrush(color: u32) -> isize;
+        fn DeleteObject(ho: isize) -> i32;
+        fn SetBkMode(hdc: isize, mode: i32) -> i32;
+        fn SetTextColor(hdc: isize, color: u32) -> u32;
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: isize,
+        msg: u32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        match msg {
+            WM_LBUTTONDOWN => {
+                WIN_BANNER_STOP.store(true, Ordering::SeqCst);
+                0
+            }
+            WM_PAINT => {
+                let mut ps: PaintStruct = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let mut rc: Rect = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
+                // BGR color for deep red (#b41626 -> 0x002616B4)
+                let brush = CreateSolidBrush(0x0026_16B4);
+                FillRect(hdc, &rc, brush);
+                DeleteObject(brush);
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, 0x00FF_FFFF);
+                if let Ok(guard) = WIN_BANNER_TEXT.lock() {
+                    if let Some(ref text_u16) = *guard {
+                        let len = text_u16.len().saturating_sub(1) as i32;
+                        DrawTextW(
+                            hdc,
+                            text_u16.as_ptr(),
+                            len,
+                            &mut rc,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        );
+                    }
+                }
+                EndPaint(hwnd, &ps);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+        }
+    }
+
+    WIN_BANNER_STOP.store(false, Ordering::SeqCst);
+    let banner_str = format!(
+        "● @{} REMOTE ACTIVE — Press ESC anywhere or CLICK HERE to STOP\0",
+        peer_label
+    );
+    if let Ok(mut guard) = WIN_BANNER_TEXT.lock() {
+        *guard = Some(banner_str.encode_utf16().collect());
+    }
+
+    let class_name: Vec<u16> = "DumpRemoteBannerClass\0".encode_utf16().collect();
+    let title: Vec<u16> = "Dump Remote Control Active\0".encode_utf16().collect();
+
+    let hwnd = unsafe {
+        if !WIN_CLASS_REGISTERED.swap(true, Ordering::SeqCst) {
+            let wc = WndClassW {
+                style: 0,
+                lpfn_wnd_proc: Some(wnd_proc),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: 0,
+                h_icon: 0,
+                h_cursor: 0,
+                hbr_background: 0,
+                lpsz_menu_name: std::ptr::null(),
+                lpsz_class_name: class_name.as_ptr(),
+            };
+            RegisterClassW(&wc);
+        }
+        let screen_w = GetSystemMetrics(SM_CXSCREEN).max(640);
+        let w = 520;
+        let h = 38;
+        let x = (screen_w - w) / 2;
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP | WS_VISIBLE,
+            x,
+            8,
+            w,
+            h,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+
+    // Wait briefly if ESC was already held when starting
+    let mut esc_was_down = unsafe { (GetAsyncKeyState(VK_ESCAPE) as u16 & 0x8000) != 0 };
+
+    while REMOTE_CONTROL_ALLOWED.load(Ordering::SeqCst) {
+        if hwnd != 0 {
+            unsafe {
+                let mut msg: Msg = std::mem::zeroed();
+                while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+
+        let esc_down = unsafe { (GetAsyncKeyState(VK_ESCAPE) as u16 & 0x8000) != 0 };
+        let esc_pressed = esc_down && !esc_was_down;
+        esc_was_down = esc_down;
+
+        if esc_pressed || WIN_BANNER_STOP.load(Ordering::SeqCst) {
+            REMOTE_CONTROL_ALLOWED.store(false, Ordering::SeqCst);
+            let _ = app.emit("dump://remote-emergency-stop", "esc");
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    if hwnd != 0 {
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+    }
 }

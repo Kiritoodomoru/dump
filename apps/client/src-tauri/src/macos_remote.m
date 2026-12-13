@@ -37,6 +37,148 @@ static uint64_t g_frame_seq = 0;
 static int g_screen_status = 0; // 0=idle, 1=starting, 2=running, -1=error/denied
 static int g_left_mouse_down = 0;
 
+// ============================================================================
+// Floating Always-On-Top Remote Control Banner + Global ESC Kill-Switch
+// ============================================================================
+
+static NSPanel *g_remote_panel = nil;
+static id g_global_esc_monitor = nil;
+static id g_local_esc_monitor = nil;
+static volatile int g_remote_emergency_stop = 0;
+static volatile int g_remote_monitor_active = 0;
+
+@interface DumpRemoteBannerTarget : NSObject
+- (void)onStopClicked:(id)sender;
+@end
+
+static DumpRemoteBannerTarget *g_banner_target = nil;
+
+static void dump_macos_hide_remote_banner_main(void) {
+    g_remote_monitor_active = 0;
+    if (g_global_esc_monitor) {
+        [NSEvent removeMonitor:g_global_esc_monitor];
+        g_global_esc_monitor = nil;
+    }
+    if (g_local_esc_monitor) {
+        [NSEvent removeMonitor:g_local_esc_monitor];
+        g_local_esc_monitor = nil;
+    }
+    if (g_remote_panel) {
+        [g_remote_panel orderOut:nil];
+        g_remote_panel = nil;
+    }
+}
+
+@implementation DumpRemoteBannerTarget
+- (void)onStopClicked:(id)sender {
+    (void)sender;
+    g_remote_emergency_stop = 1;
+    dump_macos_hide_remote_banner_main();
+}
+@end
+
+void dump_macos_show_remote_banner(const char *peer_cstr) {
+    NSString *peer = (peer_cstr && peer_cstr[0])
+        ? [NSString stringWithUTF8String:peer_cstr]
+        : @"peer";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        dump_macos_hide_remote_banner_main();
+        g_remote_emergency_stop = 0;
+        g_remote_monitor_active = 1;
+
+        if (!g_banner_target) {
+            g_banner_target = [[DumpRemoteBannerTarget alloc] init];
+        }
+
+        NSScreen *screen = [NSScreen mainScreen];
+        NSRect vis = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1280, 800);
+        CGFloat w = 480.0;
+        CGFloat h = 42.0;
+        CGFloat x = vis.origin.x + (vis.size.width - w) * 0.5;
+        CGFloat y = vis.origin.y + vis.size.height - h - 10.0;
+
+        NSPanel *panel = [[NSPanel alloc]
+            initWithContentRect:NSMakeRect(x, y, w, h)
+                      styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                        backing:NSBackingStoreBuffered
+                          defer:NO];
+        panel.level = NSStatusWindowLevel;
+        panel.opaque = NO;
+        panel.backgroundColor = [NSColor clearColor];
+        panel.hasShadow = YES;
+        panel.ignoresMouseEvents = NO;
+        panel.hidesOnDeactivate = NO;
+        panel.collectionBehavior =
+            NSWindowCollectionBehaviorCanJoinAllSpaces |
+            NSWindowCollectionBehaviorFullScreenAuxiliary |
+            NSWindowCollectionBehaviorStationary;
+
+        NSView *bg = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+        bg.wantsLayer = YES;
+        bg.layer.backgroundColor = [[NSColor colorWithSRGBRed:0.72 green:0.09 blue:0.15 alpha:0.96] CGColor];
+        bg.layer.cornerRadius = 21.0;
+        bg.layer.borderWidth = 1.5;
+        bg.layer.borderColor = [[NSColor colorWithSRGBRed:1.0 green:0.58 blue:0.62 alpha:0.95] CGColor];
+
+        NSTextField *label = [NSTextField labelWithString:
+            [NSString stringWithFormat:@"● @%@ REMOTE ACTIVE — Press ESC anywhere to stop", peer]];
+        label.frame = NSMakeRect(16, 11, w - 104, 20);
+        label.textColor = [NSColor whiteColor];
+        label.font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightBold];
+        label.lineBreakMode = NSLineBreakByTruncatingTail;
+        [bg addSubview:label];
+
+        NSButton *stopBtn = [NSButton buttonWithTitle:@"STOP"
+                                               target:g_banner_target
+                                               action:@selector(onStopClicked:)];
+        stopBtn.frame = NSMakeRect(w - 78, 8, 66, 26);
+        stopBtn.bezelStyle = NSBezelStyleRounded;
+        stopBtn.wantsLayer = YES;
+        [bg addSubview:stopBtn];
+
+        panel.contentView = bg;
+        [panel orderFrontRegardless];
+        g_remote_panel = panel;
+
+        // Global monitor catches physical ESC in ANY other app (Chrome, Finder, Terminal, etc.)
+        g_global_esc_monitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                                                      handler:^(NSEvent *ev) {
+            if (g_remote_monitor_active && ev.keyCode == 53) {
+                g_remote_emergency_stop = 1;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    dump_macos_hide_remote_banner_main();
+                });
+            }
+        }];
+        // Local monitor catches ESC when Dump itself is focused
+        g_local_esc_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                                                    handler:^NSEvent *(NSEvent *ev) {
+            if (g_remote_monitor_active && ev.keyCode == 53) {
+                g_remote_emergency_stop = 1;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    dump_macos_hide_remote_banner_main();
+                });
+                return nil;
+            }
+            return ev;
+        }];
+    });
+}
+
+void dump_macos_hide_remote_banner(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        dump_macos_hide_remote_banner_main();
+    });
+}
+
+int dump_macos_poll_emergency_stop(void) {
+    if (g_remote_emergency_stop) {
+        g_remote_emergency_stop = 0;
+        return 1;
+    }
+    return 0;
+}
+
 @implementation DumpScreenCaptureDelegate
 
 - (void)stream:(SCStream *)stream

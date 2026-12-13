@@ -20,7 +20,7 @@ declare global {
     };
     DumpAndroidRemote?: {
       isControlEnabled: () => boolean;
-      setConsent: (allowed: boolean) => void;
+      setConsent: (allowed: boolean, peerLabel?: string) => void;
       openAccessibilitySettings: () => void;
       injectRemoteInput: (json: string) => boolean;
     };
@@ -30,6 +30,7 @@ declare global {
     __dumpAndroidScreenResult?: (ok: boolean, error: string) => void;
     __dumpAndroidScreenFrame?: (b64: string, width: number, height: number) => void;
     __dumpAndroidScreenStopped?: () => void;
+    __dumpAndroidRemoteEmergencyStop?: () => void;
   }
 }
 
@@ -241,6 +242,24 @@ export class CallManager {
         void this.hangup("closed");
       }
     });
+
+    // Global OS-level emergency stop (macOS/Windows physical ESC anywhere or floating STOP button)
+    void dumpApi
+      .onRemoteEmergencyStop(() => {
+        if (this.remoteRole === "host") {
+          this.callbacks.onLog("warn", "Emergency STOP (ESC): Remote control revoked immediately.");
+          void this.stopRemoteControl();
+        }
+      })
+      .catch(() => {});
+
+    // Android persistent notification STOP REMOTE button
+    window.__dumpAndroidRemoteEmergencyStop = () => {
+      if (this.remoteRole === "host") {
+        this.callbacks.onLog("warn", "Emergency STOP: Remote control revoked immediately.");
+        void this.stopRemoteControl();
+      }
+    };
   }
 
   public isBusy(): boolean {
@@ -287,7 +306,16 @@ export class CallManager {
 
     this.render();
 
+    const myCallId = this.callId;
     const stream = await this.acquireLocalMedia(kind === "video");
+    if (this.callId !== myCallId || !this.isBusy()) {
+      if (stream) {
+        for (const t of stream.getTracks()) {
+          try { t.stop(); } catch { /* ignore */ }
+        }
+      }
+      return;
+    }
     if (!stream) {
       this.finishCallUi("MICROPHONE ACCESS DENIED");
       return;
@@ -661,7 +689,16 @@ export class CallManager {
     this.facingMode = "user";
     this.render();
 
+    const myCallId = this.callId;
     const stream = await this.acquireLocalMedia(wantVideo);
+    if (this.callId !== myCallId || !this.isBusy()) {
+      if (stream) {
+        for (const t of stream.getTracks()) {
+          try { t.stop(); } catch { /* ignore */ }
+        }
+      }
+      return;
+    }
     if (!stream) {
       this.callbacks.onLog("err", "Microphone permission denied — could not answer call.");
       await this.declineIncoming();
@@ -800,6 +837,38 @@ export class CallManager {
     this.render();
   }
 
+  private getVideoSender(): RTCRtpSender | null {
+    if (!this.pc) return null;
+    const byTrack = this.pc.getSenders().find((s) => s.track?.kind === "video");
+    if (byTrack) return byTrack;
+    const byTransceiver = this.pc
+      .getTransceivers()
+      .find((t) => t.receiver.track?.kind === "video");
+    return byTransceiver?.sender ?? null;
+  }
+
+  /** Stops and releases all local camera hardware tracks so the camera LED turns OFF immediately. */
+  private async stopLocalCameraTracks(): Promise<void> {
+    if (this.localStream) {
+      for (const track of this.localStream.getVideoTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Ignore
+        }
+        this.localStream.removeTrack(track);
+      }
+    }
+    if (!this.localScreenSharing) {
+      const videoSender = this.getVideoSender();
+      if (videoSender) {
+        await videoSender.replaceTrack(null).catch(() => {});
+      }
+      this.localVideoEl.srcObject = null;
+    }
+    this.localVideoEnabled = false;
+  }
+
   public async toggleCamera(): Promise<void> {
     if (!this.localStream || !this.pc) return;
     window.DumpAndroidHaptics?.trigger("tick");
@@ -809,13 +878,9 @@ export class CallManager {
       await this.stopScreenShare(false);
     }
 
-    const existingVideoTracks = this.localStream.getVideoTracks();
-    if (existingVideoTracks.length > 0) {
-      this.localVideoEnabled = !this.localVideoEnabled;
-      for (const track of existingVideoTracks) {
-        track.enabled = this.localVideoEnabled;
-      }
-      this.attachLocalVideo();
+    // Turning camera OFF -> fully stop hardware track so camera LED turns off!
+    if (this.localVideoEnabled || this.localStream.getVideoTracks().length > 0) {
+      await this.stopLocalCameraTracks();
       void this.sendMediaState();
       this.render();
       return;
@@ -826,8 +891,17 @@ export class CallManager {
       return;
     }
 
+    const myCallId = this.callId;
     try {
       const camStream = await this.acquireCameraOnly();
+      if (this.callId !== myCallId || !this.isBusy()) {
+        if (camStream) {
+          for (const t of camStream.getTracks()) {
+            try { t.stop(); } catch { /* ignore */ }
+          }
+        }
+        return;
+      }
       if (!camStream) {
         this.callbacks.onLog("warn", "Could not access camera.");
         return;
@@ -855,7 +929,7 @@ export class CallManager {
 
     const nextFacing: "user" | "environment" =
       this.facingMode === "user" ? "environment" : "user";
-    const videoSender = this.pc.getSenders().find((s) => s.track?.kind === "video");
+    const videoSender = this.getVideoSender();
     const oldTracks = this.localStream.getVideoTracks();
     for (const t of oldTracks) {
       t.stop();
@@ -942,10 +1016,8 @@ export class CallManager {
     this.localScreenSharing = true;
     this.callKind = "video";
 
-    // Pause local camera track while sharing screen
-    for (const camTrack of this.localStream.getVideoTracks()) {
-      camTrack.enabled = false;
-    }
+    // Fully stop local camera hardware while sharing screen so camera LED turns off
+    await this.stopLocalCameraTracks();
 
     screenTrack.onended = () => {
       if (this.localScreenSharing) {
@@ -982,23 +1054,22 @@ export class CallManager {
     this.localScreenSharing = false;
     this.teardownScreenCapture();
 
-    const camTrack = this.localStream?.getVideoTracks()[0] ?? null;
-    if (restoreCamera && this.cameraWasOnBeforeShare && camTrack && this.pc) {
-      camTrack.enabled = true;
-      this.localVideoEnabled = true;
-      const sender = this.pc.getSenders().find((s) => s.track?.kind === "video");
-      if (sender) {
-        await sender.replaceTrack(camTrack).catch(() => {});
+    if (restoreCamera && this.cameraWasOnBeforeShare && this.pc && this.localStream) {
+      const camStream = await this.acquireCameraOnly();
+      const camTrack = camStream?.getVideoTracks()[0] ?? null;
+      if (camTrack && this.phase === "active") {
+        this.localStream.addTrack(camTrack);
+        this.localVideoEnabled = true;
+        await this.attachOrRenegotiateVideoTrack(camTrack, this.localStream).catch(() => {});
+        this.attachLocalVideo();
+      } else {
+        if (camTrack) {
+          try { camTrack.stop(); } catch { /* ignore */ }
+        }
+        await this.stopLocalCameraTracks();
       }
-      this.attachLocalVideo();
     } else {
-      this.localVideoEnabled = false;
-      if (camTrack) camTrack.enabled = false;
-      const sender = this.pc?.getSenders().find((s) => s.track?.kind === "video");
-      if (sender) {
-        await sender.replaceTrack(camTrack ?? null).catch(() => {});
-      }
-      this.localVideoEl.srcObject = null;
+      await this.stopLocalCameraTracks();
     }
 
     void this.sendMediaState();
@@ -1159,12 +1230,20 @@ export class CallManager {
     stream: MediaStream
   ): Promise<void> {
     if (!this.pc || !this.peer || !this.remoteDeviceId || !this.callId) return;
-    const videoSender = this.pc.getSenders().find((s) => s.track?.kind === "video");
-    if (videoSender) {
-      await videoSender.replaceTrack(videoTrack);
-      return;
+    const videoTransceiver = this.pc
+      .getTransceivers()
+      .find((t) => t.sender.track?.kind === "video" || t.receiver.track?.kind === "video");
+    if (videoTransceiver) {
+      await videoTransceiver.sender.replaceTrack(videoTrack);
+      const needsRenegotiate =
+        videoTransceiver.direction !== "sendrecv" && videoTransceiver.direction !== "sendonly";
+      if (!needsRenegotiate) {
+        return;
+      }
+      videoTransceiver.direction = "sendrecv";
+    } else {
+      this.pc.addTrack(videoTrack, stream);
     }
-    this.pc.addTrack(videoTrack, stream);
     const offer = await this.pc.createOffer();
     await this.pc.setLocalDescription(offer);
     await dumpApi.sendCallSignal({
@@ -1253,7 +1332,7 @@ export class CallManager {
         );
         return;
       }
-      window.DumpAndroidRemote?.setConsent(true);
+      window.DumpAndroidRemote?.setConsent(true, this.peer.callsign);
     } else {
       try {
         const granted = await dumpApi.checkRemoteControlPermission(true);
@@ -1264,7 +1343,7 @@ export class CallManager {
           );
           return;
         }
-        await dumpApi.setRemoteControlConsent(true);
+        await dumpApi.setRemoteControlConsent(true, this.peer.callsign);
       } catch (e) {
         this.callbacks.onLog("err", `Could not verify remote permission: ${String(e)}`);
         return;
@@ -1320,8 +1399,8 @@ export class CallManager {
   }
 
   private clearHostRemoteConsent(): void {
-    window.DumpAndroidRemote?.setConsent(false);
-    void dumpApi.setRemoteControlConsent(false).catch(() => {});
+    window.DumpAndroidRemote?.setConsent(false, "");
+    void dumpApi.setRemoteControlConsent(false, null).catch(() => {});
   }
 
   private bindRemoteDataChannel(dc: RTCDataChannel): void {
@@ -1900,6 +1979,15 @@ export class CallManager {
     }
 
     if (this.pc) {
+      for (const sender of this.pc.getSenders()) {
+        if (sender.track) {
+          try {
+            sender.track.stop();
+          } catch {
+            // Ignore
+          }
+        }
+      }
       this.pc.onicecandidate = null;
       this.pc.ontrack = null;
       this.pc.ondatachannel = null;

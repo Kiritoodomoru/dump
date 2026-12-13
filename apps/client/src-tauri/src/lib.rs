@@ -284,8 +284,8 @@ fn check_remote_control_permission(prompt: bool) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn set_remote_control_consent(allowed: bool) {
-    remote::set_remote_control_consent(allowed);
+fn set_remote_control_consent(app: AppHandle, allowed: bool, peer_label: Option<String>) {
+    remote::set_remote_control_consent(app, allowed, peer_label);
 }
 
 #[tauri::command]

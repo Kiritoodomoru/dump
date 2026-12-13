@@ -3,6 +3,9 @@ package app.dump.terminal
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -38,6 +41,7 @@ import android.widget.Toast
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -185,6 +189,10 @@ class MainActivity : TauriActivity() {
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)
+    if (intent.action == ACTION_STOP_REMOTE_CONTROL) {
+      triggerAndroidRemoteEmergencyStop()
+      return
+    }
     handleInstallIntent(intent)
   }
 
@@ -216,6 +224,7 @@ class MainActivity : TauriActivity() {
 
   override fun onDestroy() {
     DumpAccessibilityService.consentAllowed = false
+    hideAndroidRemoteActiveNotification()
     ScreenCaptureService.onFrameCallback = null
     ScreenCaptureService.onStoppedCallback = null
     if (ScreenCaptureService.isRunning) {
@@ -280,6 +289,71 @@ class MainActivity : TauriActivity() {
       startActivity(intent)
     } catch (_: Exception) {
     }
+  }
+
+  fun showAndroidRemoteActiveNotification(peerLabel: String) {
+    try {
+      val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val ch = NotificationChannel(
+          REMOTE_NOTIF_CHANNEL_ID,
+          "Dump Remote Control Alert",
+          NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+          description = "Floating alert while another device has remote control"
+        }
+        mgr.createNotificationChannel(ch)
+      }
+      val stopIntent = Intent(this, MainActivity::class.java).apply {
+        action = ACTION_STOP_REMOTE_CONTROL
+        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+      }
+      val stopPi = PendingIntent.getActivity(
+        this,
+        4209,
+        stopIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+      val who = if (peerLabel.isNotBlank()) "@$peerLabel" else "Peer"
+      val notif = NotificationCompat.Builder(this, REMOTE_NOTIF_CHANNEL_ID)
+        .setSmallIcon(android.R.drawable.ic_dialog_alert)
+        .setContentTitle("Remote Control Active ($who)")
+        .setContentText("Tap here or STOP REMOTE anytime to revoke control immediately")
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setCategory(NotificationCompat.CATEGORY_ALARM)
+        .setOngoing(true)
+        .setContentIntent(stopPi)
+        .addAction(android.R.drawable.ic_menu_close_clear_cancel, "STOP REMOTE", stopPi)
+        .build()
+      mgr.notify(REMOTE_NOTIF_ID, notif)
+    } catch (_: Exception) {
+    }
+  }
+
+  fun hideAndroidRemoteActiveNotification() {
+    try {
+      val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+      mgr.cancel(REMOTE_NOTIF_ID)
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun triggerAndroidRemoteEmergencyStop() {
+    DumpAccessibilityService.consentAllowed = false
+    hideAndroidRemoteActiveNotification()
+    val webView = appWebView ?: return
+    webView.post {
+      webView.evaluateJavascript(
+        "window.__dumpAndroidRemoteEmergencyStop && window.__dumpAndroidRemoteEmergencyStop();",
+        null,
+      )
+    }
+  }
+
+  companion object {
+    const val ACTION_STOP_REMOTE_CONTROL = "app.dump.terminal.action.STOP_REMOTE_CONTROL"
+    const val REMOTE_NOTIF_CHANNEL_ID = "dump_remote_active"
+    const val REMOTE_NOTIF_ID = 4209
   }
 
   fun enterCallAudioMode(speakerOn: Boolean) {
@@ -827,8 +901,15 @@ class AndroidRemoteBridge(private val activity: MainActivity) {
   fun isControlEnabled(): Boolean = DumpAccessibilityService.instance != null
 
   @JavascriptInterface
-  fun setConsent(allowed: Boolean) {
+  fun setConsent(allowed: Boolean, peerLabel: String?) {
     DumpAccessibilityService.consentAllowed = allowed
+    activity.runOnUiThread {
+      if (allowed) {
+        activity.showAndroidRemoteActiveNotification(peerLabel ?: "peer")
+      } else {
+        activity.hideAndroidRemoteActiveNotification()
+      }
+    }
   }
 
   @JavascriptInterface

@@ -184,8 +184,11 @@ export const dumpApi = {
   checkRemoteControlPermission: (prompt: boolean) =>
     invoke<boolean>("check_remote_control_permission", { prompt }),
 
-  setRemoteControlConsent: (allowed: boolean) =>
-    invoke<void>("set_remote_control_consent", { allowed }),
+  setRemoteControlConsent: (allowed: boolean, peerLabel?: string | null) =>
+    invoke<void>("set_remote_control_consent", { allowed, peerLabel: peerLabel ?? null }),
+
+  onRemoteEmergencyStop: (cb: (reason: string) => void): Promise<UnlistenFn> =>
+    listen<string>("dump://remote-emergency-stop", (ev) => cb(ev.payload)),
 
   injectRemoteInput: (event: RemoteInputEvent) =>
     invoke<void>("inject_remote_input", { event }),
