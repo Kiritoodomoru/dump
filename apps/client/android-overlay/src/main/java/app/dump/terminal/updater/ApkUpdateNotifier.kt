@@ -13,6 +13,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import app.dump.terminal.MainActivity
 import app.dump.terminal.R
+import app.dump.terminal.location.DumpNotificationHelper
 
 object ApkUpdateNotifier {
     const val CHANNEL_ID = "app_updates"
@@ -61,7 +62,9 @@ object ApkUpdateNotifier {
         )
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_dump)
+            .setLargeIcon(DumpNotificationHelper.themedLauncherBitmap(context))
+            .setColor(DumpNotificationHelper.themedAccentColor(context))
             .setContentTitle("Dump v${update.versionName} ready")
             .setContentText("Tap to install the update")
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)

@@ -6,6 +6,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.media.AudioAttributes
 import android.media.AudioManager
@@ -132,7 +134,7 @@ object DumpNotificationHelper {
     activeVibrator = null
   }
 
-  private fun themedAccentColor(context: Context): Int {
+  fun themedAccentColor(context: Context): Int {
     val theme = context.getSharedPreferences("dump_theme_prefs", Context.MODE_PRIVATE)
       .getString("theme", "phosphor")
     return when (theme) {
@@ -140,6 +142,22 @@ object DumpNotificationHelper {
       "cyan" -> Color.parseColor("#3de8ff")
       "mono" -> Color.parseColor("#ffffff")
       else -> Color.parseColor("#39ff88")
+    }
+  }
+
+  fun themedLauncherBitmap(context: Context): Bitmap? {
+    val theme = context.getSharedPreferences("dump_theme_prefs", Context.MODE_PRIVATE)
+      .getString("theme", "phosphor")
+    val resId = when (theme) {
+      "amber" -> R.mipmap.ic_launcher_amber
+      "cyan" -> R.mipmap.ic_launcher_cyan
+      "mono" -> R.mipmap.ic_launcher_mono
+      else -> R.mipmap.ic_launcher
+    }
+    return try {
+      BitmapFactory.decodeResource(context.resources, resId)
+    } catch (_: Throwable) {
+      null
     }
   }
 
@@ -233,7 +251,8 @@ object DumpNotificationHelper {
     )
 
     val builder = NotificationCompat.Builder(context, BG_SILENT_CHANNEL_ID)
-      .setSmallIcon(R.mipmap.ic_launcher)
+      .setSmallIcon(R.drawable.ic_stat_dump)
+      .setColor(themedAccentColor(context))
       .setContentTitle("dump")
       .setSilent(true)
       .setOngoing(false)
@@ -274,7 +293,8 @@ object DumpNotificationHelper {
       )
 
       val notif = NotificationCompat.Builder(context, CHAT_CHANNEL_ID)
-        .setSmallIcon(R.mipmap.ic_launcher)
+        .setSmallIcon(R.drawable.ic_stat_dump)
+        .setLargeIcon(themedLauncherBitmap(context))
         .setColor(themedAccentColor(context))
         .setContentTitle(title)
         .setContentText(body)
@@ -361,7 +381,8 @@ object DumpNotificationHelper {
       val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
 
       val notif = NotificationCompat.Builder(context, CALL_CHANNEL_ID)
-        .setSmallIcon(R.mipmap.ic_launcher)
+        .setSmallIcon(R.drawable.ic_stat_dump)
+        .setLargeIcon(themedLauncherBitmap(context))
         .setColor(themedAccentColor(context))
         .setContentTitle(who)
         .setContentText(subtitle)
