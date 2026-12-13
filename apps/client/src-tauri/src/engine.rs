@@ -252,6 +252,7 @@ impl ClientEngine {
             .as_ref()
             .map(|p| p.cached_own_devices.clone())
             .unwrap_or_default();
+        crate::crash_report::sync_target_from_profile(loaded.as_ref());
         let engine = Arc::new(Self {
             app,
             store,
@@ -460,6 +461,7 @@ impl ClientEngine {
             my_avatar_updated_at_ms: 0,
         };
         self.store.save(&profile)?;
+        crate::crash_report::sync_target_from_profile(Some(&profile));
 
         {
             let mut guard = self.inner.write().await;
@@ -503,6 +505,7 @@ impl ClientEngine {
         };
 
         self.store.clear()?;
+        crate::crash_report::sync_target_from_profile(None);
         self.emit_snapshot().await;
         if let Some(task) = ws_task {
             task.abort();
@@ -2056,6 +2059,7 @@ impl ClientEngine {
                 p.theme = Some(t);
             }
             let _ = self.store.save(p);
+            crate::crash_report::sync_target_from_profile(Some(p));
         }
         guard.peers = auth.peers;
         guard.groups = auth.groups;
@@ -2282,6 +2286,7 @@ impl ClientEngine {
                     (g.my_location.clone(), has_avatar)
                 };
                 self.emit_snapshot().await;
+                crate::crash_report::flush_pending_reports_async();
                 // Sync our profile photo to other linked devices on reconnect so newly linked/upgraded devices get it immediately
                 if has_avatar {
                     self.broadcast_avatar_sync().await;
@@ -3071,6 +3076,15 @@ impl ClientEngine {
             }
             ServerWsMessage::Error { code, message } => {
                 let is_revoked = code == "ERR_DEVICE_REVOKED";
+                if !is_revoked {
+                    crate::crash_report::report_error_async(
+                        "error",
+                        "relay_ws_error",
+                        format!("[{}] {}", code, message),
+                        None,
+                        None,
+                    );
+                }
                 let _ = self
                     .app
                     .emit("dump://error", serde_json::json!({ "code": code, "message": message }));
@@ -3362,13 +3376,36 @@ fn http_to_ws_url(http_url: &str) -> String {
 async fn parse_api_response<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
 ) -> Result<T, String> {
+    let url = resp.url().path().to_string();
     let status = resp.status();
     let text = resp.text().await.map_err(|e| e.to_string())?;
     if status.is_success() {
-        serde_json::from_str::<T>(&text).map_err(|e| format!("Invalid server response: {}", e))
+        serde_json::from_str::<T>(&text).map_err(|e| {
+            let msg = format!("Invalid server response on {}: {}", url, e);
+            crate::crash_report::report_error_async("error", "http_parse", &msg, None, None);
+            msg
+        })
     } else if let Ok(api_err) = serde_json::from_str::<ApiError>(&text) {
+        if status.is_server_error() {
+            crate::crash_report::report_error_async(
+                "error",
+                "http_5xx",
+                format!("HTTP {} on {}: [{}] {}", status.as_u16(), url, api_err.code, api_err.message),
+                None,
+                None,
+            );
+        }
         Err(format!("[{}] {}", api_err.code, api_err.message))
     } else {
+        if status.is_server_error() {
+            crate::crash_report::report_error_async(
+                "error",
+                "http_5xx",
+                format!("HTTP {} on {}: {}", status.as_u16(), url, text),
+                None,
+                None,
+            );
+        }
         Err(format!("HTTP {}: {}", status.as_u16(), text))
     }
 }

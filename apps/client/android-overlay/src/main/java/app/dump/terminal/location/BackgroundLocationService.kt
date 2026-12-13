@@ -20,6 +20,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import app.dump.terminal.CrashReporter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -121,6 +122,13 @@ class BackgroundLocationService : Service() {
       startForegroundCompat(notification)
     } catch (t: Throwable) {
       Log.w(TAG, "Unable to enter foreground mode (continuing with WorkManager fallback): ${t.message}")
+      CrashReporter.reportNonFatal(
+        applicationContext,
+        "android_bg_service",
+        "Unable to enter foreground mode: ${t.message}",
+        t,
+        level = "warn",
+      )
       isRunning = false
       BackgroundLocationBridge.schedulePeriodicWorker(applicationContext)
       BackgroundLocationBridge.enqueueImmediateWorker(applicationContext)
@@ -312,6 +320,7 @@ class BackgroundLocationService : Service() {
     val cb = object : ConnectivityManager.NetworkCallback() {
       override fun onAvailable(network: Network) {
         BackgroundLocationBridge.notifyNetworkAvailable()
+        CrashReporter.flushPendingAsync(applicationContext)
       }
     }
     try {

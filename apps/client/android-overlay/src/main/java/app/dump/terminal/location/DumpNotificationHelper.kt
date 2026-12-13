@@ -26,6 +26,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.IconCompat
+import app.dump.terminal.CrashReporter
 import app.dump.terminal.MainActivity
 import app.dump.terminal.R
 
@@ -333,6 +334,12 @@ object DumpNotificationHelper {
       nm.notify(reqCode, notif)
     } catch (t: Throwable) {
       Log.e(TAG, "showChatNotification failed: ${t.message}", t)
+      CrashReporter.reportNonFatal(
+        context,
+        "android_notification",
+        "showChatNotification failed: ${t.message}",
+        t,
+      )
     }
   }
 
@@ -477,6 +484,12 @@ object DumpNotificationHelper {
       enabled && channelAllowed
     } catch (t: Throwable) {
       Log.e(TAG, "showIncomingCallNotification failed: ${t.message}", t)
+      CrashReporter.reportNonFatal(
+        context,
+        "android_notification",
+        "showIncomingCallNotification failed: ${t.message}",
+        t,
+      )
       false
     }
   }

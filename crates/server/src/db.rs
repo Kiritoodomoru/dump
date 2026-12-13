@@ -1,7 +1,8 @@
 use chrono::Utc;
 use dump_crypto::{hash_redeem_code, hash_session_token, random_token_b64};
 use dump_protocol::{
-    CodeType, DeviceInfo, GroupMember, GroupSummary, LocationPrecision, PeerSummary, Platform,
+    ClientErrorReport, CodeType, DeviceInfo, GroupMember, GroupSummary, LocationPrecision,
+    PeerSummary, Platform, StoredErrorReport,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
@@ -156,9 +157,28 @@ impl Database {
                 PRIMARY KEY (group_id, user_id)
             );
 
+            CREATE TABLE IF NOT EXISTS client_error_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT,
+                device_id TEXT,
+                callsign TEXT,
+                device_label TEXT,
+                platform TEXT NOT NULL,
+                app_version TEXT NOT NULL,
+                os_info TEXT,
+                level TEXT NOT NULL,
+                source TEXT NOT NULL,
+                message TEXT NOT NULL,
+                stack TEXT,
+                context TEXT,
+                client_ts_ms INTEGER NOT NULL,
+                received_at_ms INTEGER NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_offline_recipient ON offline_queue(recipient_device_id, id);
             CREATE INDEX IF NOT EXISTS idx_devices_user ON devices(user_id);
             CREATE INDEX IF NOT EXISTS idx_group_members_user ON group_members(user_id);
+            CREATE INDEX IF NOT EXISTS idx_client_error_logs_received ON client_error_logs(received_at_ms DESC, id DESC);
             ",
         )?;
 
@@ -1276,6 +1296,114 @@ impl Database {
         }
         Ok(groups)
     }
+
+    pub fn insert_client_error_log(
+        &self,
+        auth: Option<&AuthContext>,
+        report: &ClientErrorReport,
+    ) -> Result<i64, DbError> {
+        let now = Utc::now().timestamp_millis();
+        let client_ts = if report.client_ts_ms > 0 {
+            report.client_ts_ms
+        } else {
+            now
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO client_error_logs (
+                user_id, device_id, callsign, device_label,
+                platform, app_version, os_info, level, source,
+                message, stack, context, client_ts_ms, received_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                auth.map(|a| a.user_id.to_string()),
+                auth.map(|a| a.device_id.to_string()),
+                auth.map(|a| a.callsign.as_str()),
+                auth.map(|a| a.device_label.as_str()),
+                report.platform,
+                report.app_version,
+                report.os_info.as_deref(),
+                report.level,
+                report.source,
+                report.message,
+                report.stack.as_deref(),
+                report.context.as_deref(),
+                client_ts,
+                now,
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        // Retain at most the newest 2,000 error logs so SQLite stays bounded.
+        let _ = conn.execute(
+            "DELETE FROM client_error_logs
+             WHERE id NOT IN (
+                 SELECT id FROM client_error_logs ORDER BY id DESC LIMIT 2000
+             )",
+            [],
+        );
+        Ok(id)
+    }
+
+    pub fn list_client_error_logs(
+        &self,
+        limit: usize,
+        user_id_filter: Option<Uuid>,
+    ) -> Result<Vec<StoredErrorReport>, DbError> {
+        let clamped = limit.clamp(1, 500) as i64;
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        if let Some(uid) = user_id_filter {
+            let mut stmt = conn.prepare(
+                "SELECT id, user_id, device_id, callsign, device_label,
+                        platform, app_version, os_info, level, source,
+                        message, stack, context, client_ts_ms, received_at_ms
+                 FROM client_error_logs
+                 WHERE user_id = ?1
+                 ORDER BY id DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![uid.to_string(), clamped], row_to_stored_error)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, user_id, device_id, callsign, device_label,
+                        platform, app_version, os_info, level, source,
+                        message, stack, context, client_ts_ms, received_at_ms
+                 FROM client_error_logs
+                 ORDER BY id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![clamped], row_to_stored_error)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn row_to_stored_error(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredErrorReport> {
+    let user_id_s: Option<String> = r.get(1)?;
+    let device_id_s: Option<String> = r.get(2)?;
+    Ok(StoredErrorReport {
+        id: r.get(0)?,
+        user_id: user_id_s.and_then(|s| Uuid::parse_str(&s).ok()),
+        device_id: device_id_s.and_then(|s| Uuid::parse_str(&s).ok()),
+        callsign: r.get(3)?,
+        device_label: r.get(4)?,
+        platform: r.get(5)?,
+        app_version: r.get(6)?,
+        os_info: r.get(7)?,
+        level: r.get(8)?,
+        source: r.get(9)?,
+        message: r.get(10)?,
+        stack: r.get(11)?,
+        context: r.get(12)?,
+        client_ts_ms: r.get(13)?,
+        received_at_ms: r.get(14)?,
+    })
 }
 
 fn ordered_pair(a: Uuid, b: Uuid) -> (Uuid, Uuid) {

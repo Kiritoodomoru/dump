@@ -220,4 +220,19 @@ export const dumpApi = {
       "dump://update-triggered",
       (ev) => cb(ev.payload)
     ),
+
+  reportClientError: (payload: {
+    level: "fatal" | "error" | "warn";
+    source: string;
+    message: string;
+    stack?: string | null;
+    context?: string | null;
+  }) =>
+    invoke<void>("report_client_error", {
+      level: payload.level,
+      source: payload.source,
+      message: payload.message,
+      stack: payload.stack ?? null,
+      context: payload.context ?? null,
+    }),
 };

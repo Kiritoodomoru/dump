@@ -2,7 +2,7 @@ use crate::db::{AuthContext, DbError};
 use crate::state::{AppState, PendingChallenge};
 use axum::{
     body::Body,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -13,14 +13,16 @@ use dump_crypto::{
 };
 use dump_protocol::{
     AddGroupMemberRequest, ApiError, AuthSessionResponse, ChallengeRequest, ChallengeResponse,
-    CodeType, CreateCodeRequest, CreateCodeResponse, CreateGroupRequest, CreateGroupResponse,
-    LeaveGroupRequest, RedeemGroupRequest, RedeemGroupResponse, RedeemLinkRequest,
-    RedeemOnboardingRequest, RedeemPairRequest, RedeemPairResponse, RevokeDeviceRequest,
-    RevokePeerRequest, ServerWsMessage, UpdateShareModeRequest, UpdateThemeRequest,
-    VerifyChallengeRequest,
+    ClientErrorReport, ClientErrorReportResponse, CodeType, CreateCodeRequest, CreateCodeResponse,
+    CreateGroupRequest, CreateGroupResponse, LeaveGroupRequest, ListErrorLogsResponse,
+    RedeemGroupRequest, RedeemGroupResponse, RedeemLinkRequest, RedeemOnboardingRequest,
+    RedeemPairRequest, RedeemPairResponse, RevokeDeviceRequest, RevokePeerRequest, ServerWsMessage,
+    UpdateShareModeRequest, UpdateThemeRequest, VerifyChallengeRequest,
 };
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
+use tracing::warn;
 use uuid::Uuid;
 
 pub type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
@@ -821,4 +823,149 @@ pub async fn get_update_file(
     builder
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn truncate_utf8(raw: &str, max_bytes: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &trimmed[..end])
+}
+
+fn sanitize_opt_text(opt: Option<&str>, max_bytes: usize) -> Option<String> {
+    opt.and_then(|s| {
+        let t = truncate_utf8(s, max_bytes);
+        if t.is_empty() {
+            None
+        } else {
+            Some(t)
+        }
+    })
+}
+
+fn extract_optional_auth(headers: &HeaderMap, state: &AppState) -> Option<AuthContext> {
+    let header_val = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())?;
+    let token = header_val.strip_prefix("Bearer ")?;
+    state.db.authenticate_token(token).ok()
+}
+
+pub async fn submit_error_log(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ClientErrorReport>,
+) -> ApiResult<ClientErrorReportResponse> {
+    let auth = extract_optional_auth(&headers, &state);
+
+    let (rate_key, max_per_min) = match &auth {
+        Some(a) => (format!("errlog:dev:{}", a.device_id), 60),
+        None => ("errlog:anon".to_string(), 30),
+    };
+    if !state.check_rate_limit(&rate_key, max_per_min, 60_000) {
+        return Err(err_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            "ERR_RATE_LIMITED",
+            "Too many error reports submitted; try again later",
+        ));
+    }
+
+    let message = truncate_utf8(&req.message, 4096);
+    if message.is_empty() {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "ERR_INVALID_REPORT",
+            "Error message cannot be empty",
+        ));
+    }
+
+    let level = match req.level.trim().to_ascii_lowercase().as_str() {
+        "fatal" | "crash" => "fatal",
+        "warn" | "warning" => "warn",
+        _ => "error",
+    }
+    .to_string();
+
+    let source = {
+        let s = truncate_utf8(&req.source, 64);
+        if s.is_empty() {
+            "unknown".to_string()
+        } else {
+            s
+        }
+    };
+    let platform = {
+        let p = truncate_utf8(&req.platform, 32).to_ascii_lowercase();
+        if p.is_empty() {
+            "unknown".to_string()
+        } else {
+            p
+        }
+    };
+    let app_version = {
+        let v = truncate_utf8(&req.app_version, 32);
+        if v.is_empty() {
+            "unknown".to_string()
+        } else {
+            v
+        }
+    };
+
+    let clean = ClientErrorReport {
+        level,
+        source,
+        app_version,
+        platform,
+        os_info: sanitize_opt_text(req.os_info.as_deref(), 256),
+        message,
+        stack: sanitize_opt_text(req.stack.as_deref(), 16_384),
+        context: sanitize_opt_text(req.context.as_deref(), 4096),
+        client_ts_ms: req.client_ts_ms,
+    };
+
+    let id = state
+        .db
+        .insert_client_error_log(auth.as_ref(), &clean)
+        .map_err(map_db_err)?;
+
+    let who = match &auth {
+        Some(a) => format!("{} ({})", a.callsign, a.device_label),
+        None => "unauthenticated".to_string(),
+    };
+    warn!(
+        log_id = id,
+        user = %who,
+        platform = %clean.platform,
+        version = %clean.app_version,
+        level = %clean.level,
+        source = %clean.source,
+        "Client error report: {}",
+        clean.message
+    );
+
+    Ok(Json(ClientErrorReportResponse { ok: true, id }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListErrorLogsQuery {
+    pub limit: Option<usize>,
+}
+
+pub async fn list_error_logs(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ListErrorLogsQuery>,
+) -> ApiResult<ListErrorLogsResponse> {
+    let auth = extract_auth(&headers, &state)?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let logs = state
+        .db
+        .list_client_error_logs(limit, Some(auth.user_id))
+        .map_err(map_db_err)?;
+    Ok(Json(ListErrorLogsResponse { logs }))
 }

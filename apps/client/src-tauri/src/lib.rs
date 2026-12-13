@@ -1,4 +1,5 @@
 mod bg_location;
+mod crash_report;
 mod engine;
 mod location;
 mod remote;
@@ -442,6 +443,17 @@ fn inject_remote_input(event: remote::RemoteInputEvent) -> Result<(), String> {
     remote::inject_remote_input(event)
 }
 
+#[tauri::command]
+fn report_client_error(
+    level: String,
+    source: String,
+    message: String,
+    stack: Option<String>,
+    context: Option<String>,
+) {
+    crash_report::report_error_async(&level, &source, message, stack, context);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
@@ -449,6 +461,7 @@ pub fn run() {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+    crash_report::install_panic_hook();
 
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
@@ -465,12 +478,14 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("dump_client"));
+            crash_report::set_data_dir(&data_dir);
             let store = ProfileStore::new(&data_dir);
             if let Some(saved_theme) = store.load().and_then(|p| p.theme) {
                 apply_desktop_app_icon(app.handle(), &saved_theme);
             }
             let engine = ClientEngine::new(app.handle().clone(), store);
             bg_location::register_global_engine(engine.clone());
+            crash_report::flush_pending_reports_async();
             app.manage(engine);
             Ok(())
         })
@@ -513,6 +528,7 @@ pub fn run() {
             check_remote_control_permission,
             set_remote_control_consent,
             inject_remote_input,
+            report_client_error,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Dump application");

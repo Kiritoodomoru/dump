@@ -26,6 +26,51 @@ async fn main() {
         println!("  {}", code);
         return;
     }
+    if args.get(1).map(|s| s.as_str()) == Some("logs") {
+        let limit = args
+            .get(2)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(50)
+            .clamp(1, 500);
+        let logs = db
+            .list_client_error_logs(limit, None)
+            .expect("failed to query client error logs");
+        if logs.is_empty() {
+            println!("No client error logs recorded yet.");
+            return;
+        }
+        for entry in logs {
+            let ts = chrono::DateTime::from_timestamp_millis(entry.received_at_ms)
+                .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                .unwrap_or_else(|| entry.received_at_ms.to_string());
+            let who = match (&entry.callsign, &entry.device_label) {
+                (Some(c), Some(d)) => format!("{} ({})", c, d),
+                (Some(c), None) => c.clone(),
+                _ => "unauthenticated".to_string(),
+            };
+            println!(
+                "#{} [{}] [{}] [{} v{}] [{}] {}: {}",
+                entry.id,
+                ts,
+                entry.level.to_uppercase(),
+                entry.platform,
+                entry.app_version,
+                entry.source,
+                who,
+                entry.message
+            );
+            if let Some(os) = entry.os_info {
+                println!("   os: {}", os);
+            }
+            if let Some(ctx) = entry.context {
+                println!("   context: {}", ctx);
+            }
+            if let Some(stack) = entry.stack {
+                println!("   stack:\n{}", stack);
+            }
+        }
+        return;
+    }
 
     if !db.has_any_users_or_active_root().unwrap_or(true) {
         let root_code = generate_redeem_code(CodeType::Root);

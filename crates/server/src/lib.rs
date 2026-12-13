@@ -39,6 +39,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/updates/version.json", get(routes::get_android_version_manifest))
         .route("/v1/updates/notify", post(routes::notify_updates))
         .route("/v1/updates/files/:filename", get(routes::get_update_file))
+        .route("/v1/logs/error", post(routes::submit_error_log))
+        .route("/v1/logs/errors", get(routes::list_error_logs))
         .route("/v1/ws", get(ws::ws_handler))
         .layer(cors)
         .with_state(state)
@@ -954,5 +956,97 @@ mod tests {
         .await;
         assert_eq!(st_lower, StatusCode::OK);
         assert_eq!(resp_opt.unwrap().callsign, "kirito");
+    }
+
+    #[tokio::test]
+    async fn client_error_reports_store_auth_and_anon_and_list_for_user() {
+        let db = Database::open_in_memory().unwrap();
+        let root_code = generate_redeem_code(CodeType::Root);
+        db.insert_redeem_code(&root_code, CodeType::Root, None, 3600)
+            .unwrap();
+        let state = AppState::new(db);
+        let app = build_router(state.clone());
+
+        let keys = DeviceKeyBundle::generate();
+        let (st, session_opt) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/onboarding",
+            None,
+            &RedeemOnboardingRequest {
+                code: root_code,
+                callsign: "kirito".into(),
+                device_label: "mac".into(),
+                platform: Platform::Macos,
+                ed25519_pubkey: keys.ed25519_pubkey_b64,
+                x25519_pubkey: keys.x25519_pubkey_b64,
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let session = session_opt.unwrap();
+
+        // 1. Authenticated crash report
+        let (st_auth, resp_auth) = json_post::<_, dump_protocol::ClientErrorReportResponse>(
+            &app,
+            "/v1/logs/error",
+            Some(&session.auth_token),
+            &dump_protocol::ClientErrorReport {
+                level: "fatal".into(),
+                source: "rust_panic".into(),
+                app_version: "1.9.27".into(),
+                platform: "macos".into(),
+                os_info: Some("macos aarch64".into()),
+                message: "index out of bounds".into(),
+                stack: Some("stack frame 0\nstack frame 1".into()),
+                context: Some("thread=main".into()),
+                client_ts_ms: 1_700_000_000_000,
+            },
+        )
+        .await;
+        assert_eq!(st_auth, StatusCode::OK);
+        assert!(resp_auth.unwrap().ok);
+
+        // 2. Unauthenticated crash report (e.g., before login)
+        let (st_anon, resp_anon) = json_post::<_, dump_protocol::ClientErrorReportResponse>(
+            &app,
+            "/v1/logs/error",
+            None,
+            &dump_protocol::ClientErrorReport {
+                level: "error".into(),
+                source: "webview_error".into(),
+                app_version: "1.9.27".into(),
+                platform: "android".into(),
+                os_info: None,
+                message: "TypeError: null is not an object".into(),
+                stack: None,
+                context: None,
+                client_ts_ms: 1_700_000_001_000,
+            },
+        )
+        .await;
+        assert_eq!(st_anon, StatusCode::OK);
+        assert!(resp_anon.unwrap().ok);
+
+        // 3. Authenticated user lists only their own logs via HTTP
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/logs/errors?limit=20")
+            .header("authorization", format!("Bearer {}", session.auth_token))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let listed: dump_protocol::ListErrorLogsResponse =
+            serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(listed.logs.len(), 1);
+        assert_eq!(listed.logs[0].source, "rust_panic");
+        assert_eq!(listed.logs[0].callsign.as_deref(), Some("kirito"));
+
+        // 4. Server DB admin listing sees both reports
+        let all = state.db.list_client_error_logs(20, None).unwrap();
+        assert_eq!(all.len(), 2);
     }
 }

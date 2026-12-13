@@ -3910,8 +3910,98 @@ async function compressImageFile(file: File): Promise<string> {
   return out;
 }
 
+function installWebViewErrorReporting() {
+  let reporting = false;
+  const forward = (
+    level: "fatal" | "error" | "warn",
+    source: string,
+    message: string,
+    stack?: string | null,
+    context?: string | null
+  ) => {
+    if (reporting) return;
+    const trimmed = message.trim();
+    if (!trimmed) return;
+    reporting = true;
+    try {
+      void dumpApi
+        .reportClientError({
+          level,
+          source,
+          message: trimmed.slice(0, 4000),
+          stack: stack ? stack.slice(0, 12000) : null,
+          context: context ? context.slice(0, 2000) : null,
+        })
+        .catch(() => {
+          // Never throw from error reporter
+        });
+    } catch {
+      // Ignore if Tauri IPC isn't available
+    } finally {
+      reporting = false;
+    }
+  };
+
+  window.addEventListener("error", (ev) => {
+    const err = ev.error instanceof Error ? ev.error : null;
+    const msg = err?.message || ev.message || "Uncaught WebView error";
+    const stack = err?.stack || null;
+    const ctx = [
+      ev.filename ? `file=${ev.filename}:${ev.lineno}:${ev.colno}` : null,
+      `ua=${navigator.userAgent}`,
+    ]
+      .filter(Boolean)
+      .join(" ");
+    forward("error", "webview_error", msg, stack, ctx);
+  });
+
+  window.addEventListener("unhandledrejection", (ev) => {
+    const reason = ev.reason;
+    const err = reason instanceof Error ? reason : null;
+    const msg = err?.message || (typeof reason === "string" ? reason : String(reason ?? "Unhandled rejection"));
+    const stack = err?.stack || null;
+    forward("error", "webview_rejection", msg, stack, `ua=${navigator.userAgent}`);
+  });
+
+  const origConsoleError = console.error.bind(console);
+  console.error = (...args: unknown[]) => {
+    origConsoleError(...args);
+    try {
+      const parts = args.map((a) => {
+        if (a instanceof Error) return a.stack || a.message;
+        if (typeof a === "string") return a;
+        try {
+          return JSON.stringify(a);
+        } catch {
+          return String(a);
+        }
+      });
+      const joined = parts.join(" ").trim();
+      if (joined && !joined.includes("report_client_error")) {
+        const firstErr = args.find((a): a is Error => a instanceof Error);
+        forward("error", "webview_console", joined, firstErr?.stack ?? null, null);
+      }
+    } catch {
+      // Ignore formatting errors
+    }
+  };
+
+  return forward;
+}
+
+const reportWebViewError = installWebViewErrorReporting();
+
 const appRoot = document.getElementById("app");
 if (appRoot) {
   const app = new DumpApp(appRoot);
-  void app.init();
+  void app.init().catch((err) => {
+    const e = err instanceof Error ? err : null;
+    reportWebViewError(
+      "fatal",
+      "webview_init",
+      e?.message || String(err),
+      e?.stack ?? null,
+      `ua=${navigator.userAgent}`
+    );
+  });
 }

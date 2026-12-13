@@ -731,6 +731,8 @@ fn process_standalone_server_msg(
 /// alive in this OS process (e.g., after the user swiped Dump away from Recents or rebooted).
 /// Keeps Android continuously online for live GPS, instant chat notifications, and incoming calls.
 pub fn start_standalone_relay(data_dir: PathBuf) {
+    crate::crash_report::install_panic_hook();
+    crate::crash_report::set_data_dir(&data_dir.join("files"));
     {
         let mut dir_guard = bg_data_dir_lock()
             .lock()
@@ -768,6 +770,8 @@ pub fn start_standalone_relay(data_dir: PathBuf) {
                 }
                 continue;
             };
+            crate::crash_report::sync_target_from_profile(Some(&profile));
+            crate::crash_report::flush_pending_reports_async();
 
             let ws_base = http_to_ws_url(&profile.server_url);
             let first_url = format!(

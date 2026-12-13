@@ -298,6 +298,58 @@ pub struct ApiError {
     pub message: String,
 }
 
+// --- Automatic Client Error & Crash Reporting ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientErrorReport {
+    /// Severity level: "fatal", "error", or "warn".
+    pub level: String,
+    /// Origin of the error: e.g. "rust_panic", "rust_engine", "webview_error",
+    /// "webview_rejection", "android_crash", "android_error".
+    pub source: String,
+    pub app_version: String,
+    pub platform: String,
+    #[serde(default)]
+    pub os_info: Option<String>,
+    pub message: String,
+    #[serde(default)]
+    pub stack: Option<String>,
+    #[serde(default)]
+    pub context: Option<String>,
+    #[serde(default)]
+    pub client_ts_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientErrorReportResponse {
+    pub ok: bool,
+    pub id: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredErrorReport {
+    pub id: i64,
+    pub user_id: Option<Uuid>,
+    pub device_id: Option<Uuid>,
+    pub callsign: Option<String>,
+    pub device_label: Option<String>,
+    pub platform: String,
+    pub app_version: String,
+    pub os_info: Option<String>,
+    pub level: String,
+    pub source: String,
+    pub message: String,
+    pub stack: Option<String>,
+    pub context: Option<String>,
+    pub client_ts_ms: i64,
+    pub received_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListErrorLogsResponse {
+    pub logs: Vec<StoredErrorReport>,
+}
+
 // --- E2EE Envelopes & Decrypted Payloads ---
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
