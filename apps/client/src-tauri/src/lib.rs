@@ -272,29 +272,48 @@ fn theme_icon_png_bytes(theme: &str) -> &'static [u8] {
 
 #[cfg(all(not(any(target_os = "android", target_os = "ios")), not(target_os = "macos")))]
 fn render_theme_icon_rgba(theme: &str, size: u32) -> Vec<u8> {
-    let (bg, acc): ([f32; 3], [f32; 3]) = match theme.trim().to_ascii_lowercase().as_str() {
-        "amber" => ([14.0, 10.0, 5.0], [255.0, 176.0, 0.0]),
-        "cyan" => ([6.0, 13.0, 18.0], [61.0, 232.0, 255.0]),
-        "mono" => ([12.0, 12.0, 12.0], [255.0, 255.0, 255.0]),
-        _ => ([10.0, 14.0, 12.0], [57.0, 255.0, 136.0]),
-    };
+    let (bg, bg_top, acc): ([f32; 3], [f32; 3], [f32; 3]) =
+        match theme.trim().to_ascii_lowercase().as_str() {
+            "amber" => ([12.0, 8.0, 4.0], [24.0, 17.0, 9.0], [255.0, 176.0, 0.0]),
+            "cyan" => ([5.0, 11.0, 16.0], [11.0, 22.0, 31.0], [61.0, 232.0, 255.0]),
+            "mono" => ([11.0, 11.0, 11.0], [24.0, 24.0, 24.0], [255.0, 255.0, 255.0]),
+            _ => ([8.0, 13.0, 10.0], [16.0, 25.0, 20.0], [57.0, 255.0, 136.0]),
+        };
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     let c = (size as f32 - 1.0) * 0.5;
-    let r_outer = size as f32 * 0.42;
-    let r_inner = size as f32 * 0.22;
-    let r_dot = size as f32 * 0.085;
-    let stroke = (size as f32 * 0.028).max(1.2);
+    let half_box = size as f32 * 0.44;
+    let corner_r = half_box * 0.452;
+    let inner = half_box - corner_r;
+    let r_outer = half_box * 0.78;
+    let r_inner = half_box * 0.41;
+    let r_dot = half_box * 0.16;
+    let stroke = (half_box * 0.032).max(1.0);
     for y in 0..size {
         for x in 0..size {
             let dx = x as f32 - c;
             let dy = y as f32 - c;
+            let qx = (dx.abs() - inner).max(0.0);
+            let qy = (dy.abs() - inner).max(0.0);
+            let sd = if qx > 0.0 && qy > 0.0 {
+                let p = 2.65_f32;
+                ((qx / corner_r).powf(p) + (qy / corner_r).powf(p)).powf(1.0 / p) * corner_r
+                    - corner_r
+            } else {
+                dx.abs().max(dy.abs()) - half_box
+            };
+            let alpha = (0.75 - sd).clamp(0.0, 1.0);
+            if alpha <= 0.0 {
+                continue;
+            }
+            let vt = ((dy + half_box) / (2.0 * half_box)).clamp(0.0, 1.0);
+            let br = bg_top[0] + (bg[0] - bg_top[0]) * vt;
+            let bg_c = bg_top[1] + (bg[1] - bg_top[1]) * vt;
+            let bb = bg_top[2] + (bg[2] - bg_top[2]) * vt;
             let dist = (dx * dx + dy * dy).sqrt();
             let mut t: f32 = 0.0;
-            // Subtle crosshairs inside outer ring
-            if dist <= r_outer && (dx.abs() <= 0.75 || dy.abs() <= 0.75) {
-                t = t.max(0.32);
+            if dist <= r_outer && (dx.abs() <= 0.65 || dy.abs() <= 0.65) {
+                t = t.max(0.28);
             }
-            // Outer and inner concentric rings
             let d_outer = (dist - r_outer).abs();
             if d_outer <= stroke {
                 t = t.max((1.0 - (d_outer / stroke).powi(2)).clamp(0.0, 1.0));
@@ -303,16 +322,14 @@ fn render_theme_icon_rgba(theme: &str, size: u32) -> Vec<u8> {
             if d_inner <= stroke {
                 t = t.max((1.0 - (d_inner / stroke).powi(2)).clamp(0.0, 1.0));
             }
-            // Center radar dot
-            if dist <= r_dot + 1.0 {
-                let dot_t = ((r_dot + 1.0 - dist) / 1.0).clamp(0.0, 1.0);
-                t = t.max(dot_t);
+            if dist <= r_dot + 0.8 {
+                t = t.max(((r_dot + 0.8 - dist) / 0.8).clamp(0.0, 1.0));
             }
             let idx = ((y * size + x) * 4) as usize;
-            rgba[idx] = (bg[0] + (acc[0] - bg[0]) * t).round() as u8;
-            rgba[idx + 1] = (bg[1] + (acc[1] - bg[1]) * t).round() as u8;
-            rgba[idx + 2] = (bg[2] + (acc[2] - bg[2]) * t).round() as u8;
-            rgba[idx + 3] = 255;
+            rgba[idx] = (br + (acc[0] - br) * t).round() as u8;
+            rgba[idx + 1] = (bg_c + (acc[1] - bg_c) * t).round() as u8;
+            rgba[idx + 2] = (bb + (acc[2] - bb) * t).round() as u8;
+            rgba[idx + 3] = (alpha * 255.0).round() as u8;
         }
     }
     rgba
