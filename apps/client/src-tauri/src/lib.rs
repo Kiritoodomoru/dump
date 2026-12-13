@@ -1,6 +1,7 @@
 mod bg_location;
 mod engine;
 mod location;
+mod remote;
 mod storage;
 mod updater;
 
@@ -267,6 +268,31 @@ async fn send_call_signal(
     engine.send_call_signal(signal).await
 }
 
+#[tauri::command]
+async fn start_native_screen_share(app: AppHandle) -> Result<(), String> {
+    remote::start_native_screen_share(app).await
+}
+
+#[tauri::command]
+fn stop_native_screen_share() {
+    remote::stop_native_screen_share();
+}
+
+#[tauri::command]
+fn check_remote_control_permission(prompt: bool) -> Result<bool, String> {
+    remote::check_remote_control_permission(prompt)
+}
+
+#[tauri::command]
+fn set_remote_control_consent(allowed: bool) {
+    remote::set_remote_control_consent(allowed);
+}
+
+#[tauri::command]
+fn inject_remote_input(event: remote::RemoteInputEvent) -> Result<(), String> {
+    remote::inject_remote_input(event)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
@@ -326,6 +352,11 @@ pub fn run() {
             set_my_avatar,
             set_theme,
             send_call_signal,
+            start_native_screen_share,
+            stop_native_screen_share,
+            check_remote_control_permission,
+            set_remote_control_consent,
+            inject_remote_input,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Dump application");

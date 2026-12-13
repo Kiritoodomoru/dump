@@ -15,6 +15,8 @@ import type {
   OutgoingCallSignal,
   PeerSummary,
   PingEvent,
+  RemoteInputEvent,
+  ScreenFrameEvent,
   UpdateAvailableInfo,
   UpdateProgressEvent,
   WhoisInfo,
@@ -171,6 +173,22 @@ export const dumpApi = {
 
   onCallSignal: (cb: (ev: IncomingCallSignalEvent) => void): Promise<UnlistenFn> =>
     listen<IncomingCallSignalEvent>("dump://call-signal", (ev) => cb(ev.payload)),
+
+  startNativeScreenShare: () => invoke<void>("start_native_screen_share"),
+
+  stopNativeScreenShare: () => invoke<void>("stop_native_screen_share"),
+
+  onScreenFrame: (cb: (frame: ScreenFrameEvent) => void): Promise<UnlistenFn> =>
+    listen<ScreenFrameEvent>("dump://screen-frame", (ev) => cb(ev.payload)),
+
+  checkRemoteControlPermission: (prompt: boolean) =>
+    invoke<boolean>("check_remote_control_permission", { prompt }),
+
+  setRemoteControlConsent: (allowed: boolean) =>
+    invoke<void>("set_remote_control_consent", { allowed }),
+
+  injectRemoteInput: (event: RemoteInputEvent) =>
+    invoke<void>("inject_remote_input", { event }),
 
   onPing: (cb: (ev: PingEvent) => void): Promise<UnlistenFn> =>
     listen<PingEvent>("dump://ping", (ev) => cb(ev.payload)),

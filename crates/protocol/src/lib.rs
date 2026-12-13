@@ -332,6 +332,11 @@ pub enum CallSignalKind {
     Busy,
     AnsweredElsewhere,
     MediaState,
+    RemoteRequest,
+    RemoteAccept,
+    RemoteDeny,
+    RemoteRevoke,
+    RemoteInput,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -377,6 +382,10 @@ pub enum ChatControl {
         audio_muted: Option<bool>,
         #[serde(default)]
         video_enabled: Option<bool>,
+        #[serde(default)]
+        screen_sharing: Option<bool>,
+        #[serde(default)]
+        remote_payload: Option<String>,
         #[serde(default)]
         reason: Option<String>,
         #[serde(default)]

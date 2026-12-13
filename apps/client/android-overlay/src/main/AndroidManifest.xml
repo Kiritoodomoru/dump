@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -49,6 +50,24 @@
           android:name=".location.BackgroundLocationService"
           android:exported="false"
           android:foregroundServiceType="location" />
+
+        <service
+          android:name=".call.ScreenCaptureService"
+          android:exported="false"
+          android:foregroundServiceType="mediaProjection" />
+
+        <service
+          android:name=".call.DumpAccessibilityService"
+          android:label="Dump Remote Control"
+          android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+          android:exported="false">
+          <intent-filter>
+            <action android:name="android.accessibilityservice.AccessibilityService" />
+          </intent-filter>
+          <meta-data
+            android:name="android.accessibilityservice"
+            android:resource="@xml/accessibility_service_config" />
+        </service>
 
         <receiver
           android:name=".updater.UpdateBootReceiver"

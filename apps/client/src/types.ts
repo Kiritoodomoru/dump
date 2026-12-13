@@ -219,7 +219,12 @@ export type CallSignalKind =
   | "reject"
   | "busy"
   | "answered_elsewhere"
-  | "media_state";
+  | "media_state"
+  | "remote_request"
+  | "remote_accept"
+  | "remote_deny"
+  | "remote_revoke"
+  | "remote_input";
 
 export interface OutgoingCallSignal {
   peer_user_id: string;
@@ -234,6 +239,8 @@ export interface OutgoingCallSignal {
   sdp_mline_index?: number | null;
   audio_muted?: boolean | null;
   video_enabled?: boolean | null;
+  screen_sharing?: boolean | null;
+  remote_payload?: string | null;
   reason?: string | null;
 }
 
@@ -252,6 +259,34 @@ export interface IncomingCallSignalEvent {
   sdp_mline_index: number | null;
   audio_muted: boolean | null;
   video_enabled: boolean | null;
+  screen_sharing: boolean | null;
+  remote_payload: string | null;
   reason: string | null;
   ts_ms: number;
+}
+
+export interface ScreenFrameEvent {
+  data_url: string;
+  width: number;
+  height: number;
+}
+
+export interface RemoteInputEvent {
+  kind: "move" | "down" | "up" | "click" | "dblclick" | "scroll" | "swipe" | "key" | "text" | "nav";
+  nx?: number;
+  ny?: number;
+  end_nx?: number;
+  end_ny?: number;
+  button?: "left" | "right" | "middle";
+  dx?: number;
+  dy?: number;
+  duration_ms?: number;
+  key?: string;
+  code?: string;
+  action?: "down" | "up" | "press" | "back" | "home" | "recents";
+  ctrl?: boolean;
+  alt?: boolean;
+  shift?: boolean;
+  meta?: boolean;
+  text?: string;
 }

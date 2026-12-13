@@ -2,6 +2,7 @@ package app.dump.terminal
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -15,6 +16,7 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -33,6 +35,8 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -41,6 +45,8 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import app.dump.terminal.call.DumpAccessibilityService
+import app.dump.terminal.call.ScreenCaptureService
 import app.dump.terminal.location.BackgroundLocationBridge
 import app.dump.terminal.location.BackgroundLocationService
 import app.dump.terminal.updater.ApkInstaller
@@ -67,6 +73,7 @@ class MainActivity : TauriActivity() {
   private var imeWasVisible: Boolean = false
   private var callAudioFocusRequest: AudioFocusRequest? = null
   private var inCallAudioMode: Boolean = false
+  private var screenCaptureLauncher: ActivityResultLauncher<Intent>? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -133,6 +140,46 @@ class MainActivity : TauriActivity() {
     BackgroundLocationService.onStoppedCallback = {
       dispatchLocationStoppedToWebView()
     }
+
+    screenCaptureLauncher = registerForActivityResult(
+      ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+      val data = res.data
+      if (res.resultCode == Activity.RESULT_OK && data != null) {
+        val svcIntent = Intent(this, ScreenCaptureService::class.java).apply {
+          action = ScreenCaptureService.ACTION_START
+          putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, res.resultCode)
+          putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data)
+        }
+        try {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(svcIntent)
+          } else {
+            startService(svcIntent)
+          }
+          dispatchScreenResultToWebView(true, "")
+        } catch (e: Exception) {
+          dispatchScreenResultToWebView(false, e.message ?: "Failed to start screen share")
+        }
+      } else {
+        dispatchScreenResultToWebView(false, "Screen sharing permission denied")
+      }
+    }
+
+    ScreenCaptureService.onFrameCallback = { b64, w, h ->
+      val webView = appWebView
+      if (webView != null) {
+        val js = "window.__dumpAndroidScreenFrame && window.__dumpAndroidScreenFrame('$b64', $w, $h);"
+        webView.post { webView.evaluateJavascript(js, null) }
+      }
+    }
+    ScreenCaptureService.onStoppedCallback = {
+      val webView = appWebView
+      if (webView != null) {
+        val js = "window.__dumpAndroidScreenStopped && window.__dumpAndroidScreenStopped();"
+        webView.post { webView.evaluateJavascript(js, null) }
+      }
+    }
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -168,6 +215,12 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    DumpAccessibilityService.consentAllowed = false
+    ScreenCaptureService.onFrameCallback = null
+    ScreenCaptureService.onStoppedCallback = null
+    if (ScreenCaptureService.isRunning) {
+      ScreenCaptureService.stop(this)
+    }
     exitCallAudioMode()
     BackgroundLocationService.isUiActive = false
     stopForegroundFallbackLocation()
@@ -185,6 +238,48 @@ class MainActivity : TauriActivity() {
     webView.addJavascriptInterface(AndroidLocationBridge(this), "DumpAndroidLocation")
     webView.addJavascriptInterface(AndroidHapticsBridge(this, webView), "DumpAndroidHaptics")
     webView.addJavascriptInterface(AndroidCallBridge(this), "DumpAndroidCall")
+    webView.addJavascriptInterface(AndroidScreenBridge(this), "DumpAndroidScreen")
+    webView.addJavascriptInterface(AndroidRemoteBridge(this), "DumpAndroidRemote")
+  }
+
+  fun requestAndroidScreenShare() {
+    val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+    val launcher = screenCaptureLauncher
+    if (mgr == null || launcher == null) {
+      dispatchScreenResultToWebView(false, "MediaProjection unavailable on this device")
+      return
+    }
+    try {
+      launcher.launch(mgr.createScreenCaptureIntent())
+    } catch (e: Exception) {
+      dispatchScreenResultToWebView(false, e.message ?: "Unable to launch screen capture prompt")
+    }
+  }
+
+  fun stopAndroidScreenShare() {
+    ScreenCaptureService.stop(this)
+  }
+
+  private fun dispatchScreenResultToWebView(ok: Boolean, error: String) {
+    val webView = appWebView ?: return
+    val safeErr = JSONObject.quote(error)
+    val js = "window.__dumpAndroidScreenResult && window.__dumpAndroidScreenResult($ok, $safeErr);"
+    webView.post { webView.evaluateJavascript(js, null) }
+  }
+
+  fun openAndroidAccessibilitySettings() {
+    try {
+      Toast.makeText(
+        this,
+        "Enable \"Dump Remote Control\" to allow consensual remote control",
+        Toast.LENGTH_LONG,
+      ).show()
+      val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+      }
+      startActivity(intent)
+    } catch (_: Exception) {
+    }
   }
 
   fun enterCallAudioMode(speakerOn: Boolean) {
@@ -708,5 +803,44 @@ class AndroidCallBridge(private val activity: MainActivity) {
     activity.runOnUiThread {
       activity.exitCallAudioMode()
     }
+  }
+}
+
+class AndroidScreenBridge(private val activity: MainActivity) {
+  @JavascriptInterface
+  fun startScreenShare() {
+    activity.runOnUiThread {
+      activity.requestAndroidScreenShare()
+    }
+  }
+
+  @JavascriptInterface
+  fun stopScreenShare() {
+    activity.runOnUiThread {
+      activity.stopAndroidScreenShare()
+    }
+  }
+}
+
+class AndroidRemoteBridge(private val activity: MainActivity) {
+  @JavascriptInterface
+  fun isControlEnabled(): Boolean = DumpAccessibilityService.instance != null
+
+  @JavascriptInterface
+  fun setConsent(allowed: Boolean) {
+    DumpAccessibilityService.consentAllowed = allowed
+  }
+
+  @JavascriptInterface
+  fun openAccessibilitySettings() {
+    activity.runOnUiThread {
+      activity.openAndroidAccessibilitySettings()
+    }
+  }
+
+  @JavascriptInterface
+  fun injectRemoteInput(json: String): Boolean {
+    val svc = DumpAccessibilityService.instance ?: return false
+    return svc.handleRemoteInput(json)
   }
 }

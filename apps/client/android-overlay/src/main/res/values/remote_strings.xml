@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dump_remote_control_desc">Allows a peer you explicitly approve during an active Dump call to tap, swipe, and navigate your device. You can stop remote control instantly at any time.</string>
+</resources>

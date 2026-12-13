@@ -70,6 +70,10 @@ pub struct OutgoingCallSignal {
     #[serde(default)]
     pub video_enabled: Option<bool>,
     #[serde(default)]
+    pub screen_sharing: Option<bool>,
+    #[serde(default)]
+    pub remote_payload: Option<String>,
+    #[serde(default)]
     pub reason: Option<String>,
 }
 
@@ -89,6 +93,8 @@ pub struct IncomingCallSignalEvent {
     pub sdp_mline_index: Option<u32>,
     pub audio_muted: Option<bool>,
     pub video_enabled: Option<bool>,
+    pub screen_sharing: Option<bool>,
+    pub remote_payload: Option<String>,
     pub reason: Option<String>,
     pub ts_ms: i64,
 }
@@ -1486,6 +1492,8 @@ impl ClientEngine {
                     sdp_mline_index: req.sdp_mline_index,
                     audio_muted: req.audio_muted,
                     video_enabled: req.video_enabled,
+                    screen_sharing: req.screen_sharing,
+                    remote_payload: req.remote_payload,
                     reason: req.reason,
                     target_device_id: req.target_device_id,
                 }),
@@ -2327,6 +2335,8 @@ impl ClientEngine {
                                         sdp_mline_index,
                                         audio_muted,
                                         video_enabled,
+                                        screen_sharing,
+                                        remote_payload,
                                         reason,
                                         target_device_id,
                                     }) => {
@@ -2354,6 +2364,8 @@ impl ClientEngine {
                                                 sdp_mline_index,
                                                 audio_muted,
                                                 video_enabled,
+                                                screen_sharing,
+                                                remote_payload,
                                                 reason,
                                                 ts_ms: now_ms,
                                             });
