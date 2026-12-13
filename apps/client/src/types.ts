@@ -206,3 +206,52 @@ export interface UpdateProgressEvent {
   percent: number | null;
   stage: string;
 }
+
+export type CallKind = "audio" | "video";
+
+export type CallSignalKind =
+  | "offer"
+  | "answer"
+  | "ice_candidate"
+  | "renegotiate_offer"
+  | "renegotiate_answer"
+  | "hangup"
+  | "reject"
+  | "busy"
+  | "answered_elsewhere"
+  | "media_state";
+
+export interface OutgoingCallSignal {
+  peer_user_id: string;
+  target_device_id?: string | null;
+  sync_own_devices?: boolean;
+  call_id: string;
+  kind: CallSignalKind;
+  call_kind?: CallKind | null;
+  sdp?: string | null;
+  candidate?: string | null;
+  sdp_mid?: string | null;
+  sdp_mline_index?: number | null;
+  audio_muted?: boolean | null;
+  video_enabled?: boolean | null;
+  reason?: string | null;
+}
+
+export interface IncomingCallSignalEvent {
+  call_id: string;
+  from_user_id: string;
+  from_device_id: string;
+  from_callsign: string;
+  from_device_label: string;
+  from_own_account: boolean;
+  kind: CallSignalKind;
+  call_kind: CallKind | null;
+  sdp: string | null;
+  candidate: string | null;
+  sdp_mid: string | null;
+  sdp_mline_index: number | null;
+  audio_muted: boolean | null;
+  video_enabled: boolean | null;
+  reason: string | null;
+  ts_ms: number;
+}

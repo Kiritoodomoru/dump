@@ -574,6 +574,7 @@ export class MapView {
   onPing: (() => void) | null = null;
   onColor: ((hex: string) => void) | null = null;
   onOpenChat: ((userId: string) => void) | null = null;
+  onStartCall: ((userId: string, kind: "audio" | "video") => void) | null = null;
   onPickSim: ((lat: number, lon: number) => void) | null = null;
 
   private canvasEl: HTMLDivElement;
@@ -721,6 +722,16 @@ export class MapView {
       const chatBtn = (ev.target as HTMLElement).closest("[data-card-chat]") as HTMLElement | null;
       if (chatBtn?.dataset.cardChat) {
         this.onOpenChat?.(chatBtn.dataset.cardChat);
+        return;
+      }
+      const callBtn = (ev.target as HTMLElement).closest("[data-card-call]") as HTMLElement | null;
+      if (callBtn?.dataset.cardCall) {
+        this.onStartCall?.(callBtn.dataset.cardCall, "audio");
+        return;
+      }
+      const videoBtn = (ev.target as HTMLElement).closest("[data-card-video]") as HTMLElement | null;
+      if (videoBtn?.dataset.cardVideo) {
+        this.onStartCall?.(videoBtn.dataset.cardVideo, "video");
       }
     });
 
@@ -1567,7 +1578,11 @@ export class MapView {
       </div>
       ${
         !p.isMe && !p.isOwnAccount
-          ? `<div class="map-pin-card-actions"><button type="button" class="map-btn primary" data-card-chat="${escapeMapHtml(p.userId)}">OPEN CHAT</button></div>`
+          ? `<div class="map-pin-card-actions">
+              <button type="button" class="map-btn primary" data-card-chat="${escapeMapHtml(p.userId)}">CHAT</button>
+              <button type="button" class="map-btn" data-card-call="${escapeMapHtml(p.userId)}" title="Start E2EE voice call">CALL</button>
+              <button type="button" class="map-btn" data-card-video="${escapeMapHtml(p.userId)}" title="Start E2EE video call">VIDEO</button>
+            </div>`
           : ""
       }
     `;

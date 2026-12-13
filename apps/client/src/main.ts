@@ -12,6 +12,7 @@ import {
 } from "./map";
 import { avatarInitials, contrastInkForHex } from "./cluster";
 import { openAvatarCropper } from "./avatarCropper";
+import { CallManager } from "./call";
 import type {
   ClientSnapshot,
   GroupSummary,
@@ -42,6 +43,7 @@ class DumpApp {
   private showProfile = true;
   private showMap = false;
   private mapView: MapView | null = null;
+  private callManager: CallManager;
   private activePeerPings = new Map<string, MapPingInput>();
   private mapPingAlertUntil = 0;
   private showChatDevices = false;
@@ -103,6 +105,15 @@ class DumpApp {
   constructor(root: HTMLElement) {
     this.root = root;
     this.restoreTheme();
+    this.callManager = new CallManager({
+      getPeerInfo: (userId, fallbackCallsign) => this.resolveCallPeerInfo(userId, fallbackCallsign),
+      getPeerById: (userId) => this.snapshot?.peers.find((p) => p.user_id === userId),
+      isConnected: () => Boolean(this.snapshot?.connected),
+      onLog: (kind, text) => {
+        this.pushLog(kind, text);
+        this.render();
+      },
+    });
   }
 
   private restoreTheme() {
@@ -116,6 +127,28 @@ class DumpApp {
     } catch {
       // Ignore storage errors.
     }
+  }
+
+  private resolveCallPeerInfo(userId: string, fallbackCallsign?: string) {
+    const snap = this.snapshot;
+    const peer = snap?.peers.find((p) => p.user_id === userId);
+    const callsign = peer?.callsign ?? fallbackCallsign ?? "peer";
+    let avatarUrl: string | null = null;
+    let color = defaultColorFor(userId);
+    if (snap) {
+      let bestTs = -1;
+      for (const loc of Object.values(snap.locations)) {
+        if (loc.user_id === userId && loc.ts_ms >= bestTs) {
+          bestTs = loc.ts_ms;
+          if (loc.avatar_data_url && isSafeImageDataUrl(loc.avatar_data_url)) {
+            avatarUrl = loc.avatar_data_url;
+          }
+          const hex = validHex(loc.color);
+          if (hex) color = hex;
+        }
+      }
+    }
+    return { userId, callsign, avatarUrl, color };
   }
 
   private applyAccountTheme(themeName: string) {
@@ -176,6 +209,9 @@ class DumpApp {
     await dumpApi.onPing((ev) => {
       this.handlePing(ev);
     });
+    await dumpApi.onCallSignal((ev) => {
+      void this.callManager.handleSignal(ev);
+    });
     await dumpApi.onChat((msg) => {
       if (this.snapshot?.session && msg.sender_user_id !== this.snapshot.session.user_id) {
         if (!this.selectedChannel) {
@@ -190,6 +226,7 @@ class DumpApp {
     });
     await dumpApi.onError((err) => {
       if (err.code === "ERR_DEVICE_REVOKED") {
+        void this.callManager.hangup("revoked");
         this.stopAllLocationLoops();
         this.selectedChannel = null;
         this.pendingDeleteDeviceId = null;
@@ -853,6 +890,7 @@ class DumpApp {
       const profilePanel = this.root.querySelector(".profile-panel");
       if (profilePanel && !profilePanel.contains(activeEl)) {
         profilePanel.innerHTML = profilePanelHtml;
+        this.bindProfileCallButtons();
       }
 
       if (this.showMap && this.mapView) {
@@ -930,7 +968,19 @@ class DumpApp {
               <span style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
                 ${
                   selectedPeer
-                    ? `<button id="btn-chat-devs" class="${this.showChatDevices ? "active" : ""}">
+                    ? `<button type="button" id="btn-call-voice" class="chan-call-btn ${
+                         selectedPeer.devices.some((d) => d.online) ? "" : "offline"
+                       }" title="Start E2EE voice call with @${escapeHtml(selectedPeer.callsign)}">
+                         <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
+                         <span>CALL</span>
+                       </button>
+                       <button type="button" id="btn-call-video" class="chan-call-btn ${
+                         selectedPeer.devices.some((d) => d.online) ? "" : "offline"
+                       }" title="Start E2EE video call with @${escapeHtml(selectedPeer.callsign)}">
+                         <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
+                         <span>VID</span>
+                       </button>
+                       <button id="btn-chat-devs" class="${this.showChatDevices ? "active" : ""}">
                          ${selectedPeer.devices.length} DEVICE${selectedPeer.devices.length === 1 ? "" : "S"}
                        </button>
                        <button id="btn-chan-menu" title="Chat options (Timer / Delete)">⋯</button>`
@@ -1102,6 +1152,9 @@ class DumpApp {
             this.showMap = false;
             this.mobileTab = "chat";
             this.render();
+          };
+          this.mapView.onStartCall = (userId, kind) => {
+            void this.callManager.startCall(userId, kind);
           };
           this.mapView.onPickSim = (lat, lon) => {
             void this.setSimulatedLocation(lat, lon);
@@ -1605,6 +1658,10 @@ class DumpApp {
             <span class="profile-label">YOUR LOC SHARE</span>
             <span class="profile-val">${selectedPeer.share_mode_from_me.toUpperCase()}</span>
           </div>
+          <div class="profile-call-actions">
+            <button type="button" data-profile-call="${escapeHtml(selectedPeer.user_id)}" title="Start E2EE voice call">VOICE CALL</button>
+            <button type="button" data-profile-video="${escapeHtml(selectedPeer.user_id)}" title="Start E2EE video call">VIDEO CALL</button>
+          </div>
         </div>
         <div class="profile-section-title">POSITION & POSSIBLE ADDRESS</div>
         ${deviceCards}
@@ -1869,8 +1926,36 @@ class DumpApp {
     });
   }
 
+  private bindProfileCallButtons() {
+    this.root.querySelectorAll<HTMLElement>("[data-profile-call]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const uid = el.dataset.profileCall;
+        if (uid) void this.callManager.startCall(uid, "audio");
+      });
+    });
+    this.root.querySelectorAll<HTMLElement>("[data-profile-video]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const uid = el.dataset.profileVideo;
+        if (uid) void this.callManager.startCall(uid, "video");
+      });
+    });
+  }
+
   private bindShellEvents(cmdInput: HTMLInputElement) {
     this.bindSidebarRows();
+    this.bindProfileCallButtons();
+
+    this.root.querySelector("#btn-call-voice")?.addEventListener("click", () => {
+      if (this.selectedChannel?.kind === "peer") {
+        void this.callManager.startCall(this.selectedChannel.id, "audio");
+      }
+    });
+
+    this.root.querySelector("#btn-call-video")?.addEventListener("click", () => {
+      if (this.selectedChannel?.kind === "peer") {
+        void this.callManager.startCall(this.selectedChannel.id, "video");
+      }
+    });
 
     this.root.querySelector("#btn-chan-menu")?.addEventListener("click", (ev) => {
       if (!this.selectedChannel || !this.snapshot) return;
@@ -2485,6 +2570,9 @@ class DumpApp {
               "  /group leave            Leave the active group",
               "  /redeem <CODE>          Redeem a PAIR-... or GRP-... code",
               "  /chat <@callsign|#grp>  Switch active chat or group channel",
+              "  /call [@callsign]       Start an E2EE voice call with active or named peer",
+              "  /video [@callsign]      Start an E2EE video call with active or named peer",
+              "  /hangup                 End the active voice or video call",
               "  /timer <off|5m|1h|5h|24h> Set disappearing message timer for active chat",
               "  /delchat                Delete active chat completely (for both sides)",
               "  /devices                List your own linked devices (e.g. mac, iphone)",
@@ -2863,7 +2951,37 @@ class DumpApp {
           }
           break;
         }
+        case "call":
+        case "video": {
+          const kind = cmd === "video" ? "video" : "audio";
+          const rawTarget = (args[0] ?? "").replace(/^@/, "").trim().toLowerCase();
+          let targetPeer: PeerSummary | undefined;
+          if (rawTarget) {
+            targetPeer = this.snapshot?.peers.find((p) => p.callsign.toLowerCase() === rawTarget);
+            if (!targetPeer) {
+              this.pushLog("warn", `No linked peer named @${rawTarget}`);
+              break;
+            }
+          } else if (this.selectedChannel?.kind === "peer") {
+            targetPeer = this.snapshot?.peers.find((p) => p.user_id === this.selectedChannel!.id);
+          }
+          if (!targetPeer) {
+            this.pushLog("warn", `Select a peer chat first or run /${cmd} @callsign`);
+          } else {
+            void this.callManager.startCall(targetPeer.user_id, kind);
+          }
+          break;
+        }
+        case "hangup": {
+          if (!this.callManager.isBusy()) {
+            this.pushLog("info", "No active call.");
+          } else {
+            void this.callManager.hangup("hangup");
+          }
+          break;
+        }
         case "logout": {
+          void this.callManager.hangup("logout");
           this.stopAllLocationLoops();
           await dumpApi.logout();
           this.systemLogs = [];

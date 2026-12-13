@@ -8,7 +8,7 @@ use dump_protocol::{
     ChatPayload, CodeType, CreateCodeResponse, GroupChatPayload, GroupSummary, LocationPrecision,
     PeerSummary,
 };
-use engine::{ClientEngine, ClientSnapshot, MyLocation, WhoisInfo};
+use engine::{ClientEngine, ClientSnapshot, MyLocation, OutgoingCallSignal, WhoisInfo};
 use std::sync::Arc;
 use storage::ProfileStore;
 use tauri::{AppHandle, Manager, State};
@@ -259,6 +259,14 @@ async fn set_theme(engine: State<'_, Arc<ClientEngine>>, theme: String) -> Resul
     engine.set_theme(theme).await
 }
 
+#[tauri::command]
+async fn send_call_signal(
+    engine: State<'_, Arc<ClientEngine>>,
+    signal: OutgoingCallSignal,
+) -> Result<(), String> {
+    engine.send_call_signal(signal).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
@@ -317,6 +325,7 @@ pub fn run() {
             set_my_color,
             set_my_avatar,
             set_theme,
+            send_call_signal,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Dump application");

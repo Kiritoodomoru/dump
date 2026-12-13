@@ -7,15 +7,14 @@ use dump_geo::{
     compass_cardinal, format_distance, fuzz_coordinates, haversine_distance_m, initial_bearing_deg,
 };
 use dump_protocol::{
-    AddGroupMemberRequest, ApiError, AuthSessionResponse, ChallengeRequest, ChallengeResponse,
-    ChatControl, ChatPayload, ClientWsMessage, CodeType, CreateCodeRequest, CreateCodeResponse,
-    CreateGroupRequest, CreateGroupResponse, DeviceInfo, EncryptedEnvelope, GroupChatPayload,
-    GroupSummary, HomeLocation, LeaveGroupRequest, LocationPayload, LocationPrecision, PeerSummary,
-    Platform,
-    RedeemGroupRequest, RedeemGroupResponse, RedeemLinkRequest, RedeemOnboardingRequest,
-    RedeemPairRequest, RedeemPairResponse, RevokeDeviceRequest, RevokePeerRequest,
-    ServerWsMessage, UpdateAnnouncement, UpdateShareModeRequest, UpdateThemeRequest,
-    VerifyChallengeRequest,
+    AddGroupMemberRequest, ApiError, AuthSessionResponse, CallKind, CallSignalKind,
+    ChallengeRequest, ChallengeResponse, ChatControl, ChatPayload, ClientWsMessage, CodeType,
+    CreateCodeRequest, CreateCodeResponse, CreateGroupRequest, CreateGroupResponse, DeviceInfo,
+    EncryptedEnvelope, GroupChatPayload, GroupSummary, HomeLocation, LeaveGroupRequest,
+    LocationPayload, LocationPrecision, PeerSummary, Platform, RedeemGroupRequest,
+    RedeemGroupResponse, RedeemLinkRequest, RedeemOnboardingRequest, RedeemPairRequest,
+    RedeemPairResponse, RevokeDeviceRequest, RevokePeerRequest, ServerWsMessage,
+    UpdateAnnouncement, UpdateShareModeRequest, UpdateThemeRequest, VerifyChallengeRequest,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -44,6 +43,53 @@ pub struct PingEvent {
     pub simulated: bool,
     #[serde(default = "default_true")]
     pub active: bool,
+    pub ts_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutgoingCallSignal {
+    pub peer_user_id: Uuid,
+    #[serde(default)]
+    pub target_device_id: Option<Uuid>,
+    #[serde(default)]
+    pub sync_own_devices: bool,
+    pub call_id: Uuid,
+    pub kind: CallSignalKind,
+    #[serde(default)]
+    pub call_kind: Option<CallKind>,
+    #[serde(default)]
+    pub sdp: Option<String>,
+    #[serde(default)]
+    pub candidate: Option<String>,
+    #[serde(default)]
+    pub sdp_mid: Option<String>,
+    #[serde(default)]
+    pub sdp_mline_index: Option<u32>,
+    #[serde(default)]
+    pub audio_muted: Option<bool>,
+    #[serde(default)]
+    pub video_enabled: Option<bool>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IncomingCallSignalEvent {
+    pub call_id: Uuid,
+    pub from_user_id: Uuid,
+    pub from_device_id: Uuid,
+    pub from_callsign: String,
+    pub from_device_label: String,
+    pub from_own_account: bool,
+    pub kind: CallSignalKind,
+    pub call_kind: Option<CallKind>,
+    pub sdp: Option<String>,
+    pub candidate: Option<String>,
+    pub sdp_mid: Option<String>,
+    pub sdp_mline_index: Option<u32>,
+    pub audio_muted: Option<bool>,
+    pub video_enabled: Option<bool>,
+    pub reason: Option<String>,
     pub ts_ms: i64,
 }
 
@@ -796,7 +842,9 @@ impl ClientEngine {
                         }
                         prune_expired_messages(p_mut, now_ms);
                     }
-                    ChatControl::Ping { .. } | ChatControl::SyncAvatar { .. } => {}
+                    ChatControl::Ping { .. }
+                    | ChatControl::SyncAvatar { .. }
+                    | ChatControl::CallSignal { .. } => {}
                 }
                 let _ = self.store.save(p_mut);
             }
@@ -1397,6 +1445,126 @@ impl ClientEngine {
             self.emit_snapshot().await;
         }
         Ok(cleaned)
+    }
+
+    /// Sends a real-time E2EE WebRTC call signaling envelope to a paired peer's online device(s)
+    /// (and optionally to our own other online devices so multi-device ringing stops cleanly).
+    pub async fn send_call_signal(&self, req: OutgoingCallSignal) -> Result<(), String> {
+        let now = Utc::now().timestamp_millis();
+        let msg_id = Uuid::now_v7();
+
+        let (ws_msg, ws_tx) = {
+            let guard = self.inner.read().await;
+            let profile = guard
+                .profile
+                .as_ref()
+                .ok_or_else(|| "Not logged in".to_string())?;
+            let peer = guard
+                .peers
+                .iter()
+                .find(|p| p.user_id == req.peer_user_id)
+                .ok_or_else(|| "Peer not found in your linked contacts".to_string())?;
+
+            let payload = ChatPayload {
+                msg_id,
+                conversation_peer_id: req.peer_user_id,
+                sender_user_id: profile.user_id,
+                sender_device_id: profile.device_id,
+                sender_callsign: profile.callsign.clone(),
+                sender_device_label: profile.device_label.clone(),
+                body: String::new(),
+                sent_at_ms: now,
+                image_data_url: None,
+                expires_at_ms: None,
+                control: Some(ChatControl::CallSignal {
+                    call_id: req.call_id,
+                    kind: req.kind,
+                    call_kind: req.call_kind,
+                    sdp: req.sdp,
+                    candidate: req.candidate,
+                    sdp_mid: req.sdp_mid,
+                    sdp_mline_index: req.sdp_mline_index,
+                    audio_muted: req.audio_muted,
+                    video_enabled: req.video_enabled,
+                    reason: req.reason,
+                    target_device_id: req.target_device_id,
+                }),
+            };
+
+            let plain = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+            let mut envelopes = Vec::new();
+
+            if req.kind != CallSignalKind::AnsweredElsewhere {
+                if let Some(target_dev) = req.target_device_id {
+                    if let Some(dev) = peer.devices.iter().find(|d| d.device_id == target_dev) {
+                        if let Ok(env) = profile.keys.encrypt_for(
+                            dev.device_id,
+                            &dev.x25519_pubkey,
+                            CONTEXT_CHAT,
+                            &plain,
+                        ) {
+                            envelopes.push(env);
+                        }
+                    }
+                } else {
+                    let online_devs: Vec<&DeviceInfo> =
+                        peer.devices.iter().filter(|d| d.online).collect();
+                    if online_devs.is_empty() && req.kind == CallSignalKind::Offer {
+                        return Err(format!(
+                            "@{} has no online devices right now.",
+                            peer.callsign
+                        ));
+                    }
+                    for dev in online_devs {
+                        if let Ok(env) = profile.keys.encrypt_for(
+                            dev.device_id,
+                            &dev.x25519_pubkey,
+                            CONTEXT_CHAT,
+                            &plain,
+                        ) {
+                            envelopes.push(env);
+                        }
+                    }
+                }
+            }
+
+            if req.sync_own_devices || req.kind == CallSignalKind::AnsweredElsewhere {
+                for my_dev in &guard.own_devices {
+                    if my_dev.device_id != profile.device_id && my_dev.online {
+                        if let Ok(env) = profile.keys.encrypt_for(
+                            my_dev.device_id,
+                            &my_dev.x25519_pubkey,
+                            CONTEXT_CHAT,
+                            &plain,
+                        ) {
+                            envelopes.push(env);
+                        }
+                    }
+                }
+            }
+
+            if envelopes.is_empty() {
+                return Ok(());
+            }
+
+            let tx = guard
+                .ws_tx
+                .clone()
+                .ok_or_else(|| "Relay connection offline".to_string())?;
+            (
+                ClientWsMessage::SendChat {
+                    msg_id,
+                    recipient_user_id: req.peer_user_id,
+                    envelopes,
+                },
+                tx,
+            )
+        };
+
+        ws_tx
+            .send(ws_msg)
+            .map_err(|_| "Relay connection offline".to_string())?;
+        Ok(())
     }
 
     async fn broadcast_avatar_sync(&self) {
@@ -2005,12 +2173,14 @@ impl ClientEngine {
                 let mut changed = false;
                 let mut should_notify = false;
                 let mut republish_my_loc: Option<MyLocation> = None;
+                let mut incoming_call_ev: Option<IncomingCallSignalEvent> = None;
                 let decrypted_opt = {
                     let mut g = self.inner.write().await;
                     let Some(keys) = g.profile.as_ref().map(|p| p.keys.clone()) else {
                         return;
                     };
                     let my_user_id = g.profile.as_ref().unwrap().user_id;
+                    let my_device_id = g.profile.as_ref().unwrap().device_id;
                     let now_ms = Utc::now().timestamp_millis();
                     match keys.decrypt(&envelope, CONTEXT_CHAT) {
                         Ok(bytes) => match serde_json::from_slice::<ChatPayload>(&bytes) {
@@ -2147,6 +2317,49 @@ impl ClientEngine {
                                         }
                                         None
                                     }
+                                    Some(ChatControl::CallSignal {
+                                        call_id,
+                                        kind,
+                                        call_kind,
+                                        sdp,
+                                        candidate,
+                                        sdp_mid,
+                                        sdp_mline_index,
+                                        audio_muted,
+                                        video_enabled,
+                                        reason,
+                                        target_device_id,
+                                    }) => {
+                                        let fresh =
+                                            now_ms.saturating_sub(payload.sent_at_ms) <= 60_000;
+                                        let matches_target = payload.sender_user_id == my_user_id
+                                            || target_device_id
+                                                .map_or(true, |tid| tid == my_device_id);
+                                        if fresh && matches_target {
+                                            incoming_call_ev = Some(IncomingCallSignalEvent {
+                                                call_id,
+                                                from_user_id: payload.sender_user_id,
+                                                from_device_id: payload.sender_device_id,
+                                                from_callsign: payload.sender_callsign.clone(),
+                                                from_device_label: payload
+                                                    .sender_device_label
+                                                    .clone(),
+                                                from_own_account: payload.sender_user_id
+                                                    == my_user_id,
+                                                kind,
+                                                call_kind,
+                                                sdp,
+                                                candidate,
+                                                sdp_mid,
+                                                sdp_mline_index,
+                                                audio_muted,
+                                                video_enabled,
+                                                reason,
+                                                ts_ms: now_ms,
+                                            });
+                                        }
+                                        None
+                                    }
                                     None => {
                                         let still_valid = payload
                                             .expires_at_ms
@@ -2183,6 +2396,20 @@ impl ClientEngine {
                     let _ = self
                         .app
                         .emit("dump://system", serde_json::json!({ "kind": kind, "text": text }));
+                }
+                if let Some(call_ev) = incoming_call_ev {
+                    if call_ev.kind == CallSignalKind::Offer && !call_ev.from_own_account {
+                        let label = match call_ev.call_kind {
+                            Some(CallKind::Video) => "Incoming video call",
+                            _ => "Incoming voice call",
+                        };
+                        let title = format!(
+                            "@{} ({})",
+                            call_ev.from_callsign, call_ev.from_device_label
+                        );
+                        self.send_chat_notification(&title, label);
+                    }
+                    let _ = self.app.emit("dump://call-signal", call_ev);
                 }
                 if let Some(l) = republish_my_loc {
                     let _ = self
@@ -2274,7 +2501,11 @@ impl ClientEngine {
                                     ));
                                     None
                                 }
-                                Some(ChatControl::Ping { .. } | ChatControl::SyncAvatar { .. }) => None,
+                                Some(
+                                    ChatControl::Ping { .. }
+                                    | ChatControl::SyncAvatar { .. }
+                                    | ChatControl::CallSignal { .. },
+                                ) => None,
                                 None => {
                                     let still_valid =
                                         payload.expires_at_ms.map_or(true, |exp| exp > now_ms);

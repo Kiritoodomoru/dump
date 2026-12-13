@@ -6,5 +6,9 @@
   <string>Dump uses your location to display your real GPS position on the encrypted map with your linked friends.</string>
   <key>NSLocationWhenInUseUsageDescription</key>
   <string>Dump uses your location to display your real GPS position on the encrypted map with your linked friends.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Dump uses your camera for end-to-end encrypted video calls with your linked friends.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Dump uses your microphone for end-to-end encrypted voice and video calls with your linked friends.</string>
 </dict>
 </plist>

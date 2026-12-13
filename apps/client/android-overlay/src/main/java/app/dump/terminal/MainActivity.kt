@@ -11,6 +11,10 @@ import android.graphics.drawable.GradientDrawable
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -22,6 +26,7 @@ import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.widget.FrameLayout
@@ -60,6 +65,8 @@ class MainActivity : TauriActivity() {
   private var updateBannerView: View? = null
   private var dismissedUpdateVersionCode: Int? = null
   private var imeWasVisible: Boolean = false
+  private var callAudioFocusRequest: AudioFocusRequest? = null
+  private var inCallAudioMode: Boolean = false
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -161,6 +168,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onDestroy() {
+    exitCallAudioMode()
     BackgroundLocationService.isUiActive = false
     stopForegroundFallbackLocation()
     BackgroundLocationService.onLocationCallback = null
@@ -176,6 +184,78 @@ class MainActivity : TauriActivity() {
     webView.addJavascriptInterface(AndroidUpdaterBridge(this), "DumpAndroidUpdater")
     webView.addJavascriptInterface(AndroidLocationBridge(this), "DumpAndroidLocation")
     webView.addJavascriptInterface(AndroidHapticsBridge(this, webView), "DumpAndroidHaptics")
+    webView.addJavascriptInterface(AndroidCallBridge(this), "DumpAndroidCall")
+  }
+
+  fun enterCallAudioMode(speakerOn: Boolean) {
+    try {
+      window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+      val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val attrs = AudioAttributes.Builder()
+          .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+          .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+          .build()
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+          .setAudioAttributes(attrs)
+          .setAcceptsDelayedFocusGain(false)
+          .build()
+        callAudioFocusRequest = req
+        am.requestAudioFocus(req)
+      } else {
+        @Suppress("DEPRECATION")
+        am.requestAudioFocus(null, AudioManager.STREAM_VOICE_CALL, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+      }
+      am.mode = AudioManager.MODE_IN_COMMUNICATION
+      inCallAudioMode = true
+      setCallSpeakerphone(speakerOn)
+    } catch (_: Exception) {
+    }
+  }
+
+  fun setCallSpeakerphone(enabled: Boolean) {
+    try {
+      val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val targetType = if (enabled) {
+          AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        } else {
+          AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+        }
+        val targetDev = am.availableCommunicationDevices.firstOrNull { it.type == targetType }
+        if (targetDev != null) {
+          am.setCommunicationDevice(targetDev)
+        } else if (!enabled) {
+          am.clearCommunicationDevice()
+        }
+      }
+      @Suppress("DEPRECATION")
+      am.isSpeakerphoneOn = enabled
+    } catch (_: Exception) {
+    }
+  }
+
+  fun exitCallAudioMode() {
+    try {
+      window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+      if (!inCallAudioMode) return
+      inCallAudioMode = false
+      val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        am.clearCommunicationDevice()
+      }
+      @Suppress("DEPRECATION")
+      am.isSpeakerphoneOn = false
+      am.mode = AudioManager.MODE_NORMAL
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        callAudioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+        callAudioFocusRequest = null
+      } else {
+        @Suppress("DEPRECATION")
+        am.abandonAudioFocus(null)
+      }
+    } catch (_: Exception) {
+    }
   }
 
   override fun onRequestPermissionsResult(
@@ -604,6 +684,29 @@ class AndroidHapticsBridge(
       if (!webView.performHapticFeedback(constant)) {
         webView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
       }
+    }
+  }
+}
+
+class AndroidCallBridge(private val activity: MainActivity) {
+  @JavascriptInterface
+  fun startCallMode(speakerOn: Boolean) {
+    activity.runOnUiThread {
+      activity.enterCallAudioMode(speakerOn)
+    }
+  }
+
+  @JavascriptInterface
+  fun setSpeakerphone(enabled: Boolean) {
+    activity.runOnUiThread {
+      activity.setCallSpeakerphone(enabled)
+    }
+  }
+
+  @JavascriptInterface
+  fun endCallMode() {
+    activity.runOnUiThread {
+      activity.exitCallAudioMode()
     }
   }
 }

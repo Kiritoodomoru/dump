@@ -8,9 +8,11 @@ import type {
   DeviceLocationFix,
   GroupChatPayload,
   GroupSummary,
+  IncomingCallSignalEvent,
   LiveDeviceTelemetry,
   LocationPrecision,
   MyLocation,
+  OutgoingCallSignal,
   PeerSummary,
   PingEvent,
   UpdateAvailableInfo,
@@ -163,6 +165,12 @@ export const dumpApi = {
     invoke<string | null>("set_my_avatar", { avatarDataUrl }),
 
   setTheme: (theme: string) => invoke<string>("set_theme", { theme }),
+
+  sendCallSignal: (signal: OutgoingCallSignal) =>
+    invoke<void>("send_call_signal", { signal }),
+
+  onCallSignal: (cb: (ev: IncomingCallSignalEvent) => void): Promise<UnlistenFn> =>
+    listen<IncomingCallSignalEvent>("dump://call-signal", (ev) => cb(ev.payload)),
 
   onPing: (cb: (ev: PingEvent) => void): Promise<UnlistenFn> =>
     listen<PingEvent>("dump://ping", (ev) => cb(ev.payload)),

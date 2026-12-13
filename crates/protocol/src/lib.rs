@@ -312,6 +312,28 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CallKind {
+    Audio,
+    Video,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CallSignalKind {
+    Offer,
+    Answer,
+    IceCandidate,
+    RenegotiateOffer,
+    RenegotiateAnswer,
+    Hangup,
+    Reject,
+    Busy,
+    AnsweredElsewhere,
+    MediaState,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum ChatControl {
@@ -336,6 +358,29 @@ pub enum ChatControl {
         avatar_data_url: Option<String>,
         #[serde(default)]
         updated_at_ms: i64,
+    },
+    /// Real-time E2EE WebRTC call signaling (offer/answer/ICE/hangup/media state).
+    CallSignal {
+        call_id: Uuid,
+        kind: CallSignalKind,
+        #[serde(default)]
+        call_kind: Option<CallKind>,
+        #[serde(default)]
+        sdp: Option<String>,
+        #[serde(default)]
+        candidate: Option<String>,
+        #[serde(default)]
+        sdp_mid: Option<String>,
+        #[serde(default)]
+        sdp_mline_index: Option<u32>,
+        #[serde(default)]
+        audio_muted: Option<bool>,
+        #[serde(default)]
+        video_enabled: Option<bool>,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        target_device_id: Option<Uuid>,
     },
 }
 
