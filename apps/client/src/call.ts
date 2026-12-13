@@ -1925,8 +1925,15 @@ export class CallManager {
     this.playTonePair(freq, 0, durationSec, 0.05);
   }
 
+  private clearToneInterval(): void {
+    if (this.toneInterval !== null) {
+      window.clearInterval(this.toneInterval);
+      this.toneInterval = null;
+    }
+  }
+
   private startRingbackTone(): void {
-    this.stopTones();
+    this.clearToneInterval();
     const burst = () => {
       if (this.phase !== "outgoing") return;
       this.playTonePair(440, 480, 0.9, 0.03);
@@ -1936,11 +1943,14 @@ export class CallManager {
   }
 
   private startIncomingRingtone(): void {
-    this.stopTones();
+    this.clearToneInterval();
+    // On Android, native DumpNotificationHelper already plays the looping system ringtone & vibration.
+    if (window.DumpAndroidCall) {
+      return;
+    }
     const chime = () => {
       if (this.phase !== "incoming") return;
       this.playTonePair(659.25, 987.77, 0.28, 0.055);
-      window.DumpAndroidHaptics?.trigger("click");
       window.setTimeout(() => {
         if (this.phase === "incoming") {
           this.playTonePair(880, 1318.5, 0.35, 0.055);
@@ -1952,10 +1962,9 @@ export class CallManager {
   }
 
   private stopTones(): void {
-    if (this.toneInterval !== null) {
-      window.clearInterval(this.toneInterval);
-      this.toneInterval = null;
-    }
+    this.clearToneInterval();
+    window.DumpAndroidCall?.cancelIncomingCallNotification?.();
+    void dumpApi.stopCallRingtone().catch(() => {});
   }
 
   // --- Timers & Teardown ---

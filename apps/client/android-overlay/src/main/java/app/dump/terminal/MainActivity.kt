@@ -212,6 +212,14 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     BackgroundLocationBridge.setUiActive(this, true)
+    // Auto-arm background service if user already has a saved profile on disk (e.g. after app upgrade)
+    if (!BackgroundLocationBridge.shouldRunBackground(this)) {
+      val hasProfile = File(filesDir, "profile_default.json").exists() ||
+        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && File(dataDir, "profile_default.json").exists())
+      if (hasProfile) {
+        BackgroundLocationBridge.setRelayEnabled(this, true)
+      }
+    }
     // Start/revive persistent background relay & GPS service safely in foreground
     if (BackgroundLocationBridge.shouldRunBackground(this)) {
       BackgroundLocationBridge.startBackgroundService(this)

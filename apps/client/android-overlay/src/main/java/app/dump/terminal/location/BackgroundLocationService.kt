@@ -11,9 +11,11 @@ import android.location.LocationListener
 import android.location.LocationManager
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -61,6 +63,9 @@ class BackgroundLocationService : Service() {
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var heartbeatJob: Job? = null
+  private var relayWatchdogJob: Job? = null
+  private var wakeLock: PowerManager.WakeLock? = null
+  private var wifiLock: WifiManager.WifiLock? = null
   private var locationManager: LocationManager? = null
   private var locationListener: LocationListener? = null
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -121,9 +126,11 @@ class BackgroundLocationService : Service() {
     }
 
     isRunning = true
+    acquireKeepAliveLocks()
 
     // Keep persistent standalone Rust WebSocket connected when MainActivity/ClientEngine is not running
     BackgroundLocationBridge.startRelay(applicationContext)
+    startRelayWatchdog()
 
     // Start live GPS tracking whenever enabled and location permission is granted
     if (BackgroundLocationBridge.isEnabled(this) &&
@@ -156,10 +163,71 @@ class BackgroundLocationService : Service() {
     isGpsTracking = false
     heartbeatJob?.cancel()
     heartbeatJob = null
+    relayWatchdogJob?.cancel()
+    relayWatchdogJob = null
     stopLocationTracking()
     unregisterNetworkCallback()
+    releaseKeepAliveLocks()
     scope.cancel()
     super.onDestroy()
+  }
+
+  private fun acquireKeepAliveLocks() {
+    try {
+      if (wakeLock == null) {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val wl = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dump:bg_relay_wakelock")
+        wl?.setReferenceCounted(false)
+        wl?.acquire()
+        wakeLock = wl
+      } else if (wakeLock?.isHeld == false) {
+        wakeLock?.acquire()
+      }
+    } catch (_: Throwable) {
+    }
+    try {
+      if (wifiLock == null) {
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        } else {
+          @Suppress("DEPRECATION")
+          WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        }
+        val wl = wm?.createWifiLock(mode, "dump:bg_relay_wifilock")
+        wl?.setReferenceCounted(false)
+        wl?.acquire()
+        wifiLock = wl
+      } else if (wifiLock?.isHeld == false) {
+        wifiLock?.acquire()
+      }
+    } catch (_: Throwable) {
+    }
+  }
+
+  private fun releaseKeepAliveLocks() {
+    try {
+      if (wakeLock?.isHeld == true) wakeLock?.release()
+    } catch (_: Throwable) {
+    }
+    wakeLock = null
+    try {
+      if (wifiLock?.isHeld == true) wifiLock?.release()
+    } catch (_: Throwable) {
+    }
+    wifiLock = null
+  }
+
+  private fun startRelayWatchdog() {
+    relayWatchdogJob?.cancel()
+    relayWatchdogJob = scope.launch {
+      while (isActive) {
+        delay(25_000L)
+        if (BackgroundLocationBridge.shouldRunBackground(applicationContext)) {
+          BackgroundLocationBridge.ensureConnected(applicationContext)
+        }
+      }
+    }
   }
 
   private fun startForegroundCompat(notification: Notification) {

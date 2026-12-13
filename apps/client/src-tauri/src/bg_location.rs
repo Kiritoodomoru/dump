@@ -531,7 +531,7 @@ fn process_standalone_server_msg(
                                 };
                                 handle_call_signal_for_bg(&ev);
                                 if ev.kind == CallSignalKind::Offer && !ev.from_own_account {
-                                    let _ = notify_android_incoming_call(&ev);
+                                    let _ = notify_android_incoming_call(&ev, true);
                                 } else if matches!(
                                     ev.kind,
                                     CallSignalKind::Hangup
@@ -974,6 +974,23 @@ pub fn stop_standalone_relay_sync() {
 
 pub fn notify_network_available() {
     bg_wake_notify().notify_waiters();
+    if let Some(engine) = GLOBAL_ENGINE.get() {
+        let eng = engine.clone();
+        bg_runtime().spawn(async move {
+            eng.ensure_ws_connected().await;
+        });
+    }
+}
+
+pub fn ensure_relay_connected(data_dir: PathBuf) {
+    if let Some(engine) = GLOBAL_ENGINE.get() {
+        let eng = engine.clone();
+        bg_runtime().spawn(async move {
+            eng.ensure_ws_connected().await;
+        });
+    } else {
+        start_standalone_relay(data_dir);
+    }
 }
 
 /// Sends a call rejection from the Android notification's "Decline" button without opening the UI.
@@ -1330,7 +1347,7 @@ mod android_jni {
         res.is_ok()
     }
 
-    pub fn notify_incoming_call(ev: &IncomingCallSignalEvent) -> bool {
+    pub fn notify_incoming_call(ev: &IncomingCallSignalEvent, show_notification: bool) -> bool {
         let Some(refs) = ANDROID_REFS.get() else {
             return false;
         };
@@ -1357,7 +1374,7 @@ mod android_jni {
         let res = env.call_static_method(
             cls,
             "onNativeIncomingCall",
-            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V",
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZ)V",
             &[
                 JValue::Object(refs.app_context.as_obj()),
                 JValue::Object(&j_call_id),
@@ -1366,6 +1383,7 @@ mod android_jni {
                 JValue::Object(&j_callsign),
                 JValue::Object(&j_dev_label),
                 JValue::Bool(if is_video { 1 } else { 0 }),
+                JValue::Bool(if show_notification { 1 } else { 0 }),
             ],
         );
         if env.exception_check().unwrap_or(false) {
@@ -1456,6 +1474,22 @@ mod android_jni {
         _class: JClass<'local>,
     ) {
         notify_network_available();
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_app_dump_terminal_location_BackgroundLocationBridge_nativeEnsureConnected<
+        'local,
+    >(
+        mut env: JNIEnv<'local>,
+        class: JClass<'local>,
+        context: JObject<'local>,
+        data_dir: JString<'local>,
+    ) {
+        cache_android_refs(&env, &class, &context);
+        if let Ok(dir) = env.get_string(&data_dir) {
+            let dir_str: String = dir.into();
+            ensure_relay_connected(PathBuf::from(dir_str));
+        }
     }
 
     #[no_mangle]
@@ -1559,14 +1593,14 @@ pub fn notify_android_chat(title: &str, body: &str, channel_id: &str, is_group: 
     }
 }
 
-pub fn notify_android_incoming_call(ev: &IncomingCallSignalEvent) -> bool {
+pub fn notify_android_incoming_call(ev: &IncomingCallSignalEvent, show_notification: bool) -> bool {
     #[cfg(target_os = "android")]
     {
-        android_jni::notify_incoming_call(ev)
+        android_jni::notify_incoming_call(ev, show_notification)
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = ev;
+        let _ = (ev, show_notification);
         false
     }
 }

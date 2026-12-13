@@ -258,6 +258,37 @@ async fn set_my_avatar(
 #[cfg(target_os = "macos")]
 extern "C" {
     fn dump_macos_set_dock_icon(png_bytes: *const u8, len: usize);
+    fn dump_macos_start_ringtone();
+    fn dump_macos_stop_ringtone();
+}
+
+pub(crate) fn start_desktop_ringtone(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        dump_macos_start_ringtone();
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.request_user_attention(Some(tauri::UserAttentionType::Critical));
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+    }
+}
+
+pub(crate) fn stop_desktop_ringtone() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        dump_macos_stop_ringtone();
+    }
+}
+
+#[tauri::command]
+fn stop_call_ringtone() {
+    stop_desktop_ringtone();
 }
 
 #[cfg(target_os = "macos")]
@@ -476,6 +507,7 @@ pub fn run() {
             set_app_icon_theme,
             send_call_signal,
             take_pending_incoming_call,
+            stop_call_ringtone,
             start_native_screen_share,
             stop_native_screen_share,
             check_remote_control_permission,

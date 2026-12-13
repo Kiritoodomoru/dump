@@ -176,6 +176,8 @@ export const dumpApi = {
   takePendingIncomingCall: () =>
     invoke<IncomingCallSignalEvent[]>("take_pending_incoming_call"),
 
+  stopCallRingtone: () => invoke<void>("stop_call_ringtone"),
+
   onCallSignal: (cb: (ev: IncomingCallSignalEvent) => void): Promise<UnlistenFn> =>
     listen<IncomingCallSignalEvent>("dump://call-signal", (ev) => cb(ev.payload)),
 

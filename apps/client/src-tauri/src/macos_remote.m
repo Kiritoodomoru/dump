@@ -687,3 +687,56 @@ void dump_macos_set_dock_icon(const unsigned char *png_bytes, size_t len) {
         });
     }
 }
+
+static dispatch_source_t g_ring_timer = nil;
+static int g_ring_ticks = 0;
+
+void dump_macos_stop_ringtone(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_ring_timer) {
+            dispatch_source_cancel(g_ring_timer);
+            g_ring_timer = nil;
+        }
+        g_ring_ticks = 0;
+    });
+}
+
+void dump_macos_start_ringtone(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_ring_timer) {
+            dispatch_source_cancel(g_ring_timer);
+            g_ring_timer = nil;
+        }
+        g_ring_ticks = 0;
+        dispatch_source_t timer = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue()
+        );
+        if (!timer) return;
+        g_ring_timer = timer;
+        dispatch_source_set_timer(
+            timer,
+            dispatch_time(DISPATCH_TIME_NOW, 0),
+            (uint64_t)(1.8 * NSEC_PER_SEC),
+            (uint64_t)(0.1 * NSEC_PER_SEC)
+        );
+        dispatch_source_set_event_handler(timer, ^{
+            if (g_ring_ticks >= 26) {
+                if (g_ring_timer == timer) {
+                    dispatch_source_cancel(g_ring_timer);
+                    g_ring_timer = nil;
+                }
+                return;
+            }
+            g_ring_ticks++;
+            @autoreleasepool {
+                NSSound *snd = [NSSound soundNamed:@"Glass"];
+                if (!snd) snd = [NSSound soundNamed:@"Ping"];
+                if (snd) {
+                    [snd stop];
+                    [snd play];
+                }
+            }
+        });
+        dispatch_resume(timer);
+    });
+}

@@ -62,6 +62,9 @@ object BackgroundLocationBridge {
   external fun nativeNotifyNetworkAvailable()
 
   @JvmStatic
+  external fun nativeEnsureConnected(context: Context, dataDir: String)
+
+  @JvmStatic
   external fun nativeRejectCall(
     context: Context,
     dataDir: String,
@@ -104,16 +107,20 @@ object BackgroundLocationBridge {
     fromCallsign: String,
     fromDeviceLabel: String,
     isVideo: Boolean,
+    showNotification: Boolean,
   ) {
-    DumpNotificationHelper.showIncomingCallNotification(
-      context,
-      callId,
-      fromUserId,
-      fromDeviceId,
-      fromCallsign,
-      fromDeviceLabel,
-      isVideo,
-    )
+    DumpNotificationHelper.startRinging(context, callId)
+    if (showNotification) {
+      DumpNotificationHelper.showIncomingCallNotification(
+        context,
+        callId,
+        fromUserId,
+        fromDeviceId,
+        fromCallsign,
+        fromDeviceLabel,
+        isVideo,
+      )
+    }
   }
 
   @JvmStatic
@@ -176,6 +183,15 @@ object BackgroundLocationBridge {
     if (!ensureLibLoaded()) return
     try {
       nativeNotifyNetworkAvailable()
+    } catch (_: Throwable) {
+    }
+  }
+
+  fun ensureConnected(context: Context) {
+    if (!ensureLibLoaded()) return
+    val appCtx = context.applicationContext
+    try {
+      nativeEnsureConnected(appCtx, resolveDataDir(appCtx))
     } catch (_: Throwable) {
     }
   }

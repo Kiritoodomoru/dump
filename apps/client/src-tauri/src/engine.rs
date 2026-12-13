@@ -1453,6 +1453,17 @@ impl ClientEngine {
         Ok(cleaned)
     }
 
+    /// Ensures the relay WebSocket loop is active if logged in (called by Android background watchdog).
+    pub async fn ensure_ws_connected(self: &Arc<Self>) {
+        let should_reconnect = {
+            let g = self.inner.read().await;
+            g.profile.is_some() && !g.connected
+        };
+        if should_reconnect {
+            self.start_ws_loop().await;
+        }
+    }
+
     /// Sends a real-time E2EE WebRTC call signaling envelope to a paired peer's online device(s)
     /// (and optionally to our own other online devices so multi-device ringing stops cleanly).
     pub async fn send_call_signal(&self, req: OutgoingCallSignal) -> Result<(), String> {
@@ -2481,6 +2492,7 @@ impl ClientEngine {
                     if call_ev.kind == CallSignalKind::Offer && !call_ev.from_own_account {
                         #[cfg(not(target_os = "android"))]
                         {
+                            crate::start_desktop_ringtone(&self.app);
                             let label = match call_ev.call_kind {
                                 Some(CallKind::Video) => "Incoming video call",
                                 _ => "Incoming voice call",
@@ -2493,9 +2505,8 @@ impl ClientEngine {
                         }
                         #[cfg(target_os = "android")]
                         {
-                            if !crate::bg_location::is_android_ui_active() {
-                                crate::bg_location::notify_android_incoming_call(&call_ev);
-                            }
+                            let show_notif = !crate::bg_location::is_android_ui_active();
+                            crate::bg_location::notify_android_incoming_call(&call_ev, show_notif);
                         }
                     } else if matches!(
                         call_ev.kind,
@@ -2504,6 +2515,8 @@ impl ClientEngine {
                             | CallSignalKind::Busy
                             | CallSignalKind::AnsweredElsewhere
                     ) {
+                        #[cfg(not(target_os = "android"))]
+                        crate::stop_desktop_ringtone();
                         #[cfg(target_os = "android")]
                         crate::bg_location::cancel_android_incoming_call(
                             &call_ev.call_id.to_string(),

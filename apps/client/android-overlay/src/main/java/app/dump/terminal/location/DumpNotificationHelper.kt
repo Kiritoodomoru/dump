@@ -8,9 +8,16 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.Ringtone
 import android.media.RingtoneManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import androidx.core.app.NotificationCompat
 import app.dump.terminal.MainActivity
 import app.dump.terminal.R
@@ -47,6 +54,83 @@ object DumpNotificationHelper {
 
   @Volatile
   private var activeCallNotifId: String? = null
+  @Volatile
+  private var activeRingtone: Ringtone? = null
+  @Volatile
+  private var activeVibrator: Vibrator? = null
+  private val ringHandler = Handler(Looper.getMainLooper())
+  private var ringStopRunnable: Runnable? = null
+
+  /**
+   * Starts playing the real system phone ringtone + vibration loop immediately for an incoming call.
+   * Works reliably even when the app is in the foreground (bypassing WebView autoplay blocks) or
+   * on OEMs that ignore Notification.FLAG_INSISTENT.
+   */
+  fun startRinging(context: Context, callId: String) {
+    val appCtx = context.applicationContext
+    ringHandler.post {
+      stopRingingInternal()
+      activeCallNotifId = callId
+      try {
+        val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val ringerMode = am?.ringerMode ?: AudioManager.RINGER_MODE_NORMAL
+        if (ringerMode == AudioManager.RINGER_MODE_NORMAL) {
+          val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+          val rt = RingtoneManager.getRingtone(appCtx, uri)
+          if (rt != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+              rt.isLooping = true
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+              rt.audioAttributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            }
+            rt.play()
+            activeRingtone = rt
+          }
+        }
+        if (ringerMode != AudioManager.RINGER_MODE_SILENT) {
+          val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (appCtx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+          } else {
+            @Suppress("DEPRECATION")
+            appCtx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+          }
+          if (vib != null && vib.hasVibrator()) {
+            val pattern = longArrayOf(0, 800, 600, 800, 600)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+              vib.vibrate(VibrationEffect.createWaveform(pattern, 0))
+            } else {
+              @Suppress("DEPRECATION")
+              vib.vibrate(pattern, 0)
+            }
+            activeVibrator = vib
+          }
+        }
+      } catch (_: Throwable) {
+      }
+      val stopJob = Runnable { stopRingingInternal() }
+      ringStopRunnable = stopJob
+      ringHandler.postDelayed(stopJob, 48_000L)
+    }
+  }
+
+  private fun stopRingingInternal() {
+    ringStopRunnable?.let { ringHandler.removeCallbacks(it) }
+    ringStopRunnable = null
+    try {
+      activeRingtone?.stop()
+    } catch (_: Throwable) {
+    }
+    activeRingtone = null
+    try {
+      activeVibrator?.cancel()
+    } catch (_: Throwable) {
+    }
+    activeVibrator = null
+  }
 
   private fun themedAccentColor(context: Context): Int {
     val theme = context.getSharedPreferences("dump_theme_prefs", Context.MODE_PRIVATE)
@@ -308,6 +392,7 @@ object DumpNotificationHelper {
         return
       }
       activeCallNotifId = null
+      ringHandler.post { stopRingingInternal() }
       val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
       nm.cancel(CALL_NOTIF_ID)
     } catch (_: Throwable) {
