@@ -17,7 +17,7 @@ fn main() {
             ("src/macos_remote.m", &obj_remote),
         ] {
             let status = Command::new("clang")
-                .args(["-c", "-fobjc-arc", "-O2", src, "-o"])
+                .args(["-c", "-fobjc-arc", "-O2", "-mmacosx-version-min=12.3", src, "-o"])
                 .arg(obj)
                 .status()
                 .expect("Failed to invoke clang for macOS Objective-C file");

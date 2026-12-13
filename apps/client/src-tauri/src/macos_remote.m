@@ -129,7 +129,7 @@ int dump_macos_screen_start(void) {
     g_screen_status = 1;
     pthread_mutex_unlock(&g_screen_lock);
 
-    if (@available(macOS 12.3, *)) {
+    if (NSClassFromString(@"SCShareableContent") != nil) {
         [SCShareableContent getShareableContentExcludingDesktopWindows:NO
                                                    onScreenWindowsOnly:YES
                                                      completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
