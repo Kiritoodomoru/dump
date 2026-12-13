@@ -168,6 +168,8 @@ export const dumpApi = {
 
   setTheme: (theme: string) => invoke<string>("set_theme", { theme }),
 
+  setAppIconTheme: (theme: string) => invoke<void>("set_app_icon_theme", { theme }),
+
   sendCallSignal: (signal: OutgoingCallSignal) =>
     invoke<void>("send_call_signal", { signal }),
 

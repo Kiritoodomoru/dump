@@ -255,9 +255,105 @@ async fn set_my_avatar(
     engine.set_my_avatar(avatar_data_url).await
 }
 
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn dump_macos_set_dock_icon(png_bytes: *const u8, len: usize);
+}
+
+#[cfg(target_os = "macos")]
+fn theme_icon_png_bytes(theme: &str) -> &'static [u8] {
+    match theme.trim().to_ascii_lowercase().as_str() {
+        "amber" => include_bytes!("../icons/icon_amber.png"),
+        "cyan" => include_bytes!("../icons/icon_cyan.png"),
+        "mono" => include_bytes!("../icons/icon_mono.png"),
+        _ => include_bytes!("../icons/icon_phosphor.png"),
+    }
+}
+
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), not(target_os = "macos")))]
+fn render_theme_icon_rgba(theme: &str, size: u32) -> Vec<u8> {
+    let (bg, acc): ([f32; 3], [f32; 3]) = match theme.trim().to_ascii_lowercase().as_str() {
+        "amber" => ([14.0, 10.0, 5.0], [255.0, 176.0, 0.0]),
+        "cyan" => ([6.0, 13.0, 18.0], [61.0, 232.0, 255.0]),
+        "mono" => ([12.0, 12.0, 12.0], [255.0, 255.0, 255.0]),
+        _ => ([10.0, 14.0, 12.0], [57.0, 255.0, 136.0]),
+    };
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let c = (size as f32 - 1.0) * 0.5;
+    let r_outer = size as f32 * 0.42;
+    let r_inner = size as f32 * 0.22;
+    let r_dot = size as f32 * 0.085;
+    let stroke = (size as f32 * 0.028).max(1.2);
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 - c;
+            let dy = y as f32 - c;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let mut t: f32 = 0.0;
+            // Subtle crosshairs inside outer ring
+            if dist <= r_outer && (dx.abs() <= 0.75 || dy.abs() <= 0.75) {
+                t = t.max(0.32);
+            }
+            // Outer and inner concentric rings
+            let d_outer = (dist - r_outer).abs();
+            if d_outer <= stroke {
+                t = t.max((1.0 - (d_outer / stroke).powi(2)).clamp(0.0, 1.0));
+            }
+            let d_inner = (dist - r_inner).abs();
+            if d_inner <= stroke {
+                t = t.max((1.0 - (d_inner / stroke).powi(2)).clamp(0.0, 1.0));
+            }
+            // Center radar dot
+            if dist <= r_dot + 1.0 {
+                let dot_t = ((r_dot + 1.0 - dist) / 1.0).clamp(0.0, 1.0);
+                t = t.max(dot_t);
+            }
+            let idx = ((y * size + x) * 4) as usize;
+            rgba[idx] = (bg[0] + (acc[0] - bg[0]) * t).round() as u8;
+            rgba[idx + 1] = (bg[1] + (acc[1] - bg[1]) * t).round() as u8;
+            rgba[idx + 2] = (bg[2] + (acc[2] - bg[2]) * t).round() as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+    rgba
+}
+
+pub(crate) fn apply_desktop_app_icon(app: &AppHandle, theme: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        let bytes = theme_icon_png_bytes(theme);
+        unsafe {
+            dump_macos_set_dock_icon(bytes.as_ptr(), bytes.len());
+        }
+    }
+    #[cfg(all(not(any(target_os = "android", target_os = "ios")), not(target_os = "macos")))]
+    {
+        if let Some(win) = app.get_webview_window("main") {
+            let rgba = render_theme_icon_rgba(theme, 64);
+            let _ = win.set_icon(tauri::image::Image::new_owned(rgba, 64, 64));
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (app, theme);
+    }
+}
+
 #[tauri::command]
-async fn set_theme(engine: State<'_, Arc<ClientEngine>>, theme: String) -> Result<String, String> {
-    engine.set_theme(theme).await
+fn set_app_icon_theme(app: AppHandle, theme: String) {
+    apply_desktop_app_icon(&app, &theme);
+}
+
+#[tauri::command]
+async fn set_theme(
+    app: AppHandle,
+    engine: State<'_, Arc<ClientEngine>>,
+    theme: String,
+) -> Result<String, String> {
+    let applied = engine.set_theme(theme).await?;
+    apply_desktop_app_icon(&app, &applied);
+    Ok(applied)
 }
 
 #[tauri::command]
@@ -322,6 +418,9 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("dump_client"));
             let store = ProfileStore::new(&data_dir);
+            if let Some(saved_theme) = store.load().and_then(|p| p.theme) {
+                apply_desktop_app_icon(app.handle(), &saved_theme);
+            }
             let engine = ClientEngine::new(app.handle().clone(), store);
             bg_location::register_global_engine(engine.clone());
             app.manage(engine);
@@ -357,6 +456,7 @@ pub fn run() {
             set_my_color,
             set_my_avatar,
             set_theme,
+            set_app_icon_theme,
             send_call_signal,
             take_pending_incoming_call,
             start_native_screen_share,

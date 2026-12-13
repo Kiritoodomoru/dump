@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.os.Build
@@ -46,6 +47,17 @@ object DumpNotificationHelper {
 
   @Volatile
   private var activeCallNotifId: String? = null
+
+  private fun themedAccentColor(context: Context): Int {
+    val theme = context.getSharedPreferences("dump_theme_prefs", Context.MODE_PRIVATE)
+      .getString("theme", "phosphor")
+    return when (theme) {
+      "amber" -> Color.parseColor("#ffb000")
+      "cyan" -> Color.parseColor("#3de8ff")
+      "mono" -> Color.parseColor("#ffffff")
+      else -> Color.parseColor("#39ff88")
+    }
+  }
 
   /** Removes the old "Dump GPS Active" notification and its channel so it never appears again. */
   fun deleteLegacyGpsNotification(context: Context) {
@@ -179,6 +191,7 @@ object DumpNotificationHelper {
 
       val notif = NotificationCompat.Builder(context, CHAT_CHANNEL_ID)
         .setSmallIcon(R.mipmap.ic_launcher)
+        .setColor(themedAccentColor(context))
         .setContentTitle(title)
         .setContentText(body)
         .setStyle(NotificationCompat.BigTextStyle().bigText(body))
@@ -265,6 +278,7 @@ object DumpNotificationHelper {
 
       val notif = NotificationCompat.Builder(context, CALL_CHANNEL_ID)
         .setSmallIcon(R.mipmap.ic_launcher)
+        .setColor(themedAccentColor(context))
         .setContentTitle(who)
         .setContentText(subtitle)
         .setCategory(NotificationCompat.CATEGORY_CALL)

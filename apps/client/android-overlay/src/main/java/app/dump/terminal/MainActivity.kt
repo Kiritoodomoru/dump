@@ -3,13 +3,16 @@ package app.dump.terminal
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -90,10 +93,9 @@ class MainActivity : TauriActivity() {
     super.onCreate(savedInstanceState)
 
     WindowCompat.setDecorFitsSystemWindows(window, true)
-    @Suppress("DEPRECATION")
-    window.statusBarColor = Color.parseColor("#080d0a")
-    @Suppress("DEPRECATION")
-    window.navigationBarColor = Color.parseColor("#080d0a")
+    val savedTheme = getSharedPreferences("dump_theme_prefs", Context.MODE_PRIVATE)
+      .getString("theme", "phosphor") ?: "phosphor"
+    applyAndroidThemeChrome(savedTheme)
 
     val contentView = findViewById<android.view.View>(android.R.id.content)
     ViewCompat.setOnApplyWindowInsetsListener(contentView) { view, insets ->
@@ -269,6 +271,95 @@ class MainActivity : TauriActivity() {
     webView.addJavascriptInterface(AndroidCallBridge(this), "DumpAndroidCall")
     webView.addJavascriptInterface(AndroidScreenBridge(this), "DumpAndroidScreen")
     webView.addJavascriptInterface(AndroidRemoteBridge(this), "DumpAndroidRemote")
+    webView.addJavascriptInterface(AndroidThemeBridge(this), "DumpAndroidTheme")
+  }
+
+  private fun normalizeThemeName(raw: String?): String = when (raw?.trim()?.lowercase()) {
+    "amber" -> "amber"
+    "cyan" -> "cyan"
+    "mono" -> "mono"
+    else -> "phosphor"
+  }
+
+  private fun applyAndroidThemeChrome(themeRaw: String) {
+    val theme = normalizeThemeName(themeRaw)
+    val bgColor = when (theme) {
+      "amber" -> Color.parseColor("#090603")
+      "cyan" -> Color.parseColor("#04080b")
+      "mono" -> Color.parseColor("#090909")
+      else -> Color.parseColor("#050806")
+    }
+    @Suppress("DEPRECATION")
+    window.statusBarColor = bgColor
+    @Suppress("DEPRECATION")
+    window.navigationBarColor = bgColor
+
+    try {
+      val iconRes = when (theme) {
+        "amber" -> R.mipmap.ic_launcher_amber
+        "cyan" -> R.mipmap.ic_launcher_cyan
+        "mono" -> R.mipmap.ic_launcher_mono
+        else -> R.mipmap.ic_launcher
+      }
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        setTaskDescription(ActivityManager.TaskDescription("dump", iconRes, bgColor))
+      } else {
+        @Suppress("DEPRECATION")
+        val bmp = BitmapFactory.decodeResource(resources, iconRes)
+        @Suppress("DEPRECATION")
+        setTaskDescription(ActivityManager.TaskDescription("dump", bmp, bgColor))
+      }
+    } catch (_: Throwable) {
+    }
+  }
+
+  fun applyAndroidTheme(themeRaw: String) {
+    val theme = normalizeThemeName(themeRaw)
+    getSharedPreferences("dump_theme_prefs", Context.MODE_PRIVATE)
+      .edit()
+      .putString("theme", theme)
+      .apply()
+    applyAndroidThemeChrome(theme)
+
+    val aliases = mapOf(
+      "phosphor" to "$packageName.LauncherPhosphor",
+      "amber" to "$packageName.LauncherAmber",
+      "cyan" to "$packageName.LauncherCyan",
+      "mono" to "$packageName.LauncherMono",
+    )
+    val targetAlias = aliases[theme] ?: return
+    val pm = packageManager
+    try {
+      val targetComp = ComponentName(this, targetAlias)
+      val currentState = pm.getComponentEnabledSetting(targetComp)
+      val isAlreadyActive = currentState == PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
+        (theme == "phosphor" && currentState == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT &&
+          aliases.filterKeys { it != "phosphor" }.values.all {
+            val st = pm.getComponentEnabledSetting(ComponentName(this, it))
+            st == PackageManager.COMPONENT_ENABLED_STATE_DISABLED ||
+              st == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT
+          })
+      if (isAlreadyActive) return
+
+      // Enable the new alias first so the app is never left without a launcher entry
+      pm.setComponentEnabledSetting(
+        targetComp,
+        PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+        PackageManager.DONT_KILL_APP,
+      )
+      for ((key, clsName) in aliases) {
+        if (key == theme) continue
+        val comp = ComponentName(this, clsName)
+        if (pm.getComponentEnabledSetting(comp) != PackageManager.COMPONENT_ENABLED_STATE_DISABLED) {
+          pm.setComponentEnabledSetting(
+            comp,
+            PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+            PackageManager.DONT_KILL_APP,
+          )
+        }
+      }
+    } catch (_: Throwable) {
+    }
   }
 
   fun requestAndroidScreenShare() {
@@ -1083,5 +1174,14 @@ class AndroidRemoteBridge(private val activity: MainActivity) {
   fun injectRemoteInput(json: String): Boolean {
     val svc = DumpAccessibilityService.instance ?: return false
     return svc.handleRemoteInput(json)
+  }
+}
+
+class AndroidThemeBridge(private val activity: MainActivity) {
+  @JavascriptInterface
+  fun setTheme(theme: String) {
+    activity.runOnUiThread {
+      activity.applyAndroidTheme(theme)
+    }
   }
 }

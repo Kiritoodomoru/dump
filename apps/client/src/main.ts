@@ -116,6 +116,19 @@ class DumpApp {
     });
   }
 
+  private syncNativeThemeIcon(theme: string) {
+    try {
+      (
+        window as unknown as {
+          DumpAndroidTheme?: { setTheme(t: string): void };
+        }
+      ).DumpAndroidTheme?.setTheme(theme);
+    } catch {
+      // ignore
+    }
+    void dumpApi.setAppIconTheme(theme).catch(() => {});
+  }
+
   private restoreTheme() {
     try {
       const saved = localStorage.getItem(THEME_STORAGE_KEY);
@@ -123,6 +136,7 @@ class DumpApp {
       if (idx >= 0) {
         this.themeIdx = idx;
         document.documentElement.setAttribute("data-theme", THEMES[idx]);
+        this.syncNativeThemeIcon(THEMES[idx]);
       }
     } catch {
       // Ignore storage errors.
@@ -167,6 +181,7 @@ class DumpApp {
     if (changed) {
       this.mapView?.applyTheme();
     }
+    this.syncNativeThemeIcon(theme);
   }
 
   private setTheme(idx: number) {
@@ -180,6 +195,7 @@ class DumpApp {
       // Ignore storage errors.
     }
     this.mapView?.applyTheme();
+    this.syncNativeThemeIcon(theme);
     if (this.snapshot?.session) {
       void dumpApi.setTheme(theme).catch((err) => {
         this.pushLog("err", `Failed to sync theme to account: ${String(err)}`);

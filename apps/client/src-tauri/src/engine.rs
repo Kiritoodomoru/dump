@@ -2973,10 +2973,11 @@ impl ClientEngine {
                     {
                         let mut g = self.inner.write().await;
                         if let Some(p) = g.profile.as_mut() {
-                            p.theme = Some(t);
+                            p.theme = Some(t.clone());
                             let _ = self.store.save(p);
                         }
                     }
+                    crate::apply_desktop_app_icon(&self.app, &t);
                     self.emit_snapshot().await;
                 }
             }

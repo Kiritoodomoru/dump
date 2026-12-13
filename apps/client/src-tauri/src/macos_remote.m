@@ -671,3 +671,19 @@ int dump_macos_inject_key(
 
     return 0;
 }
+
+void dump_macos_set_dock_icon(const unsigned char *png_bytes, size_t len) {
+    if (!png_bytes || len == 0) return;
+    @autoreleasepool {
+        NSData *data = [NSData dataWithBytes:png_bytes length:len];
+        if (!data) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                NSImage *img = [[NSImage alloc] initWithData:data];
+                if (img) {
+                    [[NSApplication sharedApplication] setApplicationIconImage:img];
+                }
+            }
+        });
+    }
+}
