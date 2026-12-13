@@ -1515,15 +1515,16 @@ impl ClientEngine {
                         }
                     }
                 } else {
-                    let online_devs: Vec<&DeviceInfo> =
-                        peer.devices.iter().filter(|d| d.online).collect();
-                    if online_devs.is_empty() && req.kind == CallSignalKind::Offer {
+                    if peer.devices.is_empty() && req.kind == CallSignalKind::Offer {
                         return Err(format!(
-                            "@{} has no online devices right now.",
+                            "@{} has no linked devices.",
                             peer.callsign
                         ));
                     }
-                    for dev in online_devs {
+                    // Encrypt for all linked peer devices regardless of online flag so calls
+                    // can be placed anytime (instant delivery to online devices, or immediate
+                    // relay flush on reconnect within the ring window).
+                    for dev in &peer.devices {
                         if let Ok(env) = profile.keys.encrypt_for(
                             dev.device_id,
                             &dev.x25519_pubkey,
@@ -1538,7 +1539,7 @@ impl ClientEngine {
 
             if req.sync_own_devices || req.kind == CallSignalKind::AnsweredElsewhere {
                 for my_dev in &guard.own_devices {
-                    if my_dev.device_id != profile.device_id && my_dev.online {
+                    if my_dev.device_id != profile.device_id {
                         if let Ok(env) = profile.keys.encrypt_for(
                             my_dev.device_id,
                             &my_dev.x25519_pubkey,
@@ -1573,6 +1574,72 @@ impl ClientEngine {
             .send(ws_msg)
             .map_err(|_| "Relay connection offline".to_string())?;
         Ok(())
+    }
+
+    /// Rejects an incoming call from an Android background notification action button
+    /// and notifies both the remote caller and local UI (if open).
+    pub async fn reject_call_from_bg(
+        &self,
+        call_id: Uuid,
+        peer_user_id: Uuid,
+        from_device_id: Option<Uuid>,
+    ) {
+        let _ = self
+            .send_call_signal(OutgoingCallSignal {
+                peer_user_id,
+                target_device_id: from_device_id,
+                sync_own_devices: true,
+                call_id,
+                kind: CallSignalKind::Reject,
+                call_kind: None,
+                sdp: None,
+                candidate: None,
+                sdp_mid: None,
+                sdp_mline_index: None,
+                audio_muted: None,
+                video_enabled: None,
+                screen_sharing: None,
+                remote_payload: None,
+                reason: Some("declined".to_string()),
+            })
+            .await;
+
+        let my_info = {
+            let g = self.inner.read().await;
+            g.profile.as_ref().map(|p| {
+                (
+                    p.user_id,
+                    p.device_id,
+                    p.callsign.clone(),
+                    p.device_label.clone(),
+                )
+            })
+        };
+        if let Some((uid, did, callsign, dev_label)) = my_info {
+            let _ = self.app.emit(
+                "dump://call-signal",
+                IncomingCallSignalEvent {
+                    call_id,
+                    from_user_id: uid,
+                    from_device_id: did,
+                    from_callsign: callsign,
+                    from_device_label: dev_label,
+                    from_own_account: true,
+                    kind: CallSignalKind::Reject,
+                    call_kind: None,
+                    sdp: None,
+                    candidate: None,
+                    sdp_mid: None,
+                    sdp_mline_index: None,
+                    audio_muted: None,
+                    video_enabled: None,
+                    screen_sharing: None,
+                    remote_payload: None,
+                    reason: Some("declined".to_string()),
+                    ts_ms: Utc::now().timestamp_millis(),
+                },
+            );
+        }
     }
 
     async fn broadcast_avatar_sync(&self) {
@@ -2410,16 +2477,37 @@ impl ClientEngine {
                         .emit("dump://system", serde_json::json!({ "kind": kind, "text": text }));
                 }
                 if let Some(call_ev) = incoming_call_ev {
+                    crate::bg_location::handle_call_signal_for_bg(&call_ev);
                     if call_ev.kind == CallSignalKind::Offer && !call_ev.from_own_account {
-                        let label = match call_ev.call_kind {
-                            Some(CallKind::Video) => "Incoming video call",
-                            _ => "Incoming voice call",
-                        };
-                        let title = format!(
-                            "@{} ({})",
-                            call_ev.from_callsign, call_ev.from_device_label
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let label = match call_ev.call_kind {
+                                Some(CallKind::Video) => "Incoming video call",
+                                _ => "Incoming voice call",
+                            };
+                            let title = format!(
+                                "@{} ({})",
+                                call_ev.from_callsign, call_ev.from_device_label
+                            );
+                            self.send_chat_notification(&title, label);
+                        }
+                        #[cfg(target_os = "android")]
+                        {
+                            if !crate::bg_location::is_android_ui_active() {
+                                crate::bg_location::notify_android_incoming_call(&call_ev);
+                            }
+                        }
+                    } else if matches!(
+                        call_ev.kind,
+                        CallSignalKind::Hangup
+                            | CallSignalKind::Reject
+                            | CallSignalKind::Busy
+                            | CallSignalKind::AnsweredElsewhere
+                    ) {
+                        #[cfg(target_os = "android")]
+                        crate::bg_location::cancel_android_incoming_call(
+                            &call_ev.call_id.to_string(),
                         );
-                        self.send_chat_notification(&title, label);
                     }
                     let _ = self.app.emit("dump://call-signal", call_ev);
                 }
@@ -2439,7 +2527,12 @@ impl ClientEngine {
                     if should_notify {
                         let title = format!("@{} ({})", chat.sender_callsign, chat.sender_device_label);
                         let body = format_notification_body(&chat.body, chat.image_data_url.is_some());
-                        self.send_chat_notification(&title, &body);
+                        self.send_chat_notification_for_channel(
+                            &title,
+                            &body,
+                            &chat.sender_user_id.to_string(),
+                            false,
+                        );
                     }
                     let _ = self.app.emit("dump://chat", chat);
                     self.emit_snapshot().await;
@@ -2558,7 +2651,12 @@ impl ClientEngine {
                     if should_notify {
                         let title = format!("@{} in #{}", chat.sender_callsign, group_name);
                         let body = format_notification_body(&chat.body, chat.image_data_url.is_some());
-                        self.send_chat_notification(&title, &body);
+                        self.send_chat_notification_for_channel(
+                            &title,
+                            &body,
+                            &group_id.to_string(),
+                            true,
+                        );
                     }
                     let _ = self.app.emit("dump://group-chat", chat);
                     self.emit_snapshot().await;
@@ -2914,6 +3012,29 @@ impl ClientEngine {
         }
     }
 
+    fn send_chat_notification_for_channel(
+        &self,
+        title: &str,
+        body: &str,
+        channel_id: &str,
+        is_group: bool,
+    ) {
+        if body.is_empty() {
+            return;
+        }
+        #[cfg(target_os = "android")]
+        {
+            if crate::bg_location::is_android_ui_active() {
+                return;
+            }
+            if crate::bg_location::notify_android_chat(title, body, channel_id, is_group) {
+                return;
+            }
+        }
+        let _ = (channel_id, is_group);
+        self.send_chat_notification(title, body);
+    }
+
     fn send_chat_notification(&self, title: &str, body: &str) {
         if body.is_empty() {
             return;
@@ -2931,7 +3052,7 @@ impl ClientEngine {
     }
 }
 
-fn format_notification_body(body: &str, has_image: bool) -> String {
+pub(crate) fn format_notification_body(body: &str, has_image: bool) -> String {
     let trimmed = body.trim();
     let text = if trimmed.is_empty() && has_image {
         "[Image]".to_string()

@@ -6,7 +6,7 @@ import android.content.Intent
 import app.dump.terminal.location.BackgroundLocationBridge
 
 /**
- * Re-arms the periodic background APK update worker and persistent background GPS sharing
+ * Re-arms the periodic background APK update worker and persistent background relay/GPS service
  * after device boot or app upgrade, even without opening Dump.
  */
 class UpdateBootReceiver : BroadcastReceiver() {
@@ -14,10 +14,8 @@ class UpdateBootReceiver : BroadcastReceiver() {
         val action = intent?.action ?: return
         if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) {
             UpdateRepository.schedulePeriodicBackgroundChecks(context)
-            if (BackgroundLocationBridge.isEnabled(context) &&
-                BackgroundLocationBridge.hasForegroundLocationPermission(context)
-            ) {
-                BackgroundLocationBridge.startServiceAndWorker(context)
+            if (BackgroundLocationBridge.shouldRunBackground(context)) {
+                BackgroundLocationBridge.startBackgroundService(context)
             }
         }
     }

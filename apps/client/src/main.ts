@@ -306,6 +306,7 @@ class DumpApp {
     }
 
     this.restoreAndroidBackgroundGps();
+    this.setupAndroidNotificationBridges();
 
     window.setTimeout(() => void this.checkUpdates(true), 3000);
     window.setInterval(() => void this.checkUpdates(true), 30 * 60 * 1000);
@@ -345,6 +346,16 @@ class DumpApp {
           ? "Zero-search mode active. Use /invite, /pair, /link, /redeem <code>, /map, or /simloc."
           : "Zero-search mode active. Use /invite, /pair, /link, /redeem <code>, or /map."
       );
+      // Automatically keep Android connected in background for live GPS, chats, and incoming calls
+      const androidLoc = this.getAndroidLocationBridge();
+      if (androidLoc) {
+        this.bindAndroidLocationCallbacks(false);
+        const autoGps = snap.precision !== "ghost";
+        androidLoc.ensureBackgroundService?.(autoGps);
+        if (autoGps) {
+          this.androidGpsActive = true;
+        }
+      }
     }
     // Restore saved simulated location automatically on app reopen (Mac/Windows)
     if (!this.simRestoredOnBoot && snap.session) {
@@ -968,15 +979,11 @@ class DumpApp {
               <span style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
                 ${
                   selectedPeer
-                    ? `<button type="button" id="btn-call-voice" class="chan-call-btn ${
-                         selectedPeer.devices.some((d) => d.online) ? "" : "offline"
-                       }" title="Start E2EE voice call with @${escapeHtml(selectedPeer.callsign)}">
+                    ? `<button type="button" id="btn-call-voice" class="chan-call-btn" title="Start E2EE voice call with @${escapeHtml(selectedPeer.callsign)}">
                          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
                          <span>CALL</span>
                        </button>
-                       <button type="button" id="btn-call-video" class="chan-call-btn ${
-                         selectedPeer.devices.some((d) => d.online) ? "" : "offline"
-                       }" title="Start E2EE video call with @${escapeHtml(selectedPeer.callsign)}">
+                       <button type="button" id="btn-call-video" class="chan-call-btn" title="Start E2EE video call with @${escapeHtml(selectedPeer.callsign)}">
                          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
                          <span>VID</span>
                        </button>
@@ -1183,6 +1190,9 @@ class DumpApp {
   private getAndroidLocationBridge(): {
     startLocationUpdates(): void;
     stopLocationUpdates(): void;
+    ensureBackgroundService?(autoStartGps: boolean): void;
+    stopBackgroundService?(): void;
+    consumePendingOpenChannel?(): string | null;
     isRunning?(): boolean;
   } | undefined {
     return (
@@ -1190,10 +1200,60 @@ class DumpApp {
         DumpAndroidLocation?: {
           startLocationUpdates(): void;
           stopLocationUpdates(): void;
+          ensureBackgroundService?(autoStartGps: boolean): void;
+          stopBackgroundService?(): void;
+          consumePendingOpenChannel?(): string | null;
           isRunning?(): boolean;
         };
       }
     ).DumpAndroidLocation;
+  }
+
+  private setupAndroidNotificationBridges() {
+    window.__dumpAndroidCallAction = (action: string, callId: string) => {
+      void this.callManager.handleAndroidNotificationAction(action, callId);
+    };
+    window.__dumpAndroidAppResumed = () => {
+      void this.callManager.hydratePendingIncomingCall(null);
+    };
+    window.__dumpAndroidOpenChannel = (kind: string, id: string) => {
+      if (kind === "peer" || kind === "group") {
+        this.selectedChannel = { kind, id };
+        this.mobileTab = "chat";
+        this.showMap = false;
+        this.render();
+      }
+    };
+
+    // Consume any pending action that launched MainActivity from a background notification
+    let autoAnswerCallId: string | null = null;
+    try {
+      const rawCall = window.DumpAndroidCall?.consumePendingCallAction?.();
+      if (rawCall) {
+        const parsed = JSON.parse(rawCall) as { action?: string; callId?: string };
+        if (parsed.action === "answer") {
+          autoAnswerCallId = parsed.callId ?? "";
+        }
+      }
+    } catch {
+      // ignore
+    }
+    void this.callManager.hydratePendingIncomingCall(autoAnswerCallId);
+
+    try {
+      const rawChan = this.getAndroidLocationBridge()?.consumePendingOpenChannel?.();
+      if (rawChan) {
+        const parsed = JSON.parse(rawChan) as { kind?: string; id?: string };
+        if ((parsed.kind === "peer" || parsed.kind === "group") && parsed.id) {
+          this.selectedChannel = { kind: parsed.kind, id: parsed.id };
+          this.mobileTab = "chat";
+          this.showMap = false;
+          this.render();
+        }
+      }
+    } catch {
+      // ignore
+    }
   }
 
   private bindAndroidLocationCallbacks(announceFirstFix: boolean) {
@@ -1214,15 +1274,8 @@ class DumpApp {
       if (!this.androidGpsActive) return;
       if (typeof fix.lat !== "number" || typeof fix.lon !== "number") return;
       // BackgroundLocationService / MainActivity already publishes directly via Rust JNI
-      // so we only surface the first-fix confirmation toast/log here without double-publishing.
       if (!announced) {
         announced = true;
-        const acc = Math.round(fix.accuracy ?? 20);
-        this.pushLog(
-          "ok",
-          `Android background GPS active (${fix.lat.toFixed(5)}, ${fix.lon.toFixed(5)}, ±${acc}m, ${fix.provider}).`
-        );
-        this.mapView?.notify(`BACKGROUND GPS ACTIVE (±${acc}m)`);
         this.render();
       }
     };
@@ -3079,13 +3132,11 @@ class DumpApp {
       return;
     }
 
-    // On Android, use persistent background LocationManager foreground service
+    // On Android, use persistent background LocationManager service silently
     const androidLoc = this.getAndroidLocationBridge();
     if (androidLoc) {
-      this.bindAndroidLocationCallbacks(true);
+      this.bindAndroidLocationCallbacks(false);
       this.androidGpsActive = true;
-      this.pushLog("info", "Starting persistent Android background GPS...");
-      this.mapView?.notify("STARTING BACKGROUND GPS...");
       androidLoc.startLocationUpdates();
       this.render();
       return;
@@ -3242,6 +3293,7 @@ class DumpApp {
       this.getAndroidLocationBridge()?.stopLocationUpdates();
       this.androidGpsActive = false;
     }
+    this.getAndroidLocationBridge()?.stopBackgroundService?.();
     if (this.simTimerId !== null) {
       window.clearInterval(this.simTimerId);
       this.simTimerId = null;

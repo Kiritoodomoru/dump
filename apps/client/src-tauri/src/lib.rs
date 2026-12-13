@@ -269,6 +269,11 @@ async fn send_call_signal(
 }
 
 #[tauri::command]
+fn take_pending_incoming_call() -> Vec<engine::IncomingCallSignalEvent> {
+    bg_location::take_pending_incoming_call()
+}
+
+#[tauri::command]
 async fn start_native_screen_share(app: AppHandle) -> Result<(), String> {
     remote::start_native_screen_share(app).await
 }
@@ -311,6 +316,7 @@ pub fn run() {
 
     builder
         .setup(|app| {
+            bg_location::stop_standalone_relay_sync();
             let data_dir = app
                 .path()
                 .app_data_dir()
@@ -352,6 +358,7 @@ pub fn run() {
             set_my_avatar,
             set_theme,
             send_call_signal,
+            take_pending_incoming_call,
             start_native_screen_share,
             stop_native_screen_share,
             check_remote_control_permission,

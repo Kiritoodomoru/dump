@@ -13,6 +13,8 @@ declare global {
       startCallMode: (speakerOn: boolean) => void;
       setSpeakerphone: (enabled: boolean) => void;
       endCallMode: () => void;
+      cancelIncomingCallNotification?: () => void;
+      consumePendingCallAction?: () => string | null;
     };
     DumpAndroidScreen?: {
       startScreenShare: () => void;
@@ -31,6 +33,9 @@ declare global {
     __dumpAndroidScreenFrame?: (b64: string, width: number, height: number) => void;
     __dumpAndroidScreenStopped?: () => void;
     __dumpAndroidRemoteEmergencyStop?: () => void;
+    __dumpAndroidCallAction?: (action: string, callId: string) => void;
+    __dumpAndroidAppResumed?: () => void;
+    __dumpAndroidOpenChannel?: (kind: string, id: string) => void;
   }
 }
 
@@ -286,8 +291,8 @@ export class CallManager {
       this.callbacks.onLog("warn", "Contact not found in your linked peers.");
       return;
     }
-    if (!peerSummary.devices.some((d) => d.online)) {
-      this.callbacks.onLog("warn", `@${peerSummary.callsign} has no online devices right now.`);
+    if (peerSummary.devices.length === 0) {
+      this.callbacks.onLog("warn", `@${peerSummary.callsign} has no linked devices.`);
       return;
     }
 
@@ -674,8 +679,39 @@ export class CallManager {
     }
   }
 
+  /**
+   * Drains any buffered incoming call offer + ICE candidates received while Android was in the
+   * background / closed, and optionally auto-answers if the user tapped ANSWER on the notification.
+   */
+  public async hydratePendingIncomingCall(autoAnswerCallId?: string | null): Promise<void> {
+    try {
+      const signals = await dumpApi.takePendingIncomingCall();
+      for (const sig of signals) {
+        await this.handleSignal(sig);
+      }
+    } catch {
+      // ignore
+    }
+    if (autoAnswerCallId !== undefined && autoAnswerCallId !== null) {
+      if (
+        this.phase === "incoming" &&
+        this.callId &&
+        (autoAnswerCallId === "" || this.callId === autoAnswerCallId)
+      ) {
+        await this.acceptIncoming(false);
+      }
+    }
+  }
+
+  /** Handles an Android notification tap (ANSWER or OPEN) for an incoming call. */
+  public async handleAndroidNotificationAction(action: string, callId: string): Promise<void> {
+    window.DumpAndroidCall?.cancelIncomingCallNotification?.();
+    await this.hydratePendingIncomingCall(action === "answer" ? callId : null);
+  }
+
   /** Accepts the current incoming call (optionally as audio-only even if offered video). */
   public async acceptIncoming(audioOnly = false): Promise<void> {
+    window.DumpAndroidCall?.cancelIncomingCallNotification?.();
     if (this.phase !== "incoming" || !this.callId || !this.peer || !this.pendingOfferSdp) {
       return;
     }
@@ -761,6 +797,7 @@ export class CallManager {
 
   /** Declines an incoming call and stops ringing on own other devices. */
   public async declineIncoming(): Promise<void> {
+    window.DumpAndroidCall?.cancelIncomingCallNotification?.();
     if (!this.callId || !this.peer) {
       this.cleanupResources();
       this.phase = "idle";
@@ -788,6 +825,7 @@ export class CallManager {
 
   /** Hangs up or cancels the active/outgoing call. */
   public async hangup(reason = "hangup", displayLabel?: string): Promise<void> {
+    window.DumpAndroidCall?.cancelIncomingCallNotification?.();
     if (this.phase === "idle" || this.phase === "ended") return;
     if (this.phase === "incoming") {
       await this.declineIncoming();

@@ -18,9 +18,10 @@ import androidx.work.WorkManager
 import java.util.concurrent.TimeUnit
 
 object BackgroundLocationBridge {
-  private const val TAG = "DumpBgLocation"
+  private const val TAG = "DumpBgBridge"
   private const val PREFS = "dump_bg_location"
   private const val KEY_ENABLED = "bg_gps_enabled"
+  private const val KEY_RELAY_ENABLED = "bg_relay_enabled"
   private const val KEY_LAST_SYNC_MS = "last_sync_ms"
   private const val KEY_LAST_FIX_MS = "last_fix_ms"
   private const val PERIODIC_WORK_NAME = "dump_bg_location_periodic"
@@ -29,14 +30,45 @@ object BackgroundLocationBridge {
   @Volatile
   private var libLoaded = false
 
-  init {
-    try {
+  private fun ensureLibLoaded(): Boolean {
+    if (libLoaded) return true
+    return try {
       System.loadLibrary("dump_client_lib")
       libLoaded = true
+      true
     } catch (t: Throwable) {
-      Log.w(TAG, "Could not load dump_client_lib for background location: ${t.message}")
+      Log.w(TAG, "Could not load dump_client_lib: ${t.message}")
+      false
     }
   }
+
+  init {
+    ensureLibLoaded()
+  }
+
+  @JvmStatic
+  external fun nativeInitContext(context: Context)
+
+  @JvmStatic
+  external fun nativeSetUiActive(active: Boolean)
+
+  @JvmStatic
+  external fun nativeStartRelay(context: Context, dataDir: String)
+
+  @JvmStatic
+  external fun nativeStopRelay()
+
+  @JvmStatic
+  external fun nativeNotifyNetworkAvailable()
+
+  @JvmStatic
+  external fun nativeRejectCall(
+    context: Context,
+    dataDir: String,
+    callId: String,
+    peerUserId: String,
+    fromDeviceId: String,
+  )
 
   @JvmStatic
   external fun nativePublishLocation(
@@ -50,23 +82,127 @@ object BackgroundLocationBridge {
     speedMps: Float,
   ): String
 
-  fun publish(context: Context, location: Location): String {
-    if (!libLoaded) {
-      try {
-        System.loadLibrary("dump_client_lib")
-        libLoaded = true
-      } catch (t: Throwable) {
-        return "err:lib_load:${t.message}"
-      }
-    }
-    if (!location.latitude.isFinite() || !location.longitude.isFinite()) {
-      return "err:non_finite_coords"
-    }
-    val dataDir = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+  // --- Callbacks invoked from Rust background relay / ClientEngine via JNI ---
+
+  @JvmStatic
+  fun onNativeChatNotification(
+    context: Context,
+    title: String,
+    body: String,
+    channelId: String,
+    isGroup: Boolean,
+  ) {
+    DumpNotificationHelper.showChatNotification(context, title, body, channelId, isGroup)
+  }
+
+  @JvmStatic
+  fun onNativeIncomingCall(
+    context: Context,
+    callId: String,
+    fromUserId: String,
+    fromDeviceId: String,
+    fromCallsign: String,
+    fromDeviceLabel: String,
+    isVideo: Boolean,
+  ) {
+    DumpNotificationHelper.showIncomingCallNotification(
+      context,
+      callId,
+      fromUserId,
+      fromDeviceId,
+      fromCallsign,
+      fromDeviceLabel,
+      isVideo,
+    )
+  }
+
+  @JvmStatic
+  fun onNativeCancelIncomingCall(context: Context, callId: String) {
+    DumpNotificationHelper.cancelIncomingCallNotification(
+      context,
+      callId.ifBlank { null },
+    )
+  }
+
+  // --- Kotlin helpers ---
+
+  private fun resolveDataDir(context: Context): String =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
       context.dataDir.absolutePath
     } else {
       context.applicationInfo.dataDir
     }
+
+  fun initContext(context: Context) {
+    if (!ensureLibLoaded()) return
+    try {
+      nativeInitContext(context.applicationContext)
+    } catch (t: Throwable) {
+      Log.w(TAG, "nativeInitContext failed: ${t.message}")
+    }
+  }
+
+  fun setUiActive(context: Context, active: Boolean) {
+    BackgroundLocationService.isUiActive = active
+    if (!ensureLibLoaded()) return
+    try {
+      nativeInitContext(context.applicationContext)
+      nativeSetUiActive(active)
+    } catch (t: Throwable) {
+      Log.w(TAG, "nativeSetUiActive failed: ${t.message}")
+    }
+  }
+
+  fun startRelay(context: Context) {
+    if (!ensureLibLoaded()) return
+    val appCtx = context.applicationContext
+    try {
+      nativeStartRelay(appCtx, resolveDataDir(appCtx))
+    } catch (t: Throwable) {
+      Log.w(TAG, "nativeStartRelay failed: ${t.message}")
+    }
+  }
+
+  fun stopRelay() {
+    if (!ensureLibLoaded()) return
+    try {
+      nativeStopRelay()
+    } catch (t: Throwable) {
+      Log.w(TAG, "nativeStopRelay failed: ${t.message}")
+    }
+  }
+
+  fun notifyNetworkAvailable() {
+    if (!ensureLibLoaded()) return
+    try {
+      nativeNotifyNetworkAvailable()
+    } catch (_: Throwable) {
+    }
+  }
+
+  fun rejectCall(
+    context: Context,
+    callId: String,
+    peerUserId: String,
+    fromDeviceId: String,
+  ) {
+    if (!ensureLibLoaded()) return
+    val appCtx = context.applicationContext
+    try {
+      nativeRejectCall(appCtx, resolveDataDir(appCtx), callId, peerUserId, fromDeviceId)
+    } catch (t: Throwable) {
+      Log.w(TAG, "nativeRejectCall failed: ${t.message}")
+    }
+  }
+
+  fun publish(context: Context, location: Location): String {
+    if (!ensureLibLoaded()) {
+      return "err:lib_load"
+    }
+    if (!location.latitude.isFinite() || !location.longitude.isFinite()) {
+      return "err:non_finite_coords"
+    }
+    val dataDir = resolveDataDir(context)
     val rawAcc = if (location.hasAccuracy()) location.accuracy else 25f
     val acc = if (rawAcc.isFinite() && rawAcc >= 0f) rawAcc else 25f
     val rawHeading = if (location.hasBearing()) location.bearing else Float.NaN
@@ -100,6 +236,19 @@ object BackgroundLocationBridge {
       .apply()
   }
 
+  fun isRelayEnabled(context: Context): Boolean =
+    context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_RELAY_ENABLED, false)
+
+  fun setRelayEnabled(context: Context, enabled: Boolean) {
+    context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+      .edit()
+      .putBoolean(KEY_RELAY_ENABLED, enabled)
+      .apply()
+  }
+
+  fun shouldRunBackground(context: Context): Boolean =
+    isRelayEnabled(context) || isEnabled(context)
+
   fun getLastSyncMs(context: Context): Long =
     context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(KEY_LAST_SYNC_MS, 0L)
 
@@ -131,9 +280,13 @@ object BackgroundLocationBridge {
     return ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
   }
 
-  fun startServiceAndWorker(context: Context) {
+  /** Starts the always-on background service for relay/chat/calls (and GPS if enabled/permitted). */
+  fun startBackgroundService(context: Context, enableGps: Boolean? = null) {
     val appCtx = context.applicationContext
-    setEnabled(appCtx, true)
+    setRelayEnabled(appCtx, true)
+    if (enableGps != null) {
+      setEnabled(appCtx, enableGps)
+    }
     schedulePeriodicWorker(appCtx)
     val intent = Intent(appCtx, BackgroundLocationService::class.java).apply {
       action = BackgroundLocationService.ACTION_START
@@ -141,14 +294,40 @@ object BackgroundLocationBridge {
     try {
       ContextCompat.startForegroundService(appCtx, intent)
     } catch (t: Throwable) {
-      Log.w(TAG, "Unable to start foreground location service directly: ${t.message}")
+      Log.w(TAG, "Unable to start background service directly: ${t.message}")
       enqueueImmediateWorker(appCtx)
     }
   }
 
-  fun stopServiceAndWorker(context: Context) {
+  /** Backward-compatible entry point to start both background relay & GPS tracking. */
+  fun startServiceAndWorker(context: Context) {
+    startBackgroundService(context, enableGps = true)
+  }
+
+  /** Stops GPS tracking while keeping background relay/chat/calls alive if logged in. */
+  fun stopGpsOnly(context: Context) {
     val appCtx = context.applicationContext
     setEnabled(appCtx, false)
+    if (isRelayEnabled(appCtx)) {
+      val intent = Intent(appCtx, BackgroundLocationService::class.java).apply {
+        action = BackgroundLocationService.ACTION_STOP_GPS
+      }
+      try {
+        appCtx.startService(intent)
+      } catch (_: Throwable) {
+      }
+    } else {
+      stopAllBackground(appCtx)
+    }
+  }
+
+  /** Stops everything (used on explicit logout / device revocation). */
+  fun stopAllBackground(context: Context) {
+    val appCtx = context.applicationContext
+    setEnabled(appCtx, false)
+    setRelayEnabled(appCtx, false)
+    stopRelay()
+    DumpNotificationHelper.cancelIncomingCallNotification(appCtx)
     WorkManager.getInstance(appCtx).cancelUniqueWork(PERIODIC_WORK_NAME)
     WorkManager.getInstance(appCtx).cancelUniqueWork(KICK_WORK_NAME)
     val intent = Intent(appCtx, BackgroundLocationService::class.java).apply {
@@ -158,6 +337,10 @@ object BackgroundLocationBridge {
       appCtx.stopService(intent)
     } catch (_: Throwable) {
     }
+  }
+
+  fun stopServiceAndWorker(context: Context) {
+    stopGpsOnly(context)
   }
 
   fun schedulePeriodicWorker(context: Context) {

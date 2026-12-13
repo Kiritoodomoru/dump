@@ -2,9 +2,6 @@ package app.dump.terminal.location
 
 import android.annotation.SuppressLint
 import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -12,13 +9,12 @@ import android.content.pm.ServiceInfo
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.IBinder
 import android.os.Looper
 import android.util.Log
-import androidx.core.app.NotificationCompat
-import app.dump.terminal.MainActivity
-import app.dump.terminal.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,24 +23,28 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /**
- * Persistent foreground location service that keeps Dump GPS active in the background
- * even when the app is minimized, the screen is locked, or the app is swiped away.
+ * Unified persistent Android background service that keeps Dump connected 24/7 for:
+ * - Instant incoming voice/video calls & call notifications (anytime, even when closed)
+ * - Instant direct & group chat notifications
+ * - Continuous live GPS publishing
+ *
+ * Uses a minimal, silent, status-bar-hidden foreground service anchor (with the legacy
+ * "Dump GPS Active" live notification channel deleted and never published).
  */
 class BackgroundLocationService : Service() {
   companion object {
-    private const val TAG = "DumpBgLocService"
+    private const val TAG = "DumpBgService"
     const val ACTION_START = "app.dump.terminal.location.START"
     const val ACTION_STOP = "app.dump.terminal.location.STOP"
-    private const val CHANNEL_ID = "dump_bg_gps_channel"
-    private const val NOTIF_ID = 42071
+    const val ACTION_STOP_GPS = "app.dump.terminal.location.STOP_GPS"
 
     @Volatile
     var isRunning: Boolean = false
+
+    @Volatile
+    var isGpsTracking: Boolean = false
 
     @Volatile
     var isUiActive: Boolean = false
@@ -63,6 +63,7 @@ class BackgroundLocationService : Service() {
   private var heartbeatJob: Job? = null
   private var locationManager: LocationManager? = null
   private var locationListener: LocationListener? = null
+  private var networkCallback: ConnectivityManager.NetworkCallback? = null
   private var lastPublishedMs: Long = 0L
   private var lastPublishedLoc: Location? = null
 
@@ -70,44 +71,81 @@ class BackgroundLocationService : Service() {
 
   override fun onCreate() {
     super.onCreate()
-    ensureChannel()
+    DumpNotificationHelper.ensureAllChannels(this)
+    BackgroundLocationBridge.initContext(applicationContext)
+    registerNetworkCallback()
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    if (intent?.action == ACTION_STOP) {
-      BackgroundLocationBridge.stopServiceAndWorker(this)
-      onStoppedCallback?.invoke()
-      stopForegroundCompat()
+    when (intent?.action) {
+      ACTION_STOP -> {
+        stopLocationTracking()
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        BackgroundLocationBridge.stopRelay()
+        onStoppedCallback?.invoke()
+        stopForegroundCompat()
+        stopSelf()
+        return START_NOT_STICKY
+      }
+      ACTION_STOP_GPS -> {
+        stopLocationTracking()
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        onStoppedCallback?.invoke()
+        if (!BackgroundLocationBridge.isRelayEnabled(this)) {
+          stopForegroundCompat()
+          stopSelf()
+          return START_NOT_STICKY
+        }
+        // Keep background relay alive even though GPS tracking was paused
+        return START_STICKY
+      }
+    }
+
+    if (!BackgroundLocationBridge.shouldRunBackground(this)) {
       stopSelf()
       return START_NOT_STICKY
     }
 
-    if (!BackgroundLocationBridge.hasForegroundLocationPermission(this)) {
-      onErrorCallback?.invoke("Location permission is required for background GPS.")
-      stopSelf()
-      return START_NOT_STICKY
-    }
-
+    val notification = DumpNotificationHelper.buildSilentBackgroundNotification(this)
     try {
-      startForegroundCompat(buildNotification())
+      startForegroundCompat(notification)
     } catch (t: Throwable) {
-      Log.w(TAG, "Unable to enter foreground location mode (continuing with WorkManager fallback): ${t.message}")
+      Log.w(TAG, "Unable to enter foreground mode (continuing with WorkManager fallback): ${t.message}")
       isRunning = false
       BackgroundLocationBridge.schedulePeriodicWorker(applicationContext)
       BackgroundLocationBridge.enqueueImmediateWorker(applicationContext)
       stopSelf()
       return START_NOT_STICKY
     }
+
     isRunning = true
-    startLocationTracking()
-    startHeartbeat()
+
+    // Keep persistent standalone Rust WebSocket connected when MainActivity/ClientEngine is not running
+    BackgroundLocationBridge.startRelay(applicationContext)
+
+    // Start live GPS tracking whenever enabled and location permission is granted
+    if (BackgroundLocationBridge.isEnabled(this) &&
+      BackgroundLocationBridge.hasForegroundLocationPermission(this)
+    ) {
+      startLocationTracking()
+      startHeartbeat()
+    } else {
+      stopLocationTracking()
+      heartbeatJob?.cancel()
+      heartbeatJob = null
+    }
+
     return START_STICKY
   }
 
   override fun onTaskRemoved(rootIntent: Intent?) {
     super.onTaskRemoved(rootIntent)
-    // User swiped Dump away from Recents: keep GPS alive if enabled and arm WorkManager backup.
-    if (BackgroundLocationBridge.isEnabled(applicationContext)) {
+    // User swiped Dump away from Recents: keep background relay & GPS alive!
+    if (BackgroundLocationBridge.shouldRunBackground(applicationContext)) {
+      BackgroundLocationBridge.setUiActive(applicationContext, false)
+      BackgroundLocationBridge.startRelay(applicationContext)
       BackgroundLocationBridge.schedulePeriodicWorker(applicationContext)
       BackgroundLocationBridge.enqueueImmediateWorker(applicationContext)
     }
@@ -115,22 +153,49 @@ class BackgroundLocationService : Service() {
 
   override fun onDestroy() {
     isRunning = false
+    isGpsTracking = false
     heartbeatJob?.cancel()
     heartbeatJob = null
     stopLocationTracking()
+    unregisterNetworkCallback()
     scope.cancel()
     super.onDestroy()
   }
 
   private fun startForegroundCompat(notification: Notification) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      startForeground(
-        NOTIF_ID,
-        notification,
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION,
-      )
+    val hasLocPerm = BackgroundLocationBridge.hasForegroundLocationPermission(this)
+    val wantLoc = BackgroundLocationBridge.isEnabled(this) && hasLocPerm
+    val canStartLocFromBg = isUiActive || BackgroundLocationBridge.hasBackgroundLocationPermission(this)
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      val type = if (wantLoc && canStartLocFromBg) {
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING or
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+      } else {
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+      }
+      try {
+        startForeground(DumpNotificationHelper.BG_SILENT_NOTIF_ID, notification, type)
+      } catch (se: SecurityException) {
+        // Fallback to remoteMessaging-only if Android denies background location FGS start
+        startForeground(
+          DumpNotificationHelper.BG_SILENT_NOTIF_ID,
+          notification,
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING,
+        )
+      }
+    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      if (wantLoc && canStartLocFromBg) {
+        startForeground(
+          DumpNotificationHelper.BG_SILENT_NOTIF_ID,
+          notification,
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION,
+        )
+      } else {
+        startForeground(DumpNotificationHelper.BG_SILENT_NOTIF_ID, notification)
+      }
     } else {
-      startForeground(NOTIF_ID, notification)
+      startForeground(DumpNotificationHelper.BG_SILENT_NOTIF_ID, notification)
     }
   }
 
@@ -140,6 +205,31 @@ class BackgroundLocationService : Service() {
     } else {
       @Suppress("DEPRECATION")
       stopForeground(true)
+    }
+  }
+
+  private fun registerNetworkCallback() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+    val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+    val cb = object : ConnectivityManager.NetworkCallback() {
+      override fun onAvailable(network: Network) {
+        BackgroundLocationBridge.notifyNetworkAvailable()
+      }
+    }
+    try {
+      cm.registerDefaultNetworkCallback(cb)
+      networkCallback = cb
+    } catch (_: Throwable) {
+    }
+  }
+
+  private fun unregisterNetworkCallback() {
+    val cb = networkCallback ?: return
+    networkCallback = null
+    try {
+      val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+      cm.unregisterNetworkCallback(cb)
+    } catch (_: Throwable) {
     }
   }
 
@@ -167,7 +257,6 @@ class BackgroundLocationService : Service() {
         }
         if (!anyEnabled) {
           onErrorCallback?.invoke("Location (GPS) was turned off in Android settings.")
-          updateNotification()
         }
       }
     }
@@ -199,6 +288,7 @@ class BackgroundLocationService : Service() {
       return
     }
 
+    isGpsTracking = true
     // Immediately emit the freshest cached fix so friends get an instant lock
     bestLastKnown(lm)?.let { handleLocationFix(it, forceBgPublish = true) }
   }
@@ -225,6 +315,7 @@ class BackgroundLocationService : Service() {
   }
 
   private fun stopLocationTracking() {
+    isGpsTracking = false
     val lm = locationManager
     val listener = locationListener
     if (lm != null && listener != null) {
@@ -249,10 +340,9 @@ class BackgroundLocationService : Service() {
     lastPublishedMs = now
     lastPublishedLoc = location
 
-    // Always publish directly via Rust JNI (works whether WebView is ready, backgrounded, or closed)
+    // Publish directly via Rust JNI over the open relay WebSocket (no notification update!)
     scope.launch {
       BackgroundLocationBridge.publish(applicationContext, location)
-      updateNotification()
     }
 
     val uiCb = onLocationCallback
@@ -266,6 +356,9 @@ class BackgroundLocationService : Service() {
     heartbeatJob = scope.launch {
       while (isActive) {
         delay(30_000L)
+        if (!BackgroundLocationBridge.isEnabled(applicationContext)) {
+          continue
+        }
         val now = System.currentTimeMillis()
         val lastSync = BackgroundLocationBridge.getLastSyncMs(applicationContext)
         val staleThreshold = if (isUiActive) 45_000L else 120_000L
@@ -276,81 +369,7 @@ class BackgroundLocationService : Service() {
             }
           }
         }
-        updateNotification()
       }
-    }
-  }
-
-  private fun ensureChannel() {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-      val channel = NotificationChannel(
-        CHANNEL_ID,
-        "Background GPS Sharing",
-        NotificationManager.IMPORTANCE_LOW,
-      ).apply {
-        description = "Keeps your live GPS position updated for friends even when Dump is closed."
-        setShowBadge(false)
-      }
-      nm.createNotificationChannel(channel)
-    }
-  }
-
-  private fun buildNotification(): Notification {
-    val openIntent = Intent(this, MainActivity::class.java).apply {
-      flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-    }
-    val openPi = PendingIntent.getActivity(
-      this,
-      1,
-      openIntent,
-      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-    )
-
-    val stopIntent = Intent(this, BackgroundLocationService::class.java).apply {
-      action = ACTION_STOP
-    }
-    val stopPi = PendingIntent.getService(
-      this,
-      2,
-      stopIntent,
-      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-    )
-
-    val lastSync = BackgroundLocationBridge.getLastSyncMs(applicationContext)
-    val contentText = if (lastSync > 0L) {
-      val ageSec = ((System.currentTimeMillis() - lastSync) / 1000L).coerceAtLeast(0L)
-      val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(lastSync))
-      if (ageSec < 120L) {
-        "Live background GPS active · Synced at $timeStr"
-      } else {
-        val mins = ageSec / 60L
-        val ageLabel = if (mins < 60L) "${mins}m" else "${mins / 60L}h ${mins % 60L}m"
-        "GPS not updated for $ageLabel (last sync $timeStr)"
-      }
-    } else {
-      "Acquiring live GPS fix in background..."
-    }
-
-    return NotificationCompat.Builder(this, CHANNEL_ID)
-      .setSmallIcon(R.mipmap.ic_launcher)
-      .setContentTitle("Dump GPS Active")
-      .setContentText(contentText)
-      .setOngoing(true)
-      .setSilent(true)
-      .setPriority(NotificationCompat.PRIORITY_LOW)
-      .setCategory(NotificationCompat.CATEGORY_SERVICE)
-      .setContentIntent(openPi)
-      .addAction(0, "STOP GPS", stopPi)
-      .build()
-  }
-
-  private fun updateNotification() {
-    if (!isRunning) return
-    try {
-      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-      nm.notify(NOTIF_ID, buildNotification())
-    } catch (_: Throwable) {
     }
   }
 }

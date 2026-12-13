@@ -16,8 +16,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 
 /**
- * Periodic WorkManager backup that ensures Dump GPS keeps syncing even if Android OEM
- * battery savers stop the foreground service after the app is closed.
+ * Periodic WorkManager watchdog that revives Dump's persistent background relay & GPS service
+ * if an OEM battery saver ever terminates the service while closed.
  */
 class LocationSyncWorker(
   appContext: Context,
@@ -25,22 +25,19 @@ class LocationSyncWorker(
 ) : CoroutineWorker(appContext, params) {
 
   companion object {
-    private const val TAG = "DumpLocWorker"
+    private const val TAG = "DumpBgWorker"
   }
 
   @SuppressLint("MissingPermission")
   override suspend fun doWork(): Result {
-    if (!BackgroundLocationBridge.isEnabled(applicationContext)) {
-      return Result.success()
-    }
-    if (!BackgroundLocationBridge.hasForegroundLocationPermission(applicationContext)) {
+    if (!BackgroundLocationBridge.shouldRunBackground(applicationContext)) {
       return Result.success()
     }
 
-    // Revive the foreground service if it was killed and we have background location permission
-    if (!BackgroundLocationService.isRunning &&
-      BackgroundLocationBridge.hasBackgroundLocationPermission(applicationContext)
-    ) {
+    BackgroundLocationBridge.initContext(applicationContext)
+
+    // Revive the persistent foreground service if it was killed
+    if (!BackgroundLocationService.isRunning) {
       val svcIntent = Intent(applicationContext, BackgroundLocationService::class.java).apply {
         action = BackgroundLocationService.ACTION_START
       }
@@ -48,15 +45,21 @@ class LocationSyncWorker(
         ContextCompat.startForegroundService(applicationContext, svcIntent)
       } catch (t: Throwable) {
         Log.d(TAG, "Service restart deferred by OS: ${t.message}")
+        // Even if FGS start is deferred, start the standalone relay inside this worker process
+        BackgroundLocationBridge.startRelay(applicationContext)
       }
     }
 
-    val lm = applicationContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-      ?: return Result.success()
-
-    val fix = fetchCurrentOrLastLocation(lm)
-    if (fix != null) {
-      BackgroundLocationBridge.publish(applicationContext, fix)
+    if (BackgroundLocationBridge.isEnabled(applicationContext) &&
+      BackgroundLocationBridge.hasForegroundLocationPermission(applicationContext)
+    ) {
+      val lm = applicationContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+      if (lm != null) {
+        val fix = fetchCurrentOrLastLocation(lm)
+        if (fix != null) {
+          BackgroundLocationBridge.publish(applicationContext, fix)
+        }
+      }
     }
     return Result.success()
   }

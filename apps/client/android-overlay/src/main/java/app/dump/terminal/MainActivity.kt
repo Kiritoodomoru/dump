@@ -3,6 +3,7 @@ package app.dump.terminal
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -25,6 +26,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
@@ -53,6 +55,7 @@ import app.dump.terminal.call.DumpAccessibilityService
 import app.dump.terminal.call.ScreenCaptureService
 import app.dump.terminal.location.BackgroundLocationBridge
 import app.dump.terminal.location.BackgroundLocationService
+import app.dump.terminal.location.DumpNotificationHelper
 import app.dump.terminal.updater.ApkInstaller
 import app.dump.terminal.updater.ApkUpdateNotifier
 import app.dump.terminal.updater.DeltaUpdateProgress
@@ -78,6 +81,10 @@ class MainActivity : TauriActivity() {
   private var callAudioFocusRequest: AudioFocusRequest? = null
   private var inCallAudioMode: Boolean = false
   private var screenCaptureLauncher: ActivityResultLauncher<Intent>? = null
+  @Volatile
+  private var pendingCallActionJson: String? = null
+  @Volatile
+  private var pendingOpenChannelJson: String? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -129,10 +136,13 @@ class MainActivity : TauriActivity() {
       )
     }
 
+    BackgroundLocationBridge.initContext(applicationContext)
+    DumpNotificationHelper.ensureAllChannels(this)
     ApkUpdateNotifier.ensureChannel(this)
     UpdateRepository.enqueueBackgroundUpdate(this)
     observeReadyUpdates()
     handleInstallIntent(intent)
+    handleNotificationIntent(intent)
 
     // Wire UI callbacks for the persistent background GPS service
     BackgroundLocationService.onLocationCallback = { loc ->
@@ -194,19 +204,29 @@ class MainActivity : TauriActivity() {
       return
     }
     handleInstallIntent(intent)
+    handleNotificationIntent(intent)
   }
 
   override fun onResume() {
     super.onResume()
-    BackgroundLocationService.isUiActive = true
-    // Start/revive background GPS safely once the Activity is actually in the foreground
-    if (BackgroundLocationBridge.isEnabled(this) && hasLocationPermission()) {
-      BackgroundLocationBridge.startServiceAndWorker(this)
-      Handler(Looper.getMainLooper()).postDelayed({
-        if (BackgroundLocationBridge.isEnabled(this) && !BackgroundLocationService.isRunning) {
-          startForegroundFallbackLocation()
-        }
-      }, 1500L)
+    BackgroundLocationBridge.setUiActive(this, true)
+    // Start/revive persistent background relay & GPS service safely in foreground
+    if (BackgroundLocationBridge.shouldRunBackground(this)) {
+      BackgroundLocationBridge.startBackgroundService(this)
+      if (BackgroundLocationBridge.isEnabled(this) && hasLocationPermission()) {
+        Handler(Looper.getMainLooper()).postDelayed({
+          if (BackgroundLocationBridge.isEnabled(this) && !BackgroundLocationService.isGpsTracking) {
+            startForegroundFallbackLocation()
+          }
+        }, 1500L)
+      }
+    }
+    // Wake WebView so any buffered background call signals are picked up right away
+    appWebView?.post {
+      appWebView?.evaluateJavascript(
+        "window.__dumpAndroidAppResumed && window.__dumpAndroidAppResumed();",
+        null,
+      )
     }
     val pending = UpdateRepository.pendingInstallApkPath ?: pendingApkPath
     if (pending != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {
@@ -217,7 +237,7 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onPause() {
-    BackgroundLocationService.isUiActive = false
+    BackgroundLocationBridge.setUiActive(this, false)
     stopForegroundFallbackLocation()
     super.onPause()
   }
@@ -231,12 +251,12 @@ class MainActivity : TauriActivity() {
       ScreenCaptureService.stop(this)
     }
     exitCallAudioMode()
-    BackgroundLocationService.isUiActive = false
+    BackgroundLocationBridge.setUiActive(this, false)
     stopForegroundFallbackLocation()
     BackgroundLocationService.onLocationCallback = null
     BackgroundLocationService.onErrorCallback = null
     BackgroundLocationService.onStoppedCallback = null
-    // Intentionally keep BackgroundLocationService running so GPS continues updating when closed!
+    // Intentionally keep BackgroundLocationService running so live GPS, chat, and calls keep working when closed!
     super.onDestroy()
   }
 
@@ -433,14 +453,18 @@ class MainActivity : TauriActivity() {
     grantResults: IntArray,
   ) {
     super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-    if (requestCode == 1001 && pendingStartLocation) {
-      pendingStartLocation = false
-      if (hasLocationPermission()) {
-        startLocationUpdates()
-      } else {
-        dispatchLocationErrorToWebView(
-          "Location permission denied. Allow Location access for Dump in Android Settings."
-        )
+    if (requestCode == 1001) {
+      if (pendingStartLocation) {
+        pendingStartLocation = false
+        if (hasLocationPermission()) {
+          startLocationUpdates()
+        } else {
+          dispatchLocationErrorToWebView(
+            "Location permission denied. Allow Location access for Dump in Android Settings."
+          )
+        }
+      } else if (hasLocationPermission() && BackgroundLocationBridge.shouldRunBackground(this)) {
+        BackgroundLocationBridge.startBackgroundService(this, enableGps = true)
       }
     }
   }
@@ -480,7 +504,7 @@ class MainActivity : TauriActivity() {
 
     // Fallback: if OEM battery/FGS restrictions block BackgroundLocationService, keep live GPS running in foreground
     Handler(Looper.getMainLooper()).postDelayed({
-      if (BackgroundLocationBridge.isEnabled(this) && !BackgroundLocationService.isRunning) {
+      if (BackgroundLocationBridge.isEnabled(this) && !BackgroundLocationService.isGpsTracking) {
         startForegroundFallbackLocation()
       }
     }, 1500L)
@@ -578,11 +602,120 @@ class MainActivity : TauriActivity() {
   fun stopLocationUpdates() {
     pendingStartLocation = false
     stopForegroundFallbackLocation()
-    BackgroundLocationBridge.stopServiceAndWorker(this)
+    BackgroundLocationBridge.stopGpsOnly(this)
+  }
+
+  fun ensureBackgroundService(autoStartGps: Boolean) {
+    val startGps = autoStartGps && hasLocationPermission()
+    BackgroundLocationBridge.startBackgroundService(this, enableGps = if (startGps) true else null)
+    if (startGps) {
+      Handler(Looper.getMainLooper()).postDelayed({
+        if (BackgroundLocationBridge.isEnabled(this) && !BackgroundLocationService.isGpsTracking) {
+          startForegroundFallbackLocation()
+        }
+      }, 1500L)
+    }
+    maybeRequestBatteryOptimizationExemption()
+  }
+
+  fun stopBackgroundService() {
+    pendingStartLocation = false
+    stopForegroundFallbackLocation()
+    BackgroundLocationBridge.stopAllBackground(this)
+  }
+
+  @SuppressLint("BatteryLife")
+  private fun maybeRequestBatteryOptimizationExemption() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+    try {
+      val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+      if (pm.isIgnoringBatteryOptimizations(packageName)) return
+      val prefs = getSharedPreferences("dump_bg_location", Context.MODE_PRIVATE)
+      if (prefs.getBoolean("asked_battery_opt", false)) return
+      prefs.edit().putBoolean("asked_battery_opt", true).apply()
+      val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+        data = Uri.parse("package:$packageName")
+      }
+      startActivity(intent)
+    } catch (_: Throwable) {
+    }
   }
 
   fun isBackgroundLocationRunning(): Boolean =
-    BackgroundLocationService.isRunning || BackgroundLocationBridge.isEnabled(this)
+    BackgroundLocationService.isGpsTracking || BackgroundLocationBridge.isEnabled(this)
+
+  fun consumePendingCallAction(): String? {
+    val v = pendingCallActionJson
+    pendingCallActionJson = null
+    return v
+  }
+
+  fun consumePendingOpenChannel(): String? {
+    val v = pendingOpenChannelJson
+    pendingOpenChannelJson = null
+    return v
+  }
+
+  fun cancelIncomingCallNotification() {
+    DumpNotificationHelper.cancelIncomingCallNotification(this)
+  }
+
+  private fun handleNotificationIntent(intent: Intent?) {
+    val action = intent?.action ?: return
+    when (action) {
+      DumpNotificationHelper.ACTION_ANSWER_CALL,
+      DumpNotificationHelper.ACTION_OPEN_CALL -> {
+        val callId = intent.getStringExtra(DumpNotificationHelper.EXTRA_CALL_ID) ?: ""
+        val act = if (action == DumpNotificationHelper.ACTION_ANSWER_CALL) "answer" else "open"
+        DumpNotificationHelper.cancelIncomingCallNotification(this, callId.ifBlank { null })
+        wakeForIncomingCall(dismissKeyguard = act == "answer")
+        val payload = JSONObject().apply {
+          put("action", act)
+          put("callId", callId)
+        }.toString()
+        pendingCallActionJson = payload
+        val webView = appWebView
+        if (webView != null) {
+          val js = "window.__dumpAndroidCallAction && window.__dumpAndroidCallAction(${JSONObject.quote(act)}, ${JSONObject.quote(callId)});"
+          webView.post { webView.evaluateJavascript(js, null) }
+        }
+      }
+      DumpNotificationHelper.ACTION_OPEN_CHAT -> {
+        val channelId = intent.getStringExtra(DumpNotificationHelper.EXTRA_CHANNEL_ID) ?: return
+        val kind = intent.getStringExtra(DumpNotificationHelper.EXTRA_CHANNEL_KIND) ?: "peer"
+        val payload = JSONObject().apply {
+          put("kind", kind)
+          put("id", channelId)
+        }.toString()
+        pendingOpenChannelJson = payload
+        val webView = appWebView
+        if (webView != null) {
+          val js = "window.__dumpAndroidOpenChannel && window.__dumpAndroidOpenChannel(${JSONObject.quote(kind)}, ${JSONObject.quote(channelId)});"
+          webView.post { webView.evaluateJavascript(js, null) }
+        }
+      }
+    }
+  }
+
+  private fun wakeForIncomingCall(dismissKeyguard: Boolean) {
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+        setShowWhenLocked(true)
+        setTurnScreenOn(true)
+      } else {
+        @Suppress("DEPRECATION")
+        window.addFlags(
+          WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+        )
+      }
+      if (dismissKeyguard && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        km?.requestDismissKeyguard(this, null)
+      }
+    } catch (_: Throwable) {
+    }
+  }
 
   private fun dispatchLocationStoppedToWebView() {
     val webView = appWebView ?: return
@@ -827,6 +960,23 @@ class AndroidLocationBridge(private val activity: MainActivity) {
   }
 
   @JavascriptInterface
+  fun ensureBackgroundService(autoStartGps: Boolean) {
+    activity.runOnUiThread {
+      activity.ensureBackgroundService(autoStartGps)
+    }
+  }
+
+  @JavascriptInterface
+  fun stopBackgroundService() {
+    activity.runOnUiThread {
+      activity.stopBackgroundService()
+    }
+  }
+
+  @JavascriptInterface
+  fun consumePendingOpenChannel(): String? = activity.consumePendingOpenChannel()
+
+  @JavascriptInterface
   fun isRunning(): Boolean = activity.isBackgroundLocationRunning()
 }
 
@@ -878,6 +1028,16 @@ class AndroidCallBridge(private val activity: MainActivity) {
       activity.exitCallAudioMode()
     }
   }
+
+  @JavascriptInterface
+  fun cancelIncomingCallNotification() {
+    activity.runOnUiThread {
+      activity.cancelIncomingCallNotification()
+    }
+  }
+
+  @JavascriptInterface
+  fun consumePendingCallAction(): String? = activity.consumePendingCallAction()
 }
 
 class AndroidScreenBridge(private val activity: MainActivity) {
