@@ -3,6 +3,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreImage/CoreImage.h>
 #import <CoreMedia/CoreMedia.h>
+#import <CoreServices/CoreServices.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
@@ -11,6 +12,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 
 static double clamp01(double v) {
     if (!(v > 0.0)) return 0.0;
@@ -770,16 +772,103 @@ int dump_macos_inject_key(
     return 0;
 }
 
+static NSData *dump_macos_build_icns_from_png512(NSData *pngData) {
+    if (!pngData || pngData.length == 0 || pngData.length > 16 * 1024 * 1024) return nil;
+    uint32_t pngLen = (uint32_t)pngData.length;
+    uint32_t chunkLen = 8u + pngLen;
+    // Pack both ic09 (512x512) and ic14 (256x256@2x) so Finder, Launchpad/Apps,
+    // Spotlight, and Dock render full-resolution retina icons everywhere.
+    uint32_t totalLen = 8u + chunkLen * 2u;
+    NSMutableData *icns = [NSMutableData dataWithCapacity:totalLen];
+    if (!icns) return nil;
+
+    uint32_t totalBE = CFSwapInt32HostToBig(totalLen);
+    uint32_t chunkBE = CFSwapInt32HostToBig(chunkLen);
+
+    [icns appendBytes:"icns" length:4];
+    [icns appendBytes:&totalBE length:4];
+
+    [icns appendBytes:"ic09" length:4];
+    [icns appendBytes:&chunkBE length:4];
+    [icns appendData:pngData];
+
+    [icns appendBytes:"ic14" length:4];
+    [icns appendBytes:&chunkBE length:4];
+    [icns appendData:pngData];
+
+    return icns;
+}
+
+static dispatch_queue_t g_icon_queue = nil;
+static NSData *g_last_bundle_icon_data = nil;
+
 void dump_macos_set_dock_icon(const unsigned char *png_bytes, size_t len) {
     if (!png_bytes || len == 0) return;
     @autoreleasepool {
         NSData *data = [NSData dataWithBytes:png_bytes length:len];
         if (!data) return;
+
+        // 1. Update running Dock and Cmd+Tab switcher icon immediately on the main thread.
         dispatch_async(dispatch_get_main_queue(), ^{
             @autoreleasepool {
-                NSImage *img = [[NSImage alloc] initWithData:data];
-                if (img) {
-                    [[NSApplication sharedApplication] setApplicationIconImage:img];
+                @try {
+                    NSImage *img = [[NSImage alloc] initWithData:data];
+                    if (img) {
+                        [[NSApplication sharedApplication] setApplicationIconImage:img];
+                    }
+                } @catch (NSException *ex) {
+                    (void)ex;
+                }
+            }
+        });
+
+        // 2. Persist the themed icon onto the .app bundle so Launchpad/Apps, Finder,
+        //    Spotlight, and the closed-app Dock icon also follow the theme.
+        static dispatch_once_t onceToken;
+        dispatch_once(&onceToken, ^{
+            g_icon_queue = dispatch_queue_create("app.dump.icon.persist", DISPATCH_QUEUE_SERIAL);
+        });
+        dispatch_async(g_icon_queue, ^{
+            @autoreleasepool {
+                @try {
+                    NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+                    if (!bundlePath || ![bundlePath.lowercaseString hasSuffix:@".app"]) {
+                        return;
+                    }
+                    if (g_last_bundle_icon_data && [g_last_bundle_icon_data isEqualToData:data]) {
+                        return;
+                    }
+                    NSImage *img = [[NSImage alloc] initWithData:data];
+                    if (!img) return;
+
+                    BOOL updated = [[NSWorkspace sharedWorkspace] setIcon:img
+                                                                  forFile:bundlePath
+                                                                  options:0];
+
+                    // If the app bundle does not have a sealed _CodeSignature directory,
+                    // also update Contents/Resources/icon.icns so macOS Launchpad/Apps
+                    // IconServices never falls back to the baked-in default green icon.
+                    NSFileManager *fm = [NSFileManager defaultManager];
+                    NSString *codeSigPath = [bundlePath stringByAppendingPathComponent:@"Contents/_CodeSignature"];
+                    NSString *icnsPath = [bundlePath stringByAppendingPathComponent:@"Contents/Resources/icon.icns"];
+                    if (![fm fileExistsAtPath:codeSigPath] && [fm isWritableFileAtPath:icnsPath]) {
+                        NSData *icnsData = dump_macos_build_icns_from_png512(data);
+                        if (icnsData && [icnsData writeToFile:icnsPath atomically:YES]) {
+                            updated = YES;
+                        }
+                    }
+
+                    if (updated) {
+                        g_last_bundle_icon_data = data;
+                        utimes(bundlePath.fileSystemRepresentation, NULL);
+                        [[NSWorkspace sharedWorkspace] noteFileSystemChanged:bundlePath];
+                        NSURL *bundleURL = [NSURL fileURLWithPath:bundlePath];
+                        if (bundleURL) {
+                            LSRegisterURL((__bridge CFURLRef)bundleURL, true);
+                        }
+                    }
+                } @catch (NSException *ex) {
+                    (void)ex;
                 }
             }
         });
