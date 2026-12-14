@@ -439,8 +439,10 @@ fn set_remote_control_consent(app: AppHandle, allowed: bool, peer_label: Option<
 }
 
 #[tauri::command]
-fn inject_remote_input(event: remote::RemoteInputEvent) -> Result<(), String> {
-    remote::inject_remote_input(event)
+async fn inject_remote_input(event: remote::RemoteInputEvent) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || remote::inject_remote_input(event))
+        .await
+        .map_err(|e| format!("Remote input task error: {}", e))?
 }
 
 #[tauri::command]

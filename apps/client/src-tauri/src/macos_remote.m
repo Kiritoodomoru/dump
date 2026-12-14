@@ -5,6 +5,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -12,7 +13,7 @@
 #include <string.h>
 
 static double clamp01(double v) {
-    if (v < 0.0) return 0.0;
+    if (!(v > 0.0)) return 0.0;
     if (v > 1.0) return 1.0;
     return v;
 }
@@ -25,6 +26,7 @@ static double clamp01(double v) {
 @property (nonatomic, strong) SCStream *stream;
 @property (nonatomic, strong) CIContext *ciContext;
 @property (nonatomic, strong) dispatch_queue_t sampleQueue;
+@property (nonatomic, assign) uint64_t sessionId;
 @end
 
 static pthread_mutex_t g_screen_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -34,6 +36,7 @@ static size_t g_jpeg_len = 0;
 static int g_frame_w = 0;
 static int g_frame_h = 0;
 static uint64_t g_frame_seq = 0;
+static uint64_t g_screen_session_id = 0;
 static int g_screen_status = 0; // 0=idle, 1=starting, 2=running, -1=error/denied
 static int g_left_mouse_down = 0;
 
@@ -54,18 +57,22 @@ static volatile int g_remote_monitor_active = 0;
 static DumpRemoteBannerTarget *g_banner_target = nil;
 
 static void dump_macos_hide_remote_banner_main(void) {
-    g_remote_monitor_active = 0;
-    if (g_global_esc_monitor) {
-        [NSEvent removeMonitor:g_global_esc_monitor];
-        g_global_esc_monitor = nil;
-    }
-    if (g_local_esc_monitor) {
-        [NSEvent removeMonitor:g_local_esc_monitor];
-        g_local_esc_monitor = nil;
-    }
-    if (g_remote_panel) {
-        [g_remote_panel orderOut:nil];
-        g_remote_panel = nil;
+    @try {
+        g_remote_monitor_active = 0;
+        if (g_global_esc_monitor) {
+            [NSEvent removeMonitor:g_global_esc_monitor];
+            g_global_esc_monitor = nil;
+        }
+        if (g_local_esc_monitor) {
+            [NSEvent removeMonitor:g_local_esc_monitor];
+            g_local_esc_monitor = nil;
+        }
+        if (g_remote_panel) {
+            [g_remote_panel orderOut:nil];
+            g_remote_panel = nil;
+        }
+    } @catch (NSException *ex) {
+        (void)ex;
     }
 }
 
@@ -78,90 +85,101 @@ static void dump_macos_hide_remote_banner_main(void) {
 @end
 
 void dump_macos_show_remote_banner(const char *peer_cstr) {
-    NSString *peer = (peer_cstr && peer_cstr[0])
-        ? [NSString stringWithUTF8String:peer_cstr]
-        : @"peer";
-    dispatch_async(dispatch_get_main_queue(), ^{
-        dump_macos_hide_remote_banner_main();
-        g_remote_emergency_stop = 0;
-        g_remote_monitor_active = 1;
-
-        if (!g_banner_target) {
-            g_banner_target = [[DumpRemoteBannerTarget alloc] init];
+    NSString *peer = @"peer";
+    @autoreleasepool {
+        if (peer_cstr && peer_cstr[0]) {
+            NSString *parsed = [NSString stringWithUTF8String:peer_cstr];
+            if (parsed && parsed.length > 0) {
+                peer = parsed;
+            }
         }
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            dump_macos_hide_remote_banner_main();
+            g_remote_emergency_stop = 0;
+            g_remote_monitor_active = 1;
 
-        NSScreen *screen = [NSScreen mainScreen];
-        NSRect vis = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1280, 800);
-        CGFloat w = 480.0;
-        CGFloat h = 42.0;
-        CGFloat x = vis.origin.x + (vis.size.width - w) * 0.5;
-        CGFloat y = vis.origin.y + vis.size.height - h - 10.0;
-
-        NSPanel *panel = [[NSPanel alloc]
-            initWithContentRect:NSMakeRect(x, y, w, h)
-                      styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
-                        backing:NSBackingStoreBuffered
-                          defer:NO];
-        panel.level = NSStatusWindowLevel;
-        panel.opaque = NO;
-        panel.backgroundColor = [NSColor clearColor];
-        panel.hasShadow = YES;
-        panel.ignoresMouseEvents = NO;
-        panel.hidesOnDeactivate = NO;
-        panel.collectionBehavior =
-            NSWindowCollectionBehaviorCanJoinAllSpaces |
-            NSWindowCollectionBehaviorFullScreenAuxiliary |
-            NSWindowCollectionBehaviorStationary;
-
-        NSView *bg = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
-        bg.wantsLayer = YES;
-        bg.layer.backgroundColor = [[NSColor colorWithSRGBRed:0.72 green:0.09 blue:0.15 alpha:0.96] CGColor];
-        bg.layer.cornerRadius = 21.0;
-        bg.layer.borderWidth = 1.5;
-        bg.layer.borderColor = [[NSColor colorWithSRGBRed:1.0 green:0.58 blue:0.62 alpha:0.95] CGColor];
-
-        NSTextField *label = [NSTextField labelWithString:
-            [NSString stringWithFormat:@"● @%@ REMOTE ACTIVE — Press ESC anywhere to stop", peer]];
-        label.frame = NSMakeRect(16, 11, w - 104, 20);
-        label.textColor = [NSColor whiteColor];
-        label.font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightBold];
-        label.lineBreakMode = NSLineBreakByTruncatingTail;
-        [bg addSubview:label];
-
-        NSButton *stopBtn = [NSButton buttonWithTitle:@"STOP"
-                                               target:g_banner_target
-                                               action:@selector(onStopClicked:)];
-        stopBtn.frame = NSMakeRect(w - 78, 8, 66, 26);
-        stopBtn.bezelStyle = NSBezelStyleRounded;
-        stopBtn.wantsLayer = YES;
-        [bg addSubview:stopBtn];
-
-        panel.contentView = bg;
-        [panel orderFrontRegardless];
-        g_remote_panel = panel;
-
-        // Global monitor catches physical ESC in ANY other app (Chrome, Finder, Terminal, etc.)
-        g_global_esc_monitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown
-                                                                      handler:^(NSEvent *ev) {
-            if (g_remote_monitor_active && ev.keyCode == 53) {
-                g_remote_emergency_stop = 1;
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    dump_macos_hide_remote_banner_main();
-                });
+            if (!g_banner_target) {
+                g_banner_target = [[DumpRemoteBannerTarget alloc] init];
             }
-        }];
-        // Local monitor catches ESC when Dump itself is focused
-        g_local_esc_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
-                                                                    handler:^NSEvent *(NSEvent *ev) {
-            if (g_remote_monitor_active && ev.keyCode == 53) {
-                g_remote_emergency_stop = 1;
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    dump_macos_hide_remote_banner_main();
-                });
-                return nil;
-            }
-            return ev;
-        }];
+
+            NSScreen *screen = [NSScreen mainScreen];
+            NSRect vis = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1280, 800);
+            CGFloat w = 480.0;
+            CGFloat h = 42.0;
+            CGFloat x = vis.origin.x + (vis.size.width - w) * 0.5;
+            CGFloat y = vis.origin.y + vis.size.height - h - 10.0;
+
+            NSPanel *panel = [[NSPanel alloc]
+                initWithContentRect:NSMakeRect(x, y, w, h)
+                          styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                            backing:NSBackingStoreBuffered
+                              defer:NO];
+            panel.releasedWhenClosed = NO;
+            panel.level = NSStatusWindowLevel;
+            panel.opaque = NO;
+            panel.backgroundColor = [NSColor clearColor];
+            panel.hasShadow = YES;
+            panel.ignoresMouseEvents = NO;
+            panel.hidesOnDeactivate = NO;
+            panel.collectionBehavior =
+                NSWindowCollectionBehaviorCanJoinAllSpaces |
+                NSWindowCollectionBehaviorFullScreenAuxiliary |
+                NSWindowCollectionBehaviorStationary;
+
+            NSView *bg = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+            bg.wantsLayer = YES;
+            bg.layer.backgroundColor = [[NSColor colorWithSRGBRed:0.72 green:0.09 blue:0.15 alpha:0.96] CGColor];
+            bg.layer.cornerRadius = 21.0;
+            bg.layer.borderWidth = 1.5;
+            bg.layer.borderColor = [[NSColor colorWithSRGBRed:1.0 green:0.58 blue:0.62 alpha:0.95] CGColor];
+
+            NSTextField *label = [NSTextField labelWithString:
+                [NSString stringWithFormat:@"● @%@ REMOTE ACTIVE — Press ESC anywhere to stop", peer]];
+            label.frame = NSMakeRect(16, 11, w - 104, 20);
+            label.textColor = [NSColor whiteColor];
+            label.font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightBold];
+            label.lineBreakMode = NSLineBreakByTruncatingTail;
+            [bg addSubview:label];
+
+            NSButton *stopBtn = [NSButton buttonWithTitle:@"STOP"
+                                                   target:g_banner_target
+                                                   action:@selector(onStopClicked:)];
+            stopBtn.frame = NSMakeRect(w - 78, 8, 66, 26);
+            stopBtn.bezelStyle = NSBezelStyleRounded;
+            stopBtn.wantsLayer = YES;
+            [bg addSubview:stopBtn];
+
+            panel.contentView = bg;
+            [panel orderFrontRegardless];
+            g_remote_panel = panel;
+
+            // Global monitor catches physical ESC in ANY other app (Chrome, Finder, Terminal, etc.)
+            g_global_esc_monitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                                                          handler:^(NSEvent *ev) {
+                if (g_remote_monitor_active && ev.keyCode == 53) {
+                    g_remote_emergency_stop = 1;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        dump_macos_hide_remote_banner_main();
+                    });
+                }
+            }];
+            // Local monitor catches ESC when Dump itself is focused
+            g_local_esc_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                                                        handler:^NSEvent *(NSEvent *ev) {
+                if (g_remote_monitor_active && ev.keyCode == 53) {
+                    g_remote_emergency_stop = 1;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        dump_macos_hide_remote_banner_main();
+                    });
+                    return nil;
+                }
+                return ev;
+            }];
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
     });
 }
 
@@ -186,42 +204,74 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         ofType:(SCStreamOutputType)type {
     (void)stream;
     if (type != SCStreamOutputTypeScreen) return;
-    if (!CMSampleBufferIsValid(sampleBuffer)) return;
+    if (!sampleBuffer || !CMSampleBufferIsValid(sampleBuffer)) return;
 
-    CVImageBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
-    if (!pixelBuffer) return;
+    pthread_mutex_lock(&g_screen_lock);
+    BOOL isCurrent = (g_screen_session_id == self.sessionId && g_screen_status != 0);
+    pthread_mutex_unlock(&g_screen_lock);
+    if (!isCurrent) return;
 
     @autoreleasepool {
-        CIImage *ciImage = [CIImage imageWithCVPixelBuffer:pixelBuffer];
-        CGRect extent = ciImage.extent;
-        if (extent.size.width <= 0 || extent.size.height <= 0) return;
+        @try {
+            // Skip non-complete (idle/blank/suspended) status buffers from ScreenCaptureKit.
+            CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+            if (attachments && CFArrayGetCount(attachments) > 0) {
+                NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
+                NSNumber *statusNum = info[SCStreamFrameInfoStatus];
+                if (statusNum && statusNum.integerValue != SCFrameStatusComplete) {
+                    return;
+                }
+            }
 
-        CGImageRef cgImage = [self.ciContext createCGImage:ciImage fromRect:extent];
-        if (!cgImage) return;
+            CVImageBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
+            if (!pixelBuffer) return;
 
-        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cgImage];
-        CGImageRelease(cgImage);
-        if (!rep) return;
+            CIImage *ciImage = [CIImage imageWithCVPixelBuffer:pixelBuffer];
+            if (!ciImage) return;
+            CGRect extent = ciImage.extent;
+            if (CGRectIsEmpty(extent) || CGRectIsInfinite(extent) ||
+                extent.size.width <= 0 || extent.size.height <= 0) {
+                return;
+            }
 
-        NSDictionary *props = @{ NSImageCompressionFactor: @(0.60) };
-        NSData *jpeg = [rep representationUsingType:NSBitmapImageFileTypeJPEG properties:props];
-        if (!jpeg || jpeg.length == 0) return;
+            // Encode JPEG on the background sample queue using CoreImage/ImageIO (100% thread-safe,
+            // avoids touching AppKit NSBitmapImageRep off the main thread).
+            NSData *jpeg = nil;
+            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            if (cs) {
+                NSDictionary *opts = @{
+                    (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(0.60)
+                };
+                jpeg = [self.ciContext JPEGRepresentationOfImage:ciImage
+                                                      colorSpace:cs
+                                                         options:opts];
+                CGColorSpaceRelease(cs);
+            }
+            if (!jpeg || jpeg.length == 0) return;
 
-        unsigned char *copy = (unsigned char *)malloc(jpeg.length);
-        if (!copy) return;
-        memcpy(copy, jpeg.bytes, jpeg.length);
+            unsigned char *copy = (unsigned char *)malloc(jpeg.length);
+            if (!copy) return;
+            memcpy(copy, jpeg.bytes, jpeg.length);
 
-        pthread_mutex_lock(&g_screen_lock);
-        if (g_jpeg_buf) {
-            free(g_jpeg_buf);
+            pthread_mutex_lock(&g_screen_lock);
+            if (g_screen_session_id != self.sessionId || g_screen_status == 0) {
+                pthread_mutex_unlock(&g_screen_lock);
+                free(copy);
+                return;
+            }
+            if (g_jpeg_buf) {
+                free(g_jpeg_buf);
+            }
+            g_jpeg_buf = copy;
+            g_jpeg_len = jpeg.length;
+            g_frame_w = (int)extent.size.width;
+            g_frame_h = (int)extent.size.height;
+            g_frame_seq += 1;
+            g_screen_status = 2;
+            pthread_mutex_unlock(&g_screen_lock);
+        } @catch (NSException *ex) {
+            (void)ex;
         }
-        g_jpeg_buf = copy;
-        g_jpeg_len = jpeg.length;
-        g_frame_w = (int)extent.size.width;
-        g_frame_h = (int)extent.size.height;
-        g_frame_seq += 1;
-        g_screen_status = 2;
-        pthread_mutex_unlock(&g_screen_lock);
     }
 }
 
@@ -229,7 +279,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     (void)stream;
     (void)error;
     pthread_mutex_lock(&g_screen_lock);
-    if (g_screen_status != 0) {
+    if (g_screen_session_id == self.sessionId && g_screen_status != 0) {
         g_screen_status = -1;
     }
     pthread_mutex_unlock(&g_screen_lock);
@@ -240,6 +290,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 void dump_macos_screen_stop(void) {
     DumpScreenCaptureDelegate *toStop = nil;
     pthread_mutex_lock(&g_screen_lock);
+    g_screen_session_id += 1;
     toStop = g_screen_delegate;
     g_screen_delegate = nil;
     g_screen_status = 0;
@@ -253,10 +304,22 @@ void dump_macos_screen_stop(void) {
     pthread_mutex_unlock(&g_screen_lock);
 
     if (toStop && toStop.stream) {
-        [toStop.stream stopCaptureWithCompletionHandler:^(NSError * _Nullable err) {
-            (void)err;
-        }];
-        toStop.stream = nil;
+        @try {
+            SCStream *streamToStop = toStop.stream;
+            toStop.stream = nil;
+            NSError *remErr = nil;
+            [streamToStop removeStreamOutput:toStop
+                                        type:SCStreamOutputTypeScreen
+                                       error:&remErr];
+            // Retain both delegate and stream until ScreenCaptureKit finishes async teardown.
+            [streamToStop stopCaptureWithCompletionHandler:^(NSError * _Nullable err) {
+                (void)err;
+                (void)toStop;
+                (void)streamToStop;
+            }];
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
     }
 }
 
@@ -268,91 +331,125 @@ int dump_macos_screen_start(void) {
     dump_macos_screen_stop();
 
     pthread_mutex_lock(&g_screen_lock);
+    uint64_t my_session = ++g_screen_session_id;
     g_screen_status = 1;
     pthread_mutex_unlock(&g_screen_lock);
 
     if (NSClassFromString(@"SCShareableContent") != nil) {
-        [SCShareableContent getShareableContentExcludingDesktopWindows:NO
-                                                   onScreenWindowsOnly:YES
-                                                     completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
-            if (error || !content || content.displays.count == 0) {
-                pthread_mutex_lock(&g_screen_lock);
-                g_screen_status = -1;
-                pthread_mutex_unlock(&g_screen_lock);
-                return;
-            }
+        @try {
+            [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                       onScreenWindowsOnly:YES
+                                                         completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+                @try {
+                    if (error || !content || content.displays.count == 0) {
+                        pthread_mutex_lock(&g_screen_lock);
+                        if (g_screen_session_id == my_session) {
+                            g_screen_status = -1;
+                        }
+                        pthread_mutex_unlock(&g_screen_lock);
+                        return;
+                    }
 
-            CGDirectDisplayID mainId = CGMainDisplayID();
-            SCDisplay *target = content.displays.firstObject;
-            for (SCDisplay *d in content.displays) {
-                if (d.displayID == mainId) {
-                    target = d;
-                    break;
+                    CGDirectDisplayID mainId = CGMainDisplayID();
+                    SCDisplay *target = content.displays.firstObject;
+                    for (SCDisplay *d in content.displays) {
+                        if (d.displayID == mainId) {
+                            target = d;
+                            break;
+                        }
+                    }
+                    if (!target) {
+                        pthread_mutex_lock(&g_screen_lock);
+                        if (g_screen_session_id == my_session) {
+                            g_screen_status = -1;
+                        }
+                        pthread_mutex_unlock(&g_screen_lock);
+                        return;
+                    }
+
+                    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
+                    SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+
+                    double dw = (double)target.width;
+                    double dh = (double)target.height;
+                    double scale = 1.0;
+                    if (dw > 1280.0) scale = 1280.0 / dw;
+                    if (dh * scale > 720.0) scale = 720.0 / dh;
+                    size_t outW = (size_t)((int)(dw * scale) & ~1);
+                    size_t outH = (size_t)((int)(dh * scale) & ~1);
+                    if (outW < 320) outW = 640;
+                    if (outH < 180) outH = 360;
+
+                    cfg.width = outW;
+                    cfg.height = outH;
+                    cfg.minimumFrameInterval = CMTimeMake(1, 15);
+                    cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+                    cfg.showsCursor = YES;
+                    cfg.queueDepth = 3;
+
+                    DumpScreenCaptureDelegate *del = [[DumpScreenCaptureDelegate alloc] init];
+                    del.ciContext = [CIContext contextWithOptions:nil];
+                    del.sampleQueue = dispatch_queue_create("app.dump.screen.sample", DISPATCH_QUEUE_SERIAL);
+                    del.sessionId = my_session;
+
+                    SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:del];
+                    NSError *addErr = nil;
+                    BOOL added = [stream addStreamOutput:del
+                                                    type:SCStreamOutputTypeScreen
+                                      sampleHandlerQueue:del.sampleQueue
+                                                   error:&addErr];
+                    if (!added || addErr) {
+                        pthread_mutex_lock(&g_screen_lock);
+                        if (g_screen_session_id == my_session) {
+                            g_screen_status = -1;
+                        }
+                        pthread_mutex_unlock(&g_screen_lock);
+                        return;
+                    }
+
+                    del.stream = stream;
+                    pthread_mutex_lock(&g_screen_lock);
+                    if (g_screen_session_id != my_session || g_screen_status == 0) {
+                        // Stopped or superseded before async setup finished
+                        pthread_mutex_unlock(&g_screen_lock);
+                        NSError *remErr = nil;
+                        [stream removeStreamOutput:del type:SCStreamOutputTypeScreen error:&remErr];
+                        del.stream = nil;
+                        return;
+                    }
+                    g_screen_delegate = del;
+                    pthread_mutex_unlock(&g_screen_lock);
+
+                    [stream startCaptureWithCompletionHandler:^(NSError * _Nullable startErr) {
+                        pthread_mutex_lock(&g_screen_lock);
+                        if (g_screen_session_id == my_session) {
+                            if (startErr) {
+                                g_screen_status = -1;
+                            } else if (g_screen_status == 1) {
+                                g_screen_status = 2;
+                            }
+                        }
+                        pthread_mutex_unlock(&g_screen_lock);
+                    }];
+                } @catch (NSException *ex) {
+                    (void)ex;
+                    pthread_mutex_lock(&g_screen_lock);
+                    if (g_screen_session_id == my_session) {
+                        g_screen_status = -1;
+                    }
+                    pthread_mutex_unlock(&g_screen_lock);
                 }
-            }
-
-            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
-            SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-
-            double dw = (double)target.width;
-            double dh = (double)target.height;
-            double scale = 1.0;
-            if (dw > 1280.0) scale = 1280.0 / dw;
-            if (dh * scale > 720.0) scale = 720.0 / dh;
-            size_t outW = (size_t)((int)(dw * scale) & ~1);
-            size_t outH = (size_t)((int)(dh * scale) & ~1);
-            if (outW < 320) outW = 640;
-            if (outH < 180) outH = 360;
-
-            cfg.width = outW;
-            cfg.height = outH;
-            cfg.minimumFrameInterval = CMTimeMake(1, 15);
-            cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-            cfg.showsCursor = YES;
-            cfg.queueDepth = 3;
-
-            DumpScreenCaptureDelegate *del = [[DumpScreenCaptureDelegate alloc] init];
-            del.ciContext = [CIContext contextWithOptions:nil];
-            del.sampleQueue = dispatch_queue_create("app.dump.screen.sample", DISPATCH_QUEUE_SERIAL);
-
-            SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:del];
-            NSError *addErr = nil;
-            BOOL added = [stream addStreamOutput:del
-                                            type:SCStreamOutputTypeScreen
-                              sampleHandlerQueue:del.sampleQueue
-                                           error:&addErr];
-            if (!added || addErr) {
-                pthread_mutex_lock(&g_screen_lock);
-                g_screen_status = -1;
-                pthread_mutex_unlock(&g_screen_lock);
-                return;
-            }
-
-            del.stream = stream;
-            pthread_mutex_lock(&g_screen_lock);
-            if (g_screen_status == 0) {
-                // Stopped before async setup finished
-                pthread_mutex_unlock(&g_screen_lock);
-                return;
-            }
-            g_screen_delegate = del;
-            pthread_mutex_unlock(&g_screen_lock);
-
-            [stream startCaptureWithCompletionHandler:^(NSError * _Nullable startErr) {
-                pthread_mutex_lock(&g_screen_lock);
-                if (startErr) {
-                    g_screen_status = -1;
-                } else if (g_screen_status == 1) {
-                    g_screen_status = 2;
-                }
-                pthread_mutex_unlock(&g_screen_lock);
             }];
-        }];
-        return 1;
+            return 1;
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
     }
 
     pthread_mutex_lock(&g_screen_lock);
-    g_screen_status = -1;
+    if (g_screen_session_id == my_session) {
+        g_screen_status = -1;
+    }
     pthread_mutex_unlock(&g_screen_lock);
     return -1;
 }
@@ -422,6 +519,7 @@ int dump_macos_inject_mouse(
     if (!AXIsProcessTrusted()) return -1;
 
     CGRect bounds = CGDisplayBounds(CGMainDisplayID());
+    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) return 0;
     CGPoint pt = CGPointMake(
         bounds.origin.x + clamp01(nx) * bounds.size.width,
         bounds.origin.y + clamp01(ny) * bounds.size.height

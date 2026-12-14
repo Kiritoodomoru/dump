@@ -173,6 +173,7 @@ export class CallManager {
 
   // Screen sharing state
   private localScreenSharing = false;
+  private screenShareStarting = false;
   private remoteScreenSharing = false;
   private cameraWasOnBeforeShare = false;
   private screenStream: MediaStream | null = null;
@@ -1038,59 +1039,65 @@ export class CallManager {
 
   private async startScreenShare(): Promise<boolean> {
     if (!this.pc || !this.localStream || !this.remoteDeviceId) return false;
-
-    this.cameraWasOnBeforeShare = this.localVideoEnabled;
-    let stream: MediaStream | null = null;
-
-    if (window.DumpAndroidScreen) {
-      stream = await this.acquireAndroidScreenStream();
-    } else {
-      // Try standard getDisplayMedia first (works natively on Windows WebView2)
-      stream = await this.acquireBrowserDisplayStream();
-      // Fallback to macOS native ScreenCaptureKit via Tauri
-      if (!stream && detectLocalPlatform() === "macos") {
-        stream = await this.acquireMacosNativeScreenStream();
-      }
-    }
-
-    if (!stream) {
-      return false;
-    }
-
-    const screenTrack = stream.getVideoTracks()[0];
-    if (!screenTrack) {
-      this.teardownScreenCapture();
-      return false;
-    }
-
-    this.screenStream = stream;
-    this.localScreenSharing = true;
-    this.callKind = "video";
-
-    // Fully stop local camera hardware while sharing screen so camera LED turns off
-    await this.stopLocalCameraTracks();
-
-    screenTrack.onended = () => {
-      if (this.localScreenSharing) {
-        void this.stopScreenShare(true);
-      }
-    };
+    if (this.localScreenSharing || this.screenShareStarting) return true;
+    this.screenShareStarting = true;
 
     try {
-      await this.attachOrRenegotiateVideoTrack(screenTrack, stream);
-      this.localVideoEl.srcObject = stream;
-      this.localVideoEl.classList.remove("mirror");
-      void this.localVideoEl.play().catch(() => {});
-      void this.sendMediaState();
-      this.callbacks.onLog("ok", "Screen sharing started.");
-      this.render();
-      return true;
-    } catch (e) {
-      this.callbacks.onLog("err", `Screen share error: ${String(e)}`);
-      this.teardownScreenCapture();
-      this.localScreenSharing = false;
-      this.render();
-      return false;
+      this.cameraWasOnBeforeShare = this.localVideoEnabled;
+      let stream: MediaStream | null = null;
+
+      if (window.DumpAndroidScreen) {
+        stream = await this.acquireAndroidScreenStream();
+      } else if (detectLocalPlatform() === "macos") {
+        // On macOS, use native ScreenCaptureKit directly so capture matches CGMainDisplayID()
+        // for remote control coordinates and avoids WKWebView getDisplayMedia quirks.
+        stream = await this.acquireMacosNativeScreenStream();
+      } else {
+        // Standard getDisplayMedia (works natively on Windows WebView2)
+        stream = await this.acquireBrowserDisplayStream();
+      }
+
+      if (!stream) {
+        return false;
+      }
+
+      const screenTrack = stream.getVideoTracks()[0];
+      if (!screenTrack) {
+        this.teardownScreenCapture();
+        return false;
+      }
+
+      this.screenStream = stream;
+      this.localScreenSharing = true;
+      this.callKind = "video";
+
+      // Fully stop local camera hardware while sharing screen so camera LED turns off
+      await this.stopLocalCameraTracks();
+
+      screenTrack.onended = () => {
+        if (this.localScreenSharing) {
+          void this.stopScreenShare(true);
+        }
+      };
+
+      try {
+        await this.attachOrRenegotiateVideoTrack(screenTrack, stream);
+        this.localVideoEl.srcObject = stream;
+        this.localVideoEl.classList.remove("mirror");
+        void this.localVideoEl.play().catch(() => {});
+        void this.sendMediaState();
+        this.callbacks.onLog("ok", "Screen sharing started.");
+        this.render();
+        return true;
+      } catch (e) {
+        this.callbacks.onLog("err", `Screen share error: ${String(e)}`);
+        this.teardownScreenCapture();
+        this.localScreenSharing = false;
+        this.render();
+        return false;
+      }
+    } finally {
+      this.screenShareStarting = false;
     }
   }
 
@@ -2084,6 +2091,7 @@ export class CallManager {
     this.localVideoEnabled = false;
     this.remoteVideoEnabled = false;
     this.localScreenSharing = false;
+    this.screenShareStarting = false;
     this.remoteScreenSharing = false;
     this.remoteRole = "none";
     this.incomingRemoteRequest = false;

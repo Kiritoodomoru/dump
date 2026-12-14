@@ -1,13 +1,17 @@
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicU64;
 use tauri::AppHandle;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use tauri::Emitter;
 
 static REMOTE_CONTROL_ALLOWED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
-static MACOS_SCREEN_RUNNING: AtomicBool = AtomicBool::new(false);
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+static MACOS_SCREEN_SESSION: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static EMERGENCY_WATCH_GEN: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "windows")]
 static EMERGENCY_WATCH_RUNNING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,22 +71,27 @@ pub fn set_remote_control_consent(app: AppHandle, allowed: bool, peer_label: Opt
             let label = peer_label.unwrap_or_else(|| "peer".to_string());
             let cstr = CString::new(label).unwrap_or_default();
             unsafe { macos_ffi::dump_macos_show_remote_banner(cstr.as_ptr()) };
-            if !EMERGENCY_WATCH_RUNNING.swap(true, Ordering::SeqCst) {
-                let app_clone = app.clone();
-                tokio::spawn(async move {
-                    while REMOTE_CONTROL_ALLOWED.load(Ordering::SeqCst) {
-                        if unsafe { macos_ffi::dump_macos_poll_emergency_stop() } != 0 {
-                            REMOTE_CONTROL_ALLOWED.store(false, Ordering::SeqCst);
-                            unsafe { macos_ffi::dump_macos_hide_remote_banner() };
-                            let _ = app_clone.emit("dump://remote-emergency-stop", "esc");
-                            break;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let watch_gen = EMERGENCY_WATCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+            let app_clone = app.clone();
+            // Always use tauri::async_runtime::spawn so calling from a sync Tauri command
+            // (which runs on the macOS AppKit main thread without a Tokio thread-local context)
+            // never panics and aborts across the WebKit FFI boundary.
+            tauri::async_runtime::spawn(async move {
+                while REMOTE_CONTROL_ALLOWED.load(Ordering::SeqCst)
+                    && EMERGENCY_WATCH_GEN.load(Ordering::SeqCst) == watch_gen
+                {
+                    if unsafe { macos_ffi::dump_macos_poll_emergency_stop() } != 0 {
+                        REMOTE_CONTROL_ALLOWED.store(false, Ordering::SeqCst);
+                        EMERGENCY_WATCH_GEN.fetch_add(1, Ordering::SeqCst);
+                        unsafe { macos_ffi::dump_macos_hide_remote_banner() };
+                        let _ = app_clone.emit("dump://remote-emergency-stop", "esc");
+                        break;
                     }
-                    EMERGENCY_WATCH_RUNNING.store(false, Ordering::SeqCst);
-                });
-            }
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                }
+            });
         } else {
+            EMERGENCY_WATCH_GEN.fetch_add(1, Ordering::SeqCst);
             unsafe { macos_ffi::dump_macos_hide_remote_banner() };
         }
     }
@@ -189,10 +198,10 @@ pub async fn start_native_screen_share(app: AppHandle) -> Result<(), String> {
             }
         }
 
-        MACOS_SCREEN_RUNNING.store(true, Ordering::SeqCst);
-        tokio::spawn(async move {
+        let session_id = MACOS_SCREEN_SESSION.fetch_add(1, Ordering::SeqCst) + 1;
+        tauri::async_runtime::spawn(async move {
             let mut last_seq: u64 = 0;
-            while MACOS_SCREEN_RUNNING.load(Ordering::SeqCst) {
+            while MACOS_SCREEN_SESSION.load(Ordering::SeqCst) == session_id {
                 let frame_opt = {
                     let mut seq: u64 = 0;
                     let mut ptr: *mut u8 = std::ptr::null_mut();
@@ -226,12 +235,20 @@ pub async fn start_native_screen_share(app: AppHandle) -> Result<(), String> {
                         None
                     }
                 };
+                if MACOS_SCREEN_SESSION.load(Ordering::SeqCst) != session_id {
+                    break;
+                }
                 match frame_opt {
                     Some(Ok(ev)) => {
                         let _ = app.emit("dump://screen-frame", ev);
                     }
                     Some(Err(())) => {
-                        MACOS_SCREEN_RUNNING.store(false, Ordering::SeqCst);
+                        let _ = MACOS_SCREEN_SESSION.compare_exchange(
+                            session_id,
+                            session_id.wrapping_add(1),
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
                         break;
                     }
                     None => {}
@@ -252,7 +269,7 @@ pub async fn start_native_screen_share(app: AppHandle) -> Result<(), String> {
 pub fn stop_native_screen_share() {
     #[cfg(target_os = "macos")]
     {
-        MACOS_SCREEN_RUNNING.store(false, Ordering::SeqCst);
+        MACOS_SCREEN_SESSION.fetch_add(1, Ordering::SeqCst);
         unsafe { macos_ffi::dump_macos_screen_stop() };
     }
 }
@@ -336,7 +353,7 @@ fn inject_macos(ev: RemoteInputEvent) -> Result<(), String> {
                 _ => 2,
             };
             let key_c = CString::new(ev.key.unwrap_or_default()).unwrap_or_default();
-            let empty_c = CString::new("").unwrap();
+            let empty_c = CString::default();
             unsafe {
                 macos_ffi::dump_macos_inject_key(
                     act,
@@ -350,7 +367,7 @@ fn inject_macos(ev: RemoteInputEvent) -> Result<(), String> {
             }
         }
         "text" => {
-            let empty_c = CString::new("").unwrap();
+            let empty_c = CString::default();
             let txt_c = CString::new(ev.text.unwrap_or_default()).unwrap_or_default();
             unsafe {
                 macos_ffi::dump_macos_inject_key(3, empty_c.as_ptr(), txt_c.as_ptr(), 0, 0, 0, 0)
