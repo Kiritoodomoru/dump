@@ -232,6 +232,14 @@ impl ClientEngine {
                     }
                 }
             }
+            if prune_dead_device_locations(
+                &mut p.peer_locations,
+                &p.cached_own_devices,
+                &p.cached_peers,
+                Some(p.device_id),
+            ) {
+                dirty = true;
+            }
             if dirty {
                 let _ = store.save(p);
             }
@@ -1313,6 +1321,12 @@ impl ClientEngine {
             let mut guard = self.inner.write().await;
             guard.own_devices.retain(|d| d.device_id != device_id);
             guard.locations.remove(&device_id);
+            let own_clone = guard.own_devices.clone();
+            if let Some(p_mut) = guard.profile.as_mut() {
+                p_mut.cached_own_devices = own_clone;
+                p_mut.peer_locations.remove(&device_id);
+                let _ = self.store.save(p_mut);
+            }
         }
         self.emit_snapshot().await;
         Ok(())
@@ -2263,18 +2277,31 @@ impl ClientEngine {
             } => {
                 let (saved_loc, has_avatar) = {
                     let mut g = self.inner.write().await;
+                    let my_device_id = g.profile.as_ref().map(|p| p.device_id);
                     g.peers = peers.clone();
                     g.own_devices = own_devices.clone();
                     g.groups = groups;
                     g.invited_by_callsign = invited_by_callsign;
                     g.invited_count = invited_count;
                     g.joined_at_ms = joined_at_ms;
+                    prune_dead_device_locations(
+                        &mut g.locations,
+                        &own_devices,
+                        &peers,
+                        my_device_id,
+                    );
                     if let Some(p) = g.profile.as_mut() {
                         if let Some(t) = sanitize_theme(theme) {
                             p.theme = Some(t);
                         }
-                        p.cached_peers = peers;
-                        p.cached_own_devices = own_devices;
+                        p.cached_peers = peers.clone();
+                        p.cached_own_devices = own_devices.clone();
+                        prune_dead_device_locations(
+                            &mut p.peer_locations,
+                            &own_devices,
+                            &peers,
+                            Some(p.device_id),
+                        );
                         let _ = self.store.save(p);
                     }
                     g.connected = true;
@@ -2869,15 +2896,22 @@ impl ClientEngine {
                                 recompute_relative(&mut telem, my_loc.as_ref());
                                 // Only overwrite stored position if incoming timestamp is >= stored timestamp
                                 // (or if the stored timestamp was erroneously in the future due to clock skew)
+                                let my_device_id = g.profile.as_ref().map(|p| p.device_id);
+                                let known_active = is_known_active_device(
+                                    &g.own_devices,
+                                    &g.peers,
+                                    my_device_id,
+                                    loc.sender_device_id,
+                                );
                                 let now_ms = Utc::now().timestamp_millis();
-                                let should_update = g
-                                    .locations
-                                    .get(&telem.device_id)
-                                    .map(|existing| {
-                                        telem.ts_ms >= existing.ts_ms
-                                            || existing.ts_ms > now_ms + 60_000
-                                    })
-                                    .unwrap_or(true);
+                                let should_update = known_active
+                                    && g.locations
+                                        .get(&telem.device_id)
+                                        .map(|existing| {
+                                            telem.ts_ms >= existing.ts_ms
+                                                || existing.ts_ms > now_ms + 60_000
+                                        })
+                                        .unwrap_or(true);
                                 if should_update {
                                     g.locations.insert(telem.device_id, telem.clone());
                                     if let Some(p_mut) = g.profile.as_mut() {
@@ -2956,10 +2990,18 @@ impl ClientEngine {
                         .devices
                         .iter()
                         .any(|d| d.online && !prev_online_ids.contains(&d.device_id));
+                    let peer_uid = peer.user_id;
+                    let valid_peer_devs: std::collections::HashSet<Uuid> =
+                        peer.devices.iter().map(|d| d.device_id).collect();
                     upsert_peer(&mut g.peers, peer);
+                    g.locations
+                        .retain(|dev_id, l| l.user_id != peer_uid || valid_peer_devs.contains(dev_id));
                     let peers_clone = g.peers.clone();
                     if let Some(p_mut) = g.profile.as_mut() {
                         p_mut.cached_peers = peers_clone;
+                        p_mut.peer_locations.retain(|dev_id, l| {
+                            l.user_id != peer_uid || valid_peer_devs.contains(dev_id)
+                        });
                         let _ = self.store.save(p_mut);
                     }
                     if newly_online {
@@ -3028,9 +3070,23 @@ impl ClientEngine {
                             && d.online
                             && !prev_online.contains(&d.device_id)
                     });
+                    let my_user_id = g.profile.as_ref().map(|p| p.user_id);
+                    let valid_own_devs: std::collections::HashSet<Uuid> = devices
+                        .iter()
+                        .map(|d| d.device_id)
+                        .filter(|id| Some(*id) != my_device_id)
+                        .collect();
                     g.own_devices = devices.clone();
+                    if let Some(uid) = my_user_id {
+                        g.locations
+                            .retain(|dev_id, l| l.user_id != uid || valid_own_devs.contains(dev_id));
+                    }
                     if let Some(p_mut) = g.profile.as_mut() {
                         p_mut.cached_own_devices = devices;
+                        let uid = p_mut.user_id;
+                        p_mut.peer_locations.retain(|dev_id, l| {
+                            l.user_id != uid || valid_own_devs.contains(dev_id)
+                        });
                         let _ = self.store.save(p_mut);
                     }
                     let has_avatar = g
@@ -3351,6 +3407,51 @@ fn upsert_peer(peers: &mut Vec<PeerSummary>, peer: PeerSummary) {
     }
 }
 
+/// Removes cached telemetry for any device that no longer exists in `own_devices` or `peers`
+/// (e.g. deleted/revoked devices or unpaired accounts), as well as entries for `my_device_id`.
+/// Returns `true` if any entries were removed.
+fn prune_dead_device_locations(
+    locations: &mut HashMap<Uuid, LiveDeviceTelemetry>,
+    own_devices: &[DeviceInfo],
+    peers: &[PeerSummary],
+    my_device_id: Option<Uuid>,
+) -> bool {
+    if own_devices.is_empty() && peers.is_empty() {
+        return false;
+    }
+    let mut active_ids: std::collections::HashSet<Uuid> = own_devices
+        .iter()
+        .map(|d| d.device_id)
+        .filter(|id| Some(*id) != my_device_id)
+        .collect();
+    for peer in peers {
+        for d in &peer.devices {
+            active_ids.insert(d.device_id);
+        }
+    }
+    let before = locations.len();
+    locations.retain(|dev_id, _| active_ids.contains(dev_id));
+    locations.len() != before
+}
+
+fn is_known_active_device(
+    own_devices: &[DeviceInfo],
+    peers: &[PeerSummary],
+    my_device_id: Option<Uuid>,
+    sender_device_id: Uuid,
+) -> bool {
+    if Some(sender_device_id) == my_device_id {
+        return false;
+    }
+    if own_devices.is_empty() && peers.is_empty() {
+        return true;
+    }
+    own_devices.iter().any(|d| d.device_id == sender_device_id)
+        || peers
+            .iter()
+            .any(|p| p.devices.iter().any(|d| d.device_id == sender_device_id))
+}
+
 fn upsert_group(groups: &mut Vec<GroupSummary>, group: GroupSummary) {
     if let Some(existing) = groups.iter_mut().find(|g| g.group_id == group.group_id) {
         *existing = group;
@@ -3456,5 +3557,84 @@ mod tests {
         let formatted = format_notification_body(&long, false);
         assert_eq!(formatted.chars().count(), 181);
         assert!(formatted.ends_with('…'));
+    }
+
+    #[test]
+    fn prune_dead_device_locations_removes_deleted_and_self_devices() {
+        let my_uid = Uuid::new_v4();
+        let my_dev = Uuid::new_v4();
+        let active_own_dev = Uuid::new_v4();
+        let deleted_own_dev = Uuid::new_v4();
+        let peer_uid = Uuid::new_v4();
+        let active_peer_dev = Uuid::new_v4();
+        let deleted_peer_dev = Uuid::new_v4();
+
+        let make_dev = |user_id: Uuid, device_id: Uuid, label: &str| DeviceInfo {
+            device_id,
+            user_id,
+            label: label.into(),
+            platform: Platform::Android,
+            ed25519_pubkey: String::new(),
+            x25519_pubkey: String::new(),
+            online: true,
+            last_seen_ms: 1000,
+        };
+        let make_telem = |user_id: Uuid, device_id: Uuid| LiveDeviceTelemetry {
+            user_id,
+            device_id,
+            callsign: "u".into(),
+            device_label: "d".into(),
+            lat: 1.0,
+            lon: 2.0,
+            accuracy_m: 10.0,
+            heading_deg: None,
+            speed_mps: None,
+            precision: LocationPrecision::Live,
+            ts_ms: 1000,
+            distance_m: None,
+            distance_label: None,
+            bearing_deg: None,
+            cardinal: None,
+            arrow: None,
+            color: None,
+            simulated: false,
+            home: None,
+            avatar_data_url: None,
+        };
+
+        let own_devices = vec![
+            make_dev(my_uid, my_dev, "mac"),
+            make_dev(my_uid, active_own_dev, "iphone"),
+        ];
+        let peers = vec![PeerSummary {
+            user_id: peer_uid,
+            callsign: "bob".into(),
+            share_mode_from_me: LocationPrecision::Live,
+            linked_at_ms: 1000,
+            devices: vec![make_dev(peer_uid, active_peer_dev, "win")],
+            invited_by_callsign: None,
+            invited_count: 0,
+            joined_at_ms: 1000,
+        }];
+
+        let mut locs = HashMap::new();
+        locs.insert(my_dev, make_telem(my_uid, my_dev));
+        locs.insert(active_own_dev, make_telem(my_uid, active_own_dev));
+        locs.insert(deleted_own_dev, make_telem(my_uid, deleted_own_dev));
+        locs.insert(active_peer_dev, make_telem(peer_uid, active_peer_dev));
+        locs.insert(deleted_peer_dev, make_telem(peer_uid, deleted_peer_dev));
+
+        assert!(prune_dead_device_locations(
+            &mut locs,
+            &own_devices,
+            &peers,
+            Some(my_dev),
+        ));
+        assert_eq!(locs.len(), 2);
+        assert!(locs.contains_key(&active_own_dev));
+        assert!(locs.contains_key(&active_peer_dev));
+        assert!(!locs.contains_key(&deleted_own_dev));
+        assert!(!locs.contains_key(&deleted_peer_dev));
+        assert!(!locs.contains_key(&my_dev));
     }
 }

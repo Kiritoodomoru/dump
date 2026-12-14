@@ -68,6 +68,17 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, auth: AuthContex
         .unwrap_or((None, 0, 0));
     let theme = state.db.get_user_theme(auth.user_id).ok();
 
+    let mut active_sender_devices: std::collections::HashSet<Uuid> = own_devices
+        .iter()
+        .map(|d| d.device_id)
+        .filter(|id| *id != auth.device_id)
+        .collect();
+    for peer in &peers {
+        for d in &peer.devices {
+            active_sender_devices.insert(d.device_id);
+        }
+    }
+
     let _ = tx.send(ServerWsMessage::Ready {
         user_id: auth.user_id,
         device_id: auth.device_id,
@@ -121,8 +132,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, auth: AuthContex
         }
     }
 
-    // Flush unexpired in-memory ephemeral E2EE location envelopes for this device
+    // Flush unexpired in-memory ephemeral E2EE location envelopes for active devices only
     for loc in state.snapshot_locations_for_recipient(auth.device_id) {
+        if !active_sender_devices.contains(&loc.sender_device_id) {
+            continue;
+        }
         let _ = tx.send(ServerWsMessage::LocationEnvelope {
             sender_user_id: loc.sender_user_id,
             sender_device_id: loc.sender_device_id,

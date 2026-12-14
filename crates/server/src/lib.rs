@@ -1049,4 +1049,94 @@ mod tests {
         let all = state.db.list_client_error_logs(20, None).unwrap();
         assert_eq!(all.len(), 2);
     }
+
+    #[tokio::test]
+    async fn revoking_device_broadcasts_location_cleared_even_without_ram_cache() {
+        let db = Database::open_in_memory().unwrap();
+        let root_code = generate_redeem_code(CodeType::Root);
+        db.insert_redeem_code(&root_code, CodeType::Root, None, 3600)
+            .unwrap();
+        let state = AppState::new(db);
+        let app = build_router(state.clone());
+
+        let k1 = DeviceKeyBundle::generate();
+        let (_, d1_opt) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/onboarding",
+            None,
+            &RedeemOnboardingRequest {
+                code: root_code,
+                callsign: "kirito".into(),
+                device_label: "mac".into(),
+                platform: Platform::Macos,
+                ed25519_pubkey: k1.ed25519_pubkey_b64,
+                x25519_pubkey: k1.x25519_pubkey_b64,
+            },
+        )
+        .await;
+        let d1 = d1_opt.unwrap();
+
+        let (_, link_opt) = json_post::<_, CreateCodeResponse>(
+            &app,
+            "/v1/codes",
+            Some(&d1.auth_token),
+            &CreateCodeRequest {
+                code_type: CodeType::Link,
+                ttl_secs: Some(300),
+                group_id: None,
+            },
+        )
+        .await;
+        let k2 = DeviceKeyBundle::generate();
+        let (_, d2_opt) = json_post::<_, AuthSessionResponse>(
+            &app,
+            "/v1/redeem/link",
+            None,
+            &RedeemLinkRequest {
+                code: link_opt.unwrap().code,
+                device_label: "old-phone".into(),
+                platform: Platform::Android,
+                ed25519_pubkey: k2.ed25519_pubkey_b64,
+                x25519_pubkey: k2.x25519_pubkey_b64,
+            },
+        )
+        .await;
+        let d2 = d2_opt.unwrap();
+
+        let (tx1, mut rx1) = tokio::sync::mpsc::unbounded_channel();
+        state.connections.insert(d1.device_id, tx1);
+
+        // Even with NO entry in state.locations (simulating a server restart), revoking d2
+        // must still send LocationCleared + updated OwnDevicesUpdated to d1.
+        let (st, _) = json_post::<_, serde_json::Value>(
+            &app,
+            "/v1/devices/revoke",
+            Some(&d1.auth_token),
+            &dump_protocol::RevokeDeviceRequest {
+                device_id: d2.device_id,
+            },
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let mut saw_cleared = false;
+        let mut saw_own_updated_without_d2 = false;
+        while let Ok(msg) = rx1.try_recv() {
+            match msg {
+                ServerWsMessage::LocationCleared { sender_device_id, .. }
+                    if sender_device_id == d2.device_id =>
+                {
+                    saw_cleared = true;
+                }
+                ServerWsMessage::OwnDevicesUpdated { devices }
+                    if devices.iter().all(|d| d.device_id != d2.device_id) =>
+                {
+                    saw_own_updated_without_d2 = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_cleared);
+        assert!(saw_own_updated_without_d2);
+    }
 }

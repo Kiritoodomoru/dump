@@ -1366,7 +1366,19 @@ class DumpApp {
     const session = snap?.session;
     if (!snap || !session) return [];
 
-    const telems = Object.values(snap.locations);
+    const activeDeviceIds = new Set<string>();
+    for (const d of snap.own_devices) {
+      if (d.device_id !== session.device_id) activeDeviceIds.add(d.device_id);
+    }
+    for (const p of snap.peers) {
+      for (const d of p.devices) activeDeviceIds.add(d.device_id);
+    }
+    const hasDeviceCatalog = snap.own_devices.length > 0 || snap.peers.length > 0;
+    const telems = Object.values(snap.locations).filter(
+      (t) =>
+        t.device_id !== session.device_id &&
+        (!hasDeviceCatalog || activeDeviceIds.has(t.device_id))
+    );
     const perUser = new Map<string, number>();
     for (const t of telems) perUser.set(t.user_id, (perUser.get(t.user_id) ?? 0) + 1);
 
@@ -1381,7 +1393,8 @@ class DumpApp {
         detailParts.push(`${speedKmh.toFixed(1)} km/h`);
       }
       const rawDevices = own ? snap.own_devices : peer?.devices ?? [];
-      const anyOnline = rawDevices.some((d) => d.online);
+      const thisDev = rawDevices.find((d) => d.device_id === t.device_id);
+      const isOnline = thisDev ? thisDev.online : rawDevices.some((d) => d.online);
       return {
         key: t.device_id,
         userId: t.user_id,
@@ -1401,7 +1414,7 @@ class DumpApp {
           ? { lat: t.home.lat, lon: t.home.lon, detectedAtMs: t.home.detected_at_ms }
           : null,
         avatarUrl: t.avatar_data_url ?? (own ? this.getMyAvatarUrl() : null),
-        online: anyOnline,
+        online: isOnline,
         accuracyM: t.accuracy_m,
         speedKmh,
         distanceLabel: t.distance_label,

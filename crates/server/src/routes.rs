@@ -541,15 +541,21 @@ pub async fn revoke_device(
         },
     );
     state.connections.remove(&req.device_id);
-    let affected = state.clear_sender_device_locations(req.device_id);
-    for r_dev in affected {
-        state.send_to_device(
-            r_dev,
-            ServerWsMessage::LocationCleared {
+    let _ = state.remove_device_locations(req.device_id);
+
+    // Broadcast LocationCleared to all remaining own devices and all paired peers' devices
+    // (even if the server restarted since the revoked device last sent a GPS update).
+    state.broadcast_to_user_devices(auth.user_id, || ServerWsMessage::LocationCleared {
+        sender_user_id: auth.user_id,
+        sender_device_id: req.device_id,
+    });
+    if let Ok(peer_ids) = state.db.get_peer_ids(auth.user_id) {
+        for peer_id in peer_ids {
+            state.broadcast_to_user_devices(peer_id, || ServerWsMessage::LocationCleared {
                 sender_user_id: auth.user_id,
                 sender_device_id: req.device_id,
-            },
-        );
+            });
+        }
     }
 
     state.notify_user_and_peers_updated(auth.user_id);

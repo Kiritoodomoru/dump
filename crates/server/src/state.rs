@@ -253,6 +253,21 @@ impl AppState {
         affected_recipients
     }
 
+    pub fn remove_device_locations(&self, device_id: Uuid) -> Vec<Uuid> {
+        let mut affected_recipients = Vec::new();
+        self.locations.retain(|(s_dev, r_dev), _| {
+            if *s_dev == device_id {
+                affected_recipients.push(*r_dev);
+                false
+            } else if *r_dev == device_id {
+                false
+            } else {
+                true
+            }
+        });
+        affected_recipients
+    }
+
     pub fn clear_locations_between_users(&self, user_a: Uuid, user_b: Uuid) {
         let online = self.online_device_set();
         let devs_a: HashSet<Uuid> = self

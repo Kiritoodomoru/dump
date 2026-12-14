@@ -382,6 +382,19 @@ fn process_standalone_server_msg(
             theme,
             ..
         } => {
+            let mut active_ids: std::collections::HashSet<Uuid> = own_devices
+                .iter()
+                .map(|d| d.device_id)
+                .filter(|id| *id != profile.device_id)
+                .collect();
+            for p in &peers {
+                for d in &p.devices {
+                    active_ids.insert(d.device_id);
+                }
+            }
+            profile
+                .peer_locations
+                .retain(|dev_id, _| active_ids.contains(dev_id));
             profile.cached_peers = peers;
             profile.cached_own_devices = own_devices;
             if let Some(t) = sanitize_theme(theme) {
@@ -395,6 +408,12 @@ fn process_standalone_server_msg(
             got_ready = true;
         }
         ServerWsMessage::PeerUpdated { peer } => {
+            let peer_uid = peer.user_id;
+            let valid_devs: std::collections::HashSet<Uuid> =
+                peer.devices.iter().map(|d| d.device_id).collect();
+            profile
+                .peer_locations
+                .retain(|dev_id, loc| loc.user_id != peer_uid || valid_devs.contains(dev_id));
             if let Some(existing) = profile
                 .cached_peers
                 .iter_mut()
@@ -416,6 +435,16 @@ fn process_standalone_server_msg(
             dirty = true;
         }
         ServerWsMessage::OwnDevicesUpdated { devices } => {
+            let my_uid = profile.user_id;
+            let my_dev = profile.device_id;
+            let valid_own: std::collections::HashSet<Uuid> = devices
+                .iter()
+                .map(|d| d.device_id)
+                .filter(|id| *id != my_dev)
+                .collect();
+            profile
+                .peer_locations
+                .retain(|dev_id, loc| loc.user_id != my_uid || valid_own.contains(dev_id));
             profile.cached_own_devices = devices;
             dirty = true;
         }
@@ -673,11 +702,23 @@ fn process_standalone_server_msg(
                     } else {
                         incoming_avatar
                     };
-                    let should_update = profile
-                        .peer_locations
-                        .get(&loc.sender_device_id)
-                        .map(|existing| loc.ts_ms >= existing.ts_ms)
-                        .unwrap_or(true);
+                    let known_device = loc.sender_device_id != profile.device_id
+                        && ((profile.cached_own_devices.is_empty() && profile.cached_peers.is_empty())
+                            || profile
+                                .cached_own_devices
+                                .iter()
+                                .any(|d| d.device_id == loc.sender_device_id)
+                            || profile.cached_peers.iter().any(|p| {
+                                p.devices
+                                    .iter()
+                                    .any(|d| d.device_id == loc.sender_device_id)
+                            }));
+                    let should_update = known_device
+                        && profile
+                            .peer_locations
+                            .get(&loc.sender_device_id)
+                            .map(|existing| loc.ts_ms >= existing.ts_ms)
+                            .unwrap_or(true);
                     if should_update {
                         profile.peer_locations.insert(
                             loc.sender_device_id,
